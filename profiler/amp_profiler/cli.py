@@ -153,7 +153,13 @@ def cmd_profile_wav_pair(args: argparse.Namespace) -> int:
     h_pre = deconvolve_pre_from_total(h_tot, h_post, pre_len=1024)
 
     u_cal = np.convolve(x_all[s_cal].astype(np.float64), h_pre.astype(np.float64))[: len(x_all[s_cal])].astype(np.float32)
-    w_180 = fit_amp_180_weights(u_cal, y_all[s_cal], h_post=h_post, sr=sr)
+    w_180 = fit_amp_180_weights(
+        u_cal,
+        y_all[s_cal],
+        h_post=h_post,
+        sr=sr,
+        spectral_polish=bool(getattr(args, "spectral_polish", False)),
+    )
 
     # Strictly held-out verification on Segment 3 (8.0s - 15.0s)
     u_ho = np.convolve(x_all[s_ho].astype(np.float64), h_pre.astype(np.float64))[: len(x_all[s_ho])].astype(np.float32)
@@ -334,6 +340,11 @@ def main(argv: list[str] | None = None) -> int:
     p_wp.add_argument("--name", default="WAV Pair Capture")
     p_wp.add_argument("--export-nam", action="store_true")
     p_wp.add_argument("--nam-preset", default="standard", choices=["standard", "feather", "nano"])
+    p_wp.add_argument(
+        "--spectral-polish",
+        action="store_true",
+        help="Run coupled Pareto MR-STFT spectral polish after ridge Cholesky calibration",
+    )
     p_wp.set_defaults(func=cmd_profile_wav_pair)
 
     p_demo = sub.add_parser("demo", help="Run built-in clean-room synthetic Amp + Overdrive capture & verification demo")

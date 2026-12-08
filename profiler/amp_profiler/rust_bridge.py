@@ -91,6 +91,15 @@ class RustDspBridge:
         ]
         self.lib.cleanroom_eval_envelope_filter.restype = ctypes.c_int
 
+        self._has_env_v2 = hasattr(self.lib, "cleanroom_eval_envelope_filter_v2")
+        if self._has_env_v2:
+            self.lib.cleanroom_eval_envelope_filter_v2.argtypes = [
+                _FP, ctypes.c_size_t, ctypes.c_float,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+                _FP, _FP,
+            ]
+            self.lib.cleanroom_eval_envelope_filter_v2.restype = ctypes.c_int
+
     def eval_amp_features(
         self,
         u_in: np.ndarray,
@@ -204,6 +213,36 @@ class RustDspBridge:
         )
         if rc != 0:
             raise RuntimeError(f"cleanroom_eval_envelope_filter failed with code {rc}")
+        return y
+
+    def eval_envelope_filter_v2(
+        self,
+        x_in: np.ndarray,
+        params_17: np.ndarray,
+        sr: float = 48_000.0,
+        drive_knob: float = 0.60,
+        peak_q_scale: float = 1.0,
+        slow_mult: float = 1.0,
+        sweep_down: bool = False,
+    ) -> np.ndarray:
+        if not self._has_env_v2:
+            raise AttributeError(
+                "Compiled cleanroom_dsp library predates v1.2 (missing cleanroom_eval_envelope_filter_v2). "
+                "Rebuild with `cd dsp-core-rust && cargo build --release`."
+            )
+        x = np.ascontiguousarray(x_in, dtype=np.float32)
+        p = np.ascontiguousarray(params_17, dtype=np.float32)
+        if len(p) != 17:
+            raise ValueError(f"Expected 17 envelope filter v2 params, got {len(p)}")
+        y = np.zeros(len(x), dtype=np.float32)
+        rc = self.lib.cleanroom_eval_envelope_filter_v2(
+            x.ctypes.data_as(_FP), len(x), float(sr),
+            float(drive_knob), float(peak_q_scale), float(slow_mult),
+            1 if sweep_down else 0,
+            p.ctypes.data_as(_FP), y.ctypes.data_as(_FP),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_envelope_filter_v2 failed with code {rc}")
         return y
 
 

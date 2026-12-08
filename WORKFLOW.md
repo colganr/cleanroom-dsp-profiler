@@ -72,19 +72,20 @@ Never place the entire small-signal impulse response $H_{\text{tot}}(f)$ before 
    - **Never** include Segment 3 (`8.0s – 15.0s`) in regression fitting!
 2. **Compile `dsp-core-rust` first** (`cd dsp-core-rust && cargo build --release`) so Python uses the compiled Rust FFI bridge (`rust_bridge.py`) — 50–100× faster and bit-identical to runtime DSP.
 3. **Fit the Nonlinear Readout Weights:**
-   - **Amplifiers (`fit_amp_180_weights`):** Evaluates the 180 zero-slope channels (`126` 3-pole + coupled `V1 → V2`, `48` 96 kHz coupled 2-triode KONE, `6` `35/383 Hz` sag recovery) + Bounded 12AX7 Triode Bloom `sat_0`, convolves all basis columns through $H_{\text{post}}$, and solves with **Scale-Penalized Ridge Cholesky Regression** across gain brackets (e.g. `[0.15, 0.35, 0.55, 0.75, 1.00]`).
+   - **Amplifiers (`fit_amp_180_weights`):** Evaluates the 180 zero-slope channels (`126` 3-pole + coupled `V1 → V2`, `48` 96 kHz coupled 2-triode KONE, `6` `35/383 Hz` sag recovery) + Bounded 12AX7 Triode Bloom `sat_0`, convolves all basis columns through $H_{\text{post}}$, and solves with **Scale-Penalized Ridge Cholesky Regression** across `5` or high-resolution **`9` gain brackets** (`AMP_GAIN_BRACKETS_9`). Pass `spectral_polish=True` (or `--spectral-polish` in `profile-wav-pair`) to run **coupled Pareto `MR-STFT` spectral polish** for cleaner upper-harmonic response without regressing ESR.
    - **Overdrive Pedals (`fit_pedal_126_weights`):** Evaluates the 126 3-pole + 96 kHz 8-state KONE features across `9` Drive brackets (`[0.00..1.00]`), setting `subtract_dry=True` for op-amp clean-bleed topologies (TS/Klon) or `False` for pure series clippers.
    - *(Tip for stacked pedals: include hot input peaks `0.40..0.70` in your calibration pass so overdrive stages stay well-behaved when boosted by another pedal!)*
 
 ---
 
-## Stage 4 — Scalable Speaker Cabinet IR Grid (Optional)
+## Stage 4 — Scalable Speaker Cabinet IR Grid & ToF Phase Audit (Optional)
 
 1. Capture `1024`-tap IRs at `48 kHz` (`imp_amp = 0.5`) across spatial knots:
    - 2D: `(Position × Distance)` (e.g., `6 × 3`)
    - 3D: `(Axis × Distance × Angle)` (e.g., `3 × 2 × 2`)
-2. Quantize via `quantize_cab_grid` into `<name>_cab_grid.bin` (`i16` little-endian) + `<name>_cab_scales.rs` (`f32` peak scales, `-96.3 dB` floor, 50% binary savings).
-3. Wire directly into `ScalableCabEngine<N>` in `dsp-core-rust/src/cab_grid.rs`.
+2. Run **`audit_cab_grid_tof()`** (automatically enabled in `capture_cab_grid`). If adjacent distance knots show `> 1.5` samples of Time-of-Flight arrival spread (`comb_risk: True`), pass `align_tof=True` (or call `align_cab_grid_tof()`) before quantization so bilinear/trilinear blending stays phase-coherent without comb filtering.
+3. Quantize via `quantize_cab_grid` into `<name>_cab_grid.bin` (`i16` little-endian) + `<name>_cab_scales.rs` (`f32` peak scales, `-96.3 dB` floor, 50% binary savings).
+4. Wire directly into `ScalableCabEngine<N>` in `dsp-core-rust/src/cab_grid.rs`.
 
 ---
 
@@ -97,7 +98,7 @@ Never place the entire small-signal impulse response $H_{\text{tot}}(f)$ before 
 | :--- | :---: | :---: | :--- |
 | **Held-Out Waveform Correlation** | **`> 99.0%`** | **`> 97.5%`** | Polarity sign, lag alignment, `H_post` separation |
 | **Raw ESR** | **`< -20 dB`** | **`< -15 dB`** | `sat_0` bloom knee (`cp0/cn0`), gain-bracket density |
-| **Mean Spectral Error (`80 Hz–6 kHz`)** | **`< 0.5 dB`** | **`< 1.0 dB`** | Unfactored `H_post`, missing `2^K` switch combo, or cap-coupled tone stack |
+| **Mean Spectral Error (`80 Hz–6 kHz`) / `MR-STFT`** | **`< 0.5 dB`** | **`< 1.0 dB`** | Unfactored `H_post`, missing `2^K` switch combo, cap-coupled tone stack, or enable `--spectral-polish` |
 | **Output RMS Delta** | **`< ±0.3 dB`** | **`< ±0.5 dB`** | `post_scale` / `level_gain` normalization or scale-collapse ridge penalty |
 
 Consult `skill/cleanroom-dsp-profiler/references/model-weight-taxonomy.md` to map any remaining error directly to the responsible weight tensor.
@@ -114,9 +115,10 @@ If you want to take a snapshot of your dialed-in Pure-Rust chain onto a hardware
 
 ## Stage 7 — Wrap Into a Cross-Platform Plugin or Standalone App
 
-Your `dsp-core-rust` crate compiles with zero heap allocations on `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`/`msvc`, and `x86_64-unknown-linux-gnu`:
-- **VST3 & CLAP:** Wrap `StarterRigEngine` inside [`nih-plug`](https://github.com/robbert-vdh/nih-plug).
+Your `dsp-core-rust` crate compiles with zero heap allocations and zero hot-loop `libm` calls on `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`/`msvc`, and `x86_64-unknown-linux-gnu`:
+- **VST3 & CLAP:** Wrap `StarterRigEngine` inside [`nih-plug`](https://github.com/robbert-vdh/nih-plug) (follow the `v1.2` CLAP state-chunking, `Task::RescanParamValues`, equal-channel `in_place_pair` + `"Mono -> Stereo"` `PortNames`, and `#[inline(never)]` `FTZ|DAZ` checklist, then validate with `clap-validator` and `pluginval`).
 - **macOS AUv2:** Link `libcleanroom_dsp` via C ABI into an `AudioComponent` bundle and validate with `auval -v`.
-- **Standalone App:** Drive `process_mono_to_stereo` via `cpal` (`48,000 Hz / 512` default; `cpal::BufferSize::Default` + MMCSS `"Pro Audio"` in Windows WASAPI Shared Mode).
+- **Standalone App:** Drive `process_mono_to_stereo` (`48,000 Hz / 512` default, supporting `32–128` low latency via CoreAudio on macOS, native Win32 COM `IASIO` + `IAudioClient3` low-latency WASAPI on Windows, and `ALSA / PipeWire` + `SCHED_FIFO` on Linux).
+- **Linux `x86_64` Cross-Builds on Apple Silicon:** Cross-compile inside a native `--platform linux/arm64` Docker container using `gcc-x86-64-linux-gnu` rather than `--platform linux/amd64` QEMU emulation.
 
-See [`skill/cleanroom-dsp-profiler/references/daw-and-standalone-guide.md`](skill/cleanroom-dsp-profiler/references/daw-and-standalone-guide.md) for cross-platform DAW/WASAPI/AUv2 guardrails.
+See [`skill/cleanroom-dsp-profiler/references/daw-and-standalone-guide.md`](skill/cleanroom-dsp-profiler/references/daw-and-standalone-guide.md) for the complete cross-platform DAW, Windows ASIO/WASAPI, Linux cross-build, and real-time QA guide.

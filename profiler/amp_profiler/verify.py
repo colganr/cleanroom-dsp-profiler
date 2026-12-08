@@ -1,5 +1,5 @@
 """
-Strictly Held-Out Null-Test Verification & Scorecard Engine.
+Strictly Held-Out Null-Test Verification, Multi-Resolution STFT & Scorecard Engine.
 
 Computes unbiased verification metrics on strictly held-out audio segments:
   - Cross-correlation lag alignment (samples)
@@ -8,6 +8,7 @@ Computes unbiased verification metrics on strictly held-out audio segments:
   - Scale-Invariant ESR (dB) & optimal gain scalar
   - Output RMS Delta (dB)
   - Mean Spectral Error across 80 Hz - 6 kHz (dB)
+  - Multi-Resolution STFT (`MR-STFT`) log-magnitude error across `[256, 512, 1024, 2048]` (dB)
 """
 
 from __future__ import annotations
@@ -27,9 +28,66 @@ class VerificationMetrics:
     scale_factor: float
     rms_delta_db: float
     spec_err_db: float
+    mr_stft_db: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def compute_mr_stft_loss(
+    y_ref: np.ndarray,
+    y_test: np.ndarray,
+    sr: int = 48_000,
+    fft_sizes: tuple[int, ...] = (256, 512, 1024, 2048),
+    f_min_hz: float = 60.0,
+    f_max_hz: float = 12_000.0,
+) -> float:
+    """
+    Computes Multi-Resolution STFT (`MR-STFT`) mean absolute log-magnitude error in dB across
+    short-transient (`256`-pt) through narrowband-harmonic (`2048`-pt) Hann-windowed frames.
+
+    Pure-NumPy (zero SciPy/PyTorch dependency); restricts evaluation to active spectral frames
+    and bins inside `[f_min_hz, f_max_hz]` so silent pauses do not dominate the score.
+    """
+    a = np.asarray(y_ref, dtype=np.float64)
+    b = np.asarray(y_test, dtype=np.float64)
+    n = min(len(a), len(b))
+    a, b = a[:n], b[:n]
+    if n < 256:
+        return 0.0
+
+    # Global active magnitude threshold (-55 dB relative to signal RMS)
+    rms_ref = math.sqrt(float(np.mean(a * a)) + 1e-18)
+    errs: list[float] = []
+
+    for nfft in fft_sizes:
+        if n < nfft:
+            continue
+        hop = nfft // 4
+        n_frames = 1 + (n - nfft) // hop
+        if n_frames <= 0:
+            continue
+        win = np.hanning(nfft)
+        idx = np.arange(nfft)[None, :] + (np.arange(n_frames) * hop)[:, None]
+        fa = np.abs(np.fft.rfft(a[idx] * win[None, :], axis=1))
+        fb = np.abs(np.fft.rfft(b[idx] * win[None, :], axis=1))
+
+        freqs = np.fft.rfftfreq(nfft, d=1.0 / sr)
+        fmask = (freqs >= f_min_hz) & (freqs <= f_max_hz)
+        if not np.any(fmask):
+            continue
+        fa_band = fa[:, fmask]
+        fb_band = fb[:, fmask]
+        floor = max(rms_ref * math.sqrt(nfft) * 0.01, 1e-7)
+        active = fa_band > floor
+        if not np.any(active):
+            continue
+        diff_db = np.abs(
+            20.0 * np.log10((fa_band[active] + 1e-9) / (fb_band[active] + 1e-9))
+        )
+        errs.append(float(np.mean(diff_db)))
+
+    return float(np.mean(errs)) if errs else 0.0
 
 
 def compute_null_metrics(
@@ -40,7 +98,7 @@ def compute_null_metrics(
     max_lag: int = 256,
     skip_samples: int = 2048,
 ) -> VerificationMetrics:
-    """Aligns `y_test` to `y_ref` within `±max_lag` and computes full null-test metrics."""
+    """Aligns `y_test` to `y_ref` within `±max_lag` and computes full null-test + MR-STFT metrics."""
     r = np.asarray(y_ref, dtype=np.float64)
     t = np.asarray(y_test, dtype=np.float64)
     n = min(len(r), len(t))
@@ -95,6 +153,8 @@ def compute_null_metrics(
     mask = (freqs >= 80.0) & (freqs <= 6000.0) & (fa > np.max(fa) * 0.02)
     spec_err_db = float(np.mean(np.abs(20.0 * np.log10(fa[mask] / fb[mask])))) if np.any(mask) else 0.0
 
+    mr_stft_db = compute_mr_stft_loss(a, b, sr=sr)
+
     return VerificationMetrics(
         label=label,
         lag_samples=int(best_lag),
@@ -104,18 +164,19 @@ def compute_null_metrics(
         scale_factor=round(scale, 5),
         rms_delta_db=round(rms_delta_db, 3),
         spec_err_db=round(spec_err_db, 3),
+        mr_stft_db=round(mr_stft_db, 3),
     )
 
 
 def format_scorecard_markdown(results: list[VerificationMetrics]) -> str:
     """Formats a list of verification metrics into a clean Markdown scorecard table."""
     lines = [
-        "| Test Case (Strictly Held-Out) | Corr % | Raw ESR (dB) | Scaled ESR (dB) | Spec Err (dB) | ΔRMS (dB) | Lag |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Test Case (Strictly Held-Out) | Corr % | Raw ESR (dB) | Scaled ESR (dB) | Spec Err (dB) | MR-STFT (dB) | ΔRMS (dB) | Lag |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for m in results:
         lines.append(
             f"| {m.label} | **{m.corr_pct:.2f}%** | {m.esr_raw_db:.2f} | {m.esr_scaled_db:.2f} "
-            f"| {m.spec_err_db:.2f} | {m.rms_delta_db:+.2f} | {m.lag_samples} |"
+            f"| {m.spec_err_db:.2f} | {m.mr_stft_db:.2f} | {m.rms_delta_db:+.2f} | {m.lag_samples} |"
         )
     return "\n".join(lines)

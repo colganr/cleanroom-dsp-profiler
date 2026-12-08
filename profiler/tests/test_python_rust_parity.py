@@ -46,3 +46,24 @@ def test_pedal_126ch_python_rust_parity():
         psi_rs, ub_rs = bridge.eval_pedal_features(x, u_pre, subtract_dry=sub_dry)
         assert float(np.max(np.abs(ub_py - ub_rs))) < 2e-5
         assert float(np.max(np.abs(psi_py - psi_rs))) < 2e-5
+
+
+def test_envelope_filter_v2_cds_vactrol_python_rust_parity():
+    from amp_profiler.time_mod_fx import eval_envelope_filter_v2_py
+
+    bridge = get_rust_bridge(allow_missing=True)
+    if bridge is None:
+        raise unittest.SkipTest("dsp-core-rust cdylib not built")
+
+    x = generate_procedural_guitar_di(duration_s=0.35, sr=SR_DEFAULT, peak=0.25, seed=77)
+    p17 = np.array(
+        [
+            70.0, 520.0, 28.0, 2.4, 0.007, 0.21, 0.012, 1.9,
+            190.0, 1850.0, 4.8, 0.7, 1.15, 0.30, 0.090, 0.42, 0.85,
+        ],
+        dtype=np.float32,
+    )
+    y_py = eval_envelope_filter_v2_py(x, p17, sr=SR_DEFAULT, drive_knob=0.72, peak_q_scale=1.15)
+    y_rs = bridge.eval_envelope_filter_v2(x, p17, sr=SR_DEFAULT, drive_knob=0.72, peak_q_scale=1.15)
+    max_diff = float(np.max(np.abs(y_py - y_rs)))
+    assert max_diff < 5e-4, f"Python <-> Rust v2 CdS vactrol max_diff={max_diff}"

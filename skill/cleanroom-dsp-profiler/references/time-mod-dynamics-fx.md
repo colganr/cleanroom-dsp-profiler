@@ -19,12 +19,14 @@ Storing 21 full-length `1.0s` (`49,152`-sample) IRs across a `Decay` knob wastes
    - Set `Mix = 1.0`, `Tone = 1.0`, and sweep `Decay` across `21` steps (`0.00..1.00`), capturing settled impulses (`49,152` samples = `1.024s` @ `48 kHz` for outboard spring tanks; `32,768` samples for studio plates; `8,192` samples for room mics).
    - Stack into matrix $M \in \mathbb{R}^{L \times 21}$ and compute thin SVD $M = U \Sigma V^T$.
    - Retain the top `4` basis vectors (`basis_4 = U[:, :4].T`) and `21 × 4` projection weights (`weights = (S[:4, None] * Vt[:4, :]).T`). Typically achieves **`99.92% – 99.98%`** reconstruction correlation across every decay setting!
-3. **Causal Toeplitz-Deconvolved Wet Tone FIR (`tone_fir_21`, `64` taps):**
+3. **Causal / Minimum-Phase Toeplitz Wet Tone FIR (`tone_fir_21`, `64` taps):**
    - Fix `Decay = 0.65`, capture reference tail `ref` at `Tone = 1.0`, then sweep `Tone = 0.00..1.00` and solve the Tikhonov + smoothness-regularized causal Toeplitz system:
      $$(X^T X + \lambda I + \alpha D^T D)\, h_{\text{tone}} = X^T y_{\text{tone}}$$
-   - Achieves `99.93% – 99.999%` spectral/time accuracy with a tiny `64`-tap SIMD FIR.
-4. **CPU Optimization (`4×` Decimated Anti-Aliased Spring Tank):**
-   - Real mechanical spring tanks roll off sharply above `4.5–5.5 kHz`. Enabling `decimate_4x = true` in `SpringReverbEngine` boxcar-decimates to `12 kHz` (`6 kHz` Nyquist) and linearly upsamples back to `48 kHz`, cutting convolution CPU by **`16×`** with zero audible loss! Use `decimate_4x = false` for bright studio plates and room mics.
+   - Pass `min_phase_tone=True` (`v1.2+`) to fold each deconvolved tone magnitude through the real cepstrum into a strictly zero-excess-phase minimum-phase FIR.
+   - Achieves `99.5% – 99.999%` spectral/time accuracy with a tiny `64`-tap SIMD FIR.
+4. **ADAA Input Dwell Saturation (`dwell_sat_enabled`) & `4×` Decimated Spring Tank:**
+   - Real tube-driven spring tanks gently saturate high-amplitude pick attacks before the transducer coil. Enable `dwell_sat_enabled = true` in `SpringReverbEngine` (`v1.2+`) to apply closed-form 1st-order ADAA asymmetric saturation (`adaa_soft_sat_sample`) before tank convolution.
+   - Real mechanical spring tanks roll off sharply above `4.5–5.5 kHz`. Enabling `decimate_4x = true` boxcar-decimates to `12 kHz` (`6 kHz` Nyquist) and linearly upsamples back to `48 kHz`, cutting convolution CPU by **`16×`** with zero audible loss! Use `decimate_4x = false` for bright studio plates and room mics. *(For ultra-long `4–8s` lush hall/studio tails where static SVD IRs become too long, pair early-reflection convolution with a modulated Hybrid DiffFDN late tail.)*
 
 ---
 
@@ -41,8 +43,9 @@ A free-running LFO shifts phase continuously between captures, so naive impulse 
    - Send a **non-overlapping impulse train** (`200` impulses/sec, `step = 240` samples > `128`-tap FIR length, `amp = 0.01`) across every `Intensity` step (`0.00..1.00`).
    - Slice all `~400` instantaneous `128`-tap responses per step into matrix $A$ and run SVD: the top **2 singular vectors (`psi_0`, `psi_1`)** capture **`>99.99%` of total crossover energy**!
    - Project each `Intensity` step's snapshots onto `psi_0` and `psi_1` to extract exact `c0_mean`, `c0_amp`, `c1_mean`, `c1_amp` modulation curves.
-3. **Phase-Locked Tube / VCA Saturation Calibration (`Intensity = 0.0`):**
+3. **Phase-Locked Tube / VCA Saturation (`Intensity = 0.0`) & Cathode-Bias Throb (`v1.2+`):**
    - Set `Intensity = 0.0` so LFO modulation is strictly zero (`100%` phase-locked!), align lag against `conv(cal_stim, psi_0)`, and fit the optional zero-slope saturation residual (`15` ch or `180` ch) with scale-penalized ridge regression.
+   - For vintage bias-modulated tube tremolos where loud chords subtly compress modulation depth, enable `bias_throb_depth > 0.0` in `HarmonicTremoloEngine` (`14 Hz` envelope modulation coupled to LFO phase).
 
 *(Tip for Analog BBD Chorus / Vibrato: use the same 2 kHz carrier demodulation to measure LFO rate, plus a `1 kHz` FM instantaneous-phase unwrap `np.unwrap(np.angle(hilbert(y)))` to extract exact peak delay-time modulation depth in milliseconds!)*
 
@@ -60,9 +63,10 @@ In many real analog BBD and digital delay plugins, the spacing between the first
 2. **Capture Base Wet Reconstruction FIR (`64` taps) & Loop / Hardness / BBD Aperture FIRs (`21 × 64` taps):**
    - Extract the causal `R1` impulse (using causal `0.1%`-of-peak leading tap detection, not raw `argmax`!) as `wet_base_fir`.
    - If the delay has a `Hardness` / `Tone` knob, deconvolve each `Tone` step against `Tone = 1.0` via `_solve_causal_toeplitz_fir`. If fixed analog BBD, deconvolve `R2` against `R1` (`R2 / ||R2||` vs `R1`) to extract the exact per-repeat darkening filter!
-3. **Map Feedback Gain Taper (`fb_gain_21`) & Fit 30-Ch Zero-Slope BBD Saturation (`fit_bbd_30ch_saturation`):**
+3. **Map Feedback Gain Taper (`fb_gain_21`), NE570 Compander + ADAA Rail (`v1.2+`), & 30-Ch BBD Saturation:**
    - Sweep `Feedback` (`0.00..1.00`) and compute `||R2|| / ||R1||` per step.
-   - For analog BBDs (compander / bucket-rail clipping), drive the delay at `Feedback = 0.0`, `Mix = 1.0` with a multi-level calibration riff (`peak = 0.45`) and fit the `30`-channel (`6` knee ratios × `5` causal dilations `[0, 1, 2, 4, 8]`) zero-slope saturation core.
+   - **NE570 Compander + 1st-Order ADAA BBD Rail (`bbd_compander_enabled = true`):** Classic MN3005/MN3205 analog delays wrap the BBD line inside a loop-stable unity-steady-state `2:1` compressor (`(V_ref / env_c)^0.5`) → 1st-order ADAA BBD bucket rail (`adaa_soft_sat_sample`) → `1:2` expander (`(env_e / V_ref)^0.5`). Pair with **`delay_xfade_enabled = true`** for click-free C¹ raised-cosine dual-tap crossfades during DAW delay-time automation.
+   - Alternatively (or in series), drive the delay at `Feedback = 0.0`, `Mix = 1.0` with a multi-level calibration riff (`peak = 0.45`) and fit the `30`-channel (`6` knee ratios × `5` causal dilations `[0, 1, 2, 4, 8]`) zero-slope saturation core (`fit_bbd_30ch_saturation`).
 
 ---
 
@@ -71,11 +75,12 @@ In many real analog BBD and digital delay plugins, the spacing between the first
 ### Proven Clean-Room Protocol
 1. **Small-Signal `Peak` / Resonance Q Sweep (`1e-3` Impulses):**
    - Sweep `Peak` across `21` steps with tiny `1e-3` impulses (so the envelope detector barely opens) and extract equivalent 2-pole SVF resonance $Q = \max |H(f)| / |H_{\text{DC}}|$.
-2. **Multi-Corner Vactrol + TPT 2-Pole SVF Optimization (`14` Physical Parameters):**
+2. **Multi-Corner Vactrol + TPT 2-Pole SVF Optimization (`14`-Param Classic or `17`-Param `v1.2` CdS + OTA):**
    - Capture `3` distinct `(Drive, Peak)` corners on a `1.2–1.5s` disjoint funky dynamic guitar phrase (with crisp staccato pick attacks and decays).
-   - Optimize `[f_hp_sc, f_lp_sc, sens_0, sens_exp, tau_atk_s, tau_rel_s, tau_opt_s, cv_pow, f_min_hz, f_max_hz, q_base, q_cv, gain_base, bp_mix]` via multi-scale coordinate + random subspace search minimizing `(1 - corr) + 0.35 * rel_err` across all corners simultaneously.
-   - Uses compiled Rust FFI (`cleanroom_eval_envelope_filter`) automatically for `~100×` faster search!
-   - For `Fast` vs `Slow` response switches, freeze the `14` base parameters and 1D-sweep `slow_mult` (`[1.2 .. 8.0]`) against `Slow` target audio.
+   - **Classic 14-Param Mode:** Optimizes `[f_hp_sc, f_lp_sc, sens_0, sens_exp, tau_atk_s, tau_rel_s, tau_opt_s, cv_pow, f_min_hz, f_max_hz, q_base, q_cv, gain_base, bp_mix]` via multi-scale coordinate + random subspace search minimizing `(1 - corr) + 0.35 * rel_err`.
+   - **`v1.2` 17-Param 2-State CdS Photocell + OTA Nonlinear SVF Mode (`use_cds_vactrol_v2=True`):** Adds `[tau_dark_mem_s, tau_rel_slow_s, ota_rail]` — modeling real CdS light-history memory (bright chords slow the subsequent release tail) and internal OTA resonance limiting (`ota_rail * fast_tanh(ic1eq / ota_rail)` inside the Cytomic ZDF TPT integrator). On hardware/modeled analog envelope filters where 1-state linear SVFs plateau around `~81%`, 2-state CdS + OTA pushes held-out correlation above `99%`!
+   - Automatically accelerated via compiled Rust FFI (`cleanroom_eval_envelope_filter` / `cleanroom_eval_envelope_filter_v2`) with hoisted zero-`libm` coefficients (`fast_exp`, `fast_powf_pos`, Padé `[5/4]` `fast_tan_svf`).
+   - For `Fast` vs `Slow` response switches, freeze the base parameters and 1D-sweep `slow_mult` (`[1.2 .. 8.0]`) against `Slow` target audio.
 
 ---
 

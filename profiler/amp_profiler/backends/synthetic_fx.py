@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import numpy as np
 from .base import ParamInfo, TargetBackend
-from ..time_mod_fx import eval_envelope_filter_py
+from ..time_mod_fx import eval_envelope_filter_py, eval_envelope_filter_v2_py
 
 
 class SyntheticSpringReverbBackend(TargetBackend):
@@ -201,14 +201,19 @@ class SyntheticEnvelopeFilterBackend(TargetBackend):
     PID_DRIVE = 1
     PID_PEAK = 2
 
-    def __init__(self, sr: int = 48_000, onset_latency: int = 8):
+    def __init__(self, sr: int = 48_000, onset_latency: int = 8, use_cds_vactrol_v2: bool = False):
         self.sr = int(sr)
         self.onset_latency = int(onset_latency)
+        self.use_cds_vactrol_v2 = bool(use_cds_vactrol_v2)
         self._params = {self.PID_DRIVE: 0.65, self.PID_PEAK: 0.65}
         self.true_params_14 = np.array(
             [70.0, 520.0, 28.0, 2.4, 0.007, 0.21, 0.012, 1.9, 190.0, 1850.0, 4.8, 0.7, 1.15, 0.30],
             dtype=np.float32,
         )
+        self.true_params_17 = np.concatenate([
+            self.true_params_14,
+            np.array([0.090, 0.42, 0.85], dtype=np.float32),
+        ])
 
     def list_parameters(self) -> list[ParamInfo]:
         return [
@@ -226,9 +231,14 @@ class SyntheticEnvelopeFilterBackend(TargetBackend):
         drv = float(np.clip(self._params[self.PID_DRIVE], 0.0, 1.0))
         pk = float(np.clip(self._params[self.PID_PEAK], 0.0, 1.0))
         q_scale = 0.55 + 0.90 * pk
-        y = eval_envelope_filter_py(
-            x_in, self.true_params_14, sr=self.sr, drive_knob=drv, peak_q_scale=q_scale
-        )
+        if self.use_cds_vactrol_v2:
+            y = eval_envelope_filter_v2_py(
+                x_in, self.true_params_17, sr=self.sr, drive_knob=drv, peak_q_scale=q_scale
+            )
+        else:
+            y = eval_envelope_filter_py(
+                x_in, self.true_params_14, sr=self.sr, drive_knob=drv, peak_q_scale=q_scale
+            )
         if self.onset_latency > 0:
             out = np.zeros_like(y)
             out[self.onset_latency :] = y[: len(y) - self.onset_latency]
