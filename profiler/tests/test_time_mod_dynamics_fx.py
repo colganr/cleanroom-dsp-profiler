@@ -119,3 +119,36 @@ def test_studio_compressor_static_and_ballistics_profiler():
     assert abs(res["threshold_db"] - (-20.0)) < 2.0, f"threshold mismatch: {res}"
     assert 6.0 <= res["attack_ms"] <= 24.0, f"attack mismatch: {res}"
     assert 65.0 <= res["release_ms"] <= 170.0, f"release mismatch: {res}"
+
+
+def test_v12_cds_vactrol_v2_and_min_phase_reverb_tone():
+    # 1. 17-param 2-state CdS Vactrol + OTA nonlinear ZDF TPT SVF
+    ef_v2 = SyntheticEnvelopeFilterBackend(sr=SR_DEFAULT, onset_latency=8, use_cds_vactrol_v2=True)
+    cal_di = generate_procedural_guitar_di(duration_s=1.2, sr=SR_DEFAULT, peak=0.22, seed=105)
+    res_ef = profile_envelope_filter(
+        ef_v2,
+        pid_drive=ef_v2.PID_DRIVE,
+        pid_peak=ef_v2.PID_PEAK,
+        cal_di=cal_di,
+        onset=8,
+        n_q_steps=5,
+        n_rounds=4,
+        use_cds_vactrol_v2=True,
+    )
+    assert len(res_ef["params_17"]) == 17
+    assert res_ef["fit_mean_corr_pct"] > 97.0, f"Low v2 CdS vactrol fit: {res_ef['fit_mean_corr_pct']}%"
+
+    # 2. Minimum-phase folded Wet Tone FIR option in Spring Reverb SVD profiler
+    rev = SyntheticSpringReverbBackend(sr=SR_DEFAULT, onset_latency=16)
+    res_rev = profile_reverb_svd(
+        rev,
+        pid_decay=rev.PID_DECAY,
+        pid_tone=rev.PID_TONE,
+        pid_mix=rev.PID_MIX,
+        onset=16,
+        ir_len=4096,
+        n_basis=4,
+        n_steps=7,
+        min_phase_tone=True,
+    )
+    assert res_rev["tone_min_corr_pct"] > 98.5, f"Low min-phase tone fit: {res_rev['tone_min_corr_pct']}%"

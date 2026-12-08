@@ -10,7 +10,7 @@
 //! - Zero heap allocations inside `process_sample()` / `process_block()` (all ring buffers
 //!   pre-allocated once on construction to avoid audio-thread stack overflows).
 
-use crate::simd_ops::dot_f32;
+use crate::simd_ops::{adaa_soft_sat_sample, dot_f32};
 
 pub const REVERB_NUM_BASIS: usize = 4;
 pub const REVERB_TONE_FIR_LEN: usize = 64;
@@ -22,6 +22,10 @@ pub struct SpringReverbEngine {
     pub ir_len: usize,
     pub dry_gain: f32,
     pub wet_gain: f32,
+    /// Optional 1st-order ADAA input dwell saturation (`v1.2+`, authentic spring driver headroom).
+    pub dwell_sat_enabled: bool,
+    pub dwell_cp: f32,
+    pub dwell_cn: f32,
     pub active_ir: Vec<f32>,
     pub active_tone_fir: [f32; REVERB_TONE_FIR_LEN],
 
@@ -29,6 +33,7 @@ pub struct SpringReverbEngine {
     ir_wp: usize,
     tone_hist: [f32; REVERB_TONE_FIR_LEN * 2],
     tone_wp: usize,
+    dwell_adaa_prev: f32,
 
     // 4x decimation anti-alias accumulator & linear upsampler state
     sub_toggle: u8,
@@ -52,12 +57,16 @@ impl SpringReverbEngine {
             ir_len: len,
             dry_gain: 1.0,
             wet_gain: 0.25,
+            dwell_sat_enabled: false,
+            dwell_cp: 0.45,
+            dwell_cn: 0.42,
             active_ir,
             active_tone_fir,
             ir_hist: vec![0.0_f32; len * 2],
             ir_wp: 0,
             tone_hist: [0.0_f32; REVERB_TONE_FIR_LEN * 2],
             tone_wp: 0,
+            dwell_adaa_prev: 0.0,
             sub_toggle: 0,
             box_acc: 0.0,
             prev_wet: 0.0,
@@ -70,6 +79,7 @@ impl SpringReverbEngine {
         self.ir_wp = 0;
         self.tone_hist = [0.0; REVERB_TONE_FIR_LEN * 2];
         self.tone_wp = 0;
+        self.dwell_adaa_prev = 0.0;
         self.sub_toggle = 0;
         self.box_acc = 0.0;
         self.prev_wet = 0.0;
@@ -144,8 +154,19 @@ impl SpringReverbEngine {
             return x_in * self.dry_gain;
         }
 
+        let tank_in = if self.dwell_sat_enabled {
+            adaa_soft_sat_sample(
+                x_in,
+                &mut self.dwell_adaa_prev,
+                self.dwell_cp,
+                self.dwell_cn,
+            )
+        } else {
+            x_in
+        };
+
         let raw_wet = if self.decimate_4x {
-            self.box_acc += x_in;
+            self.box_acc += tank_in;
             let sub = self.sub_toggle & 3;
             if sub == 0 {
                 let x_dec = 0.25_f32 * self.box_acc;
@@ -158,7 +179,7 @@ impl SpringReverbEngine {
             self.sub_toggle = (sub + 1) & 3;
             self.prev_wet + (self.last_wet - self.prev_wet) * frac
         } else {
-            self.push_and_convolve_ir(x_in)
+            self.push_and_convolve_ir(tank_in)
         };
 
         // Causal 64-tap Wet Tone FIR (SIMD accelerated)

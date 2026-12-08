@@ -13,10 +13,12 @@ import math
 import numpy as np
 from .reservoir import AMP_RESERVOIR_DEFAULT, PEDAL_RESERVOIR_DEFAULT
 from .rust_bridge import AMP_CHANNELS, PEDAL_CHANNELS, get_rust_bridge
+from .verify import compute_mr_stft_loss
 
 SR_DEFAULT = 48_000
 PEDAL_SCALES = np.array([0.25, 0.55, 1.20, 2.60, 5.50, 11.50, 24.00], dtype=np.float32)
 AMP_GAIN_BRACKETS_5 = [0.15, 0.35, 0.55, 0.75, 1.00]
+AMP_GAIN_BRACKETS_9 = [0.15, 0.30, 0.40, 0.50, 0.60, 0.70, 0.75, 0.85, 1.00]
 PEDAL_GAIN_BRACKETS_9 = [0.00, 0.15, 0.30, 0.45, 0.55, 0.65, 0.75, 0.85, 1.00]
 
 
@@ -30,6 +32,45 @@ def fast_tanh_f32(x: np.ndarray | np.float32) -> np.ndarray | np.float32:
     )
     out = np.clip(num / den, np.float32(-1.0), np.float32(1.0))
     return out.astype(np.float32)
+
+
+def _ln_cosh_f64_vec(x: np.ndarray) -> np.ndarray:
+    """Overflow-safe `ln(cosh(x))` in float64 matching `dsp-core-rust/src/simd_ops.rs`."""
+    ax = np.abs(np.asarray(x, dtype=np.float64))
+    return ax + np.log1p(np.exp(-2.0 * ax)) - math.log(2.0)
+
+
+def adaa_tanh_py(u: np.ndarray) -> np.ndarray:
+    """1st-order ADAA `tanh(u)` reference matching `simd_ops::adaa_tanh_sample`."""
+    x = np.asarray(u, dtype=np.float64)
+    xp = np.concatenate([[0.0], x[:-1]])
+    dx = x - xp
+    mid = 0.5 * (np.tanh(x) + np.tanh(xp))
+    safe_dx = np.where(np.abs(dx) < 1e-5, 1.0, dx)
+    adaa = (_ln_cosh_f64_vec(x) - _ln_cosh_f64_vec(xp)) / safe_dx
+    return np.clip(np.where(np.abs(dx) < 1e-5, mid, adaa), -1.0, 1.0).astype(np.float32)
+
+
+def adaa_soft_sat_py(x_in: np.ndarray, cp: float, cn: float) -> np.ndarray:
+    """1st-order ADAA `C^2` asymmetric saturator matching `simd_ops::adaa_soft_sat_sample`."""
+    x = np.asarray(x_in, dtype=np.float64)
+    xp = np.concatenate([[0.0], x[:-1]])
+    dx = x - xp
+    cp64 = max(float(cp), 1e-5)
+    cn64 = max(float(cn), 1e-5)
+
+    def _f(v: np.ndarray) -> np.ndarray:
+        c = np.where(v >= 0.0, cp64, cn64)
+        return c * np.tanh(v / c)
+
+    def _anti(v: np.ndarray) -> np.ndarray:
+        c = np.where(v >= 0.0, cp64, cn64)
+        return (c * c) * _ln_cosh_f64_vec(v / c)
+
+    mid = 0.5 * (_f(x) + _f(xp))
+    safe_dx = np.where(np.abs(dx) < 1e-5, 1.0, dx)
+    adaa = (_anti(x) - _anti(xp)) / safe_dx
+    return np.clip(np.where(np.abs(dx) < 1e-5, mid, adaa), -cn64, cp64).astype(np.float32)
 
 
 def soft_sat_vec(x: np.ndarray, cp: float, cn: float, knee: float = 2.9) -> np.ndarray:
@@ -497,12 +538,15 @@ def fit_amp_180_weights(
     bloom_alpha: float = 0.18,
     rel_reg: float = 2.5e-4,
     prefer_rust: bool = True,
+    spectral_polish: bool = False,
 ) -> np.ndarray:
     """
     Fits the 180-channel Bloom + Sag + 96 kHz KONE readout weights on calibration audio.
 
     If `h_post` is provided, convolves both `sat0` and all 180 post-shelf basis features
     through `h_post` before solving so the solver optimizes end-to-end Wiener-Hammerstein output!
+    When `spectral_polish=True`, applies coupled Pareto Multi-Resolution STFT refinement after
+    the ridge Cholesky solve (improving harmonic/spectral accuracy without regressing ESR).
     """
     n = min(len(u_pre_cal), len(y_target_cal))
     phi, sat0, pp, pz = eval_amp_features(
@@ -519,10 +563,13 @@ def fit_amp_180_weights(
         y_base = np.convolve(sat0.astype(np.float64), h_eff)[:n]
         X_eff = _convolve_matrix_with_ir(phi, h_eff)
         r_target = y_target_cal[:n].astype(np.float64) - y_base
+        y_fit_target = y_target_cal[:n].astype(np.float64)
     else:
         v_target = unapply_post_inv_shelf(y_target_cal[:n], pp, pz)
+        y_base = sat0.astype(np.float64)
         X_eff = phi.astype(np.float64)
-        r_target = v_target - sat0.astype(np.float64)
+        r_target = v_target - y_base
+        y_fit_target = v_target
 
     # Extra penalty on large-threshold channels (branches 3, 4, 5) to prevent linear scale collapse
     col_mult = np.ones(AMP_CHANNELS, dtype=np.float64)
@@ -530,9 +577,14 @@ def fit_amp_180_weights(
         col_mult[high_branch * 9 : (high_branch + 1) * 9] = 3.0
 
     s0 = min(skip_samples, n // 4)
-    return solve_scale_penalized_ridge(
+    w = solve_scale_penalized_ridge(
         X_eff[s0:n], r_target[s0:n], rel_reg=rel_reg, abs_reg=2e-6, col_penalty_mult=col_mult
     )
+    if spectral_polish:
+        w, _ = polish_weights_pareto_mr_stft(
+            w, X_eff[s0:n], y_base[s0:n], y_fit_target[s0:n], sr=int(sr)
+        )
+    return w
 
 
 def fit_pedal_126_weights(
@@ -567,3 +619,93 @@ def fit_pedal_126_weights(
     return solve_scale_penalized_ridge(
         X_conv[s0:n], res[s0:n], rel_reg=rel_reg, abs_reg=5e-6, col_penalty_mult=col_mult
     )
+
+
+def polish_weights_pareto_mr_stft(
+    w_init: np.ndarray,
+    X_eff: np.ndarray,
+    y_base: np.ndarray,
+    y_target: np.ndarray,
+    sr: int = SR_DEFAULT,
+    n_iters: int = 36,
+    max_esr_regression_db: float = 0.15,
+    step_scale: float = 0.06,
+    seed: int = 42,
+) -> tuple[np.ndarray, dict]:
+    """
+    Coupled Pareto Multi-Resolution STFT (`MR-STFT`) Spectral Polish (`v1.2+`).
+
+    Starts from the closed-form Scale-Penalized Ridge Cholesky weights `w_init` and searches
+    principal basis directions (top-energy singular directions of `X_eff`) + targeted subspace
+    steps, accepting ONLY Pareto-improving candidates that lower `MR-STFT` log-magnitude error
+    while keeping time-domain Raw ESR within `max_esr_regression_db` of the ridge baseline.
+    """
+    w_best = np.asarray(w_init, dtype=np.float64).copy()
+    X64 = np.asarray(X_eff, dtype=np.float64)
+    yb = np.asarray(y_base, dtype=np.float64)
+    yt = np.asarray(y_target, dtype=np.float64)
+    n = min(len(yb), len(yt), X64.shape[0])
+    X64, yb, yt = X64[:n], yb[:n], yt[:n]
+
+    ref_energy = max(float(np.sum(yt * yt)), 1e-12)
+
+    def _eval(w: np.ndarray) -> tuple[float, float]:
+        pred = yb + X64 @ w
+        esr_db = 10.0 * math.log10(float(np.sum((yt - pred) ** 2)) / ref_energy + 1e-12)
+        mr_db = compute_mr_stft_loss(yt, pred, sr=sr, fft_sizes=(256, 512, 1024))
+        return mr_db, esr_db
+
+    mr0, esr0 = _eval(w_best)
+    best_mr, best_esr = mr0, esr0
+    esr_cap = esr0 + max_esr_regression_db
+
+    # Column-energy normalized scaling so perturbations respect each feature's natural scale
+    col_norms = np.linalg.norm(X64, axis=0)
+    active_cols = np.where(col_norms > 1e-6)[0]
+    if len(active_cols) == 0:
+        return w_init.astype(np.float32), {
+            "mr_stft_before_db": round(mr0, 4),
+            "mr_stft_after_db": round(mr0, 4),
+            "esr_before_db": round(esr0, 4),
+            "esr_after_db": round(esr0, 4),
+            "accepted_steps": 0,
+        }
+
+    w_scale = np.maximum(np.abs(w_best), 0.02 * (np.mean(np.abs(w_best)) + 1e-3))
+    rng = np.random.default_rng(seed)
+    accepted = 0
+    step = float(step_scale)
+
+    for it in range(n_iters):
+        # Mix single-channel high-weight sweeps and sparse multi-channel directions
+        cand_dir = np.zeros_like(w_best)
+        if it < min(12, len(active_cols)):
+            top_order = np.argsort(-np.abs(w_best[active_cols]))
+            idx = active_cols[top_order[it % len(top_order)]]
+            cand_dir[idx] = w_scale[idx]
+        else:
+            k_pick = min(6, len(active_cols))
+            chosen = rng.choice(active_cols, size=k_pick, replace=False)
+            cand_dir[chosen] = rng.normal(0.0, 1.0, size=k_pick) * w_scale[chosen]
+
+        improved = False
+        for sgn in (1.0, -1.0, 0.35, -0.35):
+            w_try = w_best + (sgn * step) * cand_dir
+            mr_try, esr_try = _eval(w_try)
+            if mr_try < best_mr - 1e-4 and esr_try <= esr_cap:
+                w_best = w_try
+                best_mr = mr_try
+                best_esr = esr_try
+                accepted += 1
+                improved = True
+                break
+        if not improved:
+            step *= 0.92
+
+    return w_best.astype(np.float32), {
+        "mr_stft_before_db": round(mr0, 4),
+        "mr_stft_after_db": round(best_mr, 4),
+        "esr_before_db": round(esr0, 4),
+        "esr_after_db": round(best_esr, 4),
+        "accepted_steps": accepted,
+    }

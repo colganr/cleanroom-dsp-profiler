@@ -1,10 +1,13 @@
 //! Clean-Room Pure-Rust Audio DSP Core (`cleanroom-dsp`).
 //!
 //! Provides zero-allocation building blocks for high-accuracy black-box profiled guitar
-//! amplifiers, overdrive pedals, and multi-microphone speaker cabinets:
+//! amplifiers, overdrive pedals, multi-microphone speaker cabinets, and time-based,
+//! modulation, and dynamics effects:
 //!
-//! - [`simd_ops`]: Hardware `DenormalGuard` (FTZ/DAZ), branchless `[7/6]` Padé `fast_tanh`,
-//!   and runtime-dispatched `AVX2+FMA` / `SSE2` / `NEON` FIR dot products.
+//! - [`simd_ops`]: `#[inline(never)]` hardware `DenormalGuard` (FTZ/DAZ), zero-`libm`
+//!   `fast_tanh` / `fast_powf_pos` / `fast_exp` / `fast_tan_svf`, closed-form 1st-order ADAA
+//!   primitives, branchless 4-point Hermite delay reader, and runtime-dispatched
+//!   `AVX2+FMA` / `SSE2` / `NEON` FIR dot products.
 //! - [`cepstral_fir`]: Zero-allocation real-cepstrum Hilbert minimum-phase FIR synthesis and
 //!   1D / 3D Bode tensor interpolation.
 //! - [`reservoir`]: Clean-room analytical multi-scale KONE recurrent state-space reservoirs.
@@ -13,6 +16,10 @@
 //!   3-stage invertible pole-zero tube/transformer spine.
 //! - [`pedal_core`]: 126-channel 3-pole zero-slope Wiener-Hammerstein overdrive engine.
 //! - [`cab_grid`]: Generic `ScalableCabEngine<const N_SLOTS: usize>` for 2D/3D quantized IR grids.
+//! - [`spring_reverb`]: 4-basis SVD Decay compression + 64-tap Wet Tone FIR (optional 4x 12 kHz tank).
+//! - [`delay_bbd`]: Hermite fractional delay + exact `loop_extra_delay` + 64-tap loop FIR + 30-ch BBD sat.
+//! - [`harmonic_trem`]: 128-tap dual-band SVD crossover + 21-pt LFO curves + optional 15-ch tube sat.
+//! - [`envelope_filter`]: Vactrol + Cytomic TPT 2-pole SVF envelope filter & soft-knee studio compressor.
 //! - [`nam_capture`]: Calibrated `12,288`-sample conditioning stimulus for `.nam` WaveNet export.
 //!
 //! Also exposes a clean C ABI (`#[no_mangle] pub extern "C"`) so the exact compiled Rust DSP
@@ -451,6 +458,69 @@ pub unsafe extern "C" fn cleanroom_eval_envelope_filter(
         gain_base: p[12],
         bp_mix: p[13],
         sweep_down: sweep_down != 0,
+        tau_dark_mem_s: 0.0,
+        tau_rel_slow_s: p[5],
+        ota_rail: 100.0,
+    };
+
+    for i in 0..n {
+        ys[i] = eng.process_sample(xs[i]);
+    }
+    0
+}
+
+/// Evaluates a `v1.2` 17-parameter 2-State CdS Vactrol + OTA Nonlinear TPT SVF Envelope Filter.
+///
+/// `params_17` order: `[f_hp_sc, f_lp_sc, sens_0, sens_exp, tau_atk_s, tau_rel_s, tau_opt_s,
+/// cv_pow, f_min_hz, f_max_hz, q_base, q_cv, gain_base, bp_mix, tau_dark_mem_s, tau_rel_slow_s,
+/// ota_rail]`.
+///
+/// # Safety
+/// - `x_in` and `y_out` must point to `n` valid `f32` elements.
+/// - `params_17` must point to `17` readable `f32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_envelope_filter_v2(
+    x_in: *const f32,
+    n: usize,
+    sr: f32,
+    drive_knob: f32,
+    peak_q_scale: f32,
+    slow_mult: f32,
+    sweep_down: i32,
+    params_17: *const f32,
+    y_out: *mut f32,
+) -> i32 {
+    if x_in.is_null() || params_17.is_null() || y_out.is_null() || n == 0 {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xs = slice::from_raw_parts(x_in, n);
+    let ys = slice::from_raw_parts_mut(y_out, n);
+    let p = slice::from_raw_parts(params_17, 17);
+
+    let mut eng = envelope_filter::EnvelopeFilterEngine::new(sr);
+    eng.drive_knob = drive_knob;
+    eng.peak_q_scale = peak_q_scale;
+    eng.slow_mult = slow_mult;
+    eng.params = envelope_filter::EnvelopeFilterParams {
+        f_hp_sc: p[0],
+        f_lp_sc: p[1],
+        sens_0: p[2],
+        sens_exp: p[3],
+        tau_atk_s: p[4],
+        tau_rel_s: p[5],
+        tau_opt_s: p[6],
+        cv_pow: p[7],
+        f_min_hz: p[8],
+        f_max_hz: p[9],
+        q_base: p[10],
+        q_cv: p[11],
+        gain_base: p[12],
+        bp_mix: p[13],
+        sweep_down: sweep_down != 0,
+        tau_dark_mem_s: p[14],
+        tau_rel_slow_s: p[15],
+        ota_rail: p[16],
     };
 
     for i in 0..n {
@@ -636,6 +706,151 @@ mod tests {
                     && y4.is_finite()
                     && y5.is_finite()
             );
+        }
+    }
+
+    #[test]
+    fn test_fast_math_powf_exp_log2_tan_accuracy() {
+        use crate::simd_ops::{fast_exp, fast_log2_pos, fast_powf_pos, fast_tan_svf};
+
+        for &base in &[0.005_f32, 0.1, 0.5, 1.0, 2.35, 10.0, 22.5] {
+            for &exp in &[0.25_f32, 0.5, 1.35, 2.9, 3.5] {
+                let exact = base.powf(exp);
+                let approx = fast_powf_pos(base, exp);
+                let rel = (exact - approx).abs() / exact.abs().max(1e-6);
+                assert!(
+                    rel < 5e-6,
+                    "fast_powf_pos({base}, {exp}): exact={exact} approx={approx} rel={rel}"
+                );
+            }
+        }
+        for i in -40..=40 {
+            let x = (i as f32) * 0.25;
+            let exact = x.exp();
+            let approx = fast_exp(x);
+            let rel = (exact - approx).abs() / exact.abs().max(1e-6);
+            assert!(rel < 5e-6, "fast_exp({x}): exact={exact} approx={approx}");
+        }
+        for &x in &[1e-5_f32, 0.01, 0.25, 1.0, 3.7, 100.0] {
+            let exact = x.log2();
+            let approx = fast_log2_pos(x);
+            assert!(
+                (exact - approx).abs() < 1e-5,
+                "fast_log2_pos({x}): exact={exact} approx={approx}"
+            );
+        }
+        for i in 1..=130 {
+            let w = (i as f32) * 0.01;
+            let exact = w.tan();
+            let approx = fast_tan_svf(w);
+            let rel = (exact - approx).abs() / exact.abs().max(1e-6);
+            assert!(
+                rel < 5e-5,
+                "fast_tan_svf({w}): exact={exact} approx={approx}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_adaa_primitives_bounds_symmetry_and_zero_nan() {
+        use crate::simd_ops::{
+            adaa_soft_knee_sample, adaa_soft_sat_sample, adaa_tanh_sample, ln_cosh_f64,
+        };
+
+        // Extreme values must never overflow ln(cosh(x))
+        assert!((ln_cosh_f64(0.0)).abs() < 1e-15);
+        assert!((ln_cosh_f64(1000.0) - (1000.0 - std::f64::consts::LN_2)).abs() < 1e-12);
+        assert!((ln_cosh_f64(-1000.0) - (1000.0 - std::f64::consts::LN_2)).abs() < 1e-12);
+
+        let mut p_t = 0.0_f32;
+        let mut p_s = 0.0_f32;
+        let mut p_k = 0.0_f32;
+        for n in 0..4096 {
+            let x = 2.5_f32 * ((n as f32) * 0.19).sin();
+            let yt = adaa_tanh_sample(x, &mut p_t);
+            let ys = adaa_soft_sat_sample(x, &mut p_s, 0.35, 0.30);
+            let yk = adaa_soft_knee_sample(x, &mut p_k, 0.40, 0.35, 2.5);
+            assert!(yt.is_finite() && (-1.0..=1.0).contains(&yt));
+            assert!(ys.is_finite() && (-0.301..=0.351).contains(&ys));
+            assert!(yk.is_finite() && (-0.351..=0.401).contains(&yk));
+        }
+
+        // Exact unit small-signal slope check for adaa_soft_knee_sample
+        let mut pk_lin = 0.0_f32;
+        let _ = adaa_soft_knee_sample(0.0, &mut pk_lin, 0.5, 0.5, 2.5);
+        let y_lin = adaa_soft_knee_sample(0.02, &mut pk_lin, 0.5, 0.5, 2.5);
+        assert!(
+            (y_lin - 0.01).abs() < 1e-5,
+            "Expected midpoint 0.01, got {y_lin}"
+        );
+    }
+
+    #[test]
+    fn test_denormal_guard_and_simd_dot_parity() {
+        let a: Vec<f32> = (0..1024).map(|i| ((i as f32) * 0.013).sin()).collect();
+        let b: Vec<f32> = (0..1024).map(|i| ((i as f32) * 0.029).cos()).collect();
+        let scalar: f32 = a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum();
+        let simd = dot_f32(&a, &b);
+        assert!((scalar - simd).abs() < 1e-3, "scalar={scalar} simd={simd}");
+
+        #[cfg(target_arch = "x86_64")]
+        #[allow(deprecated)]
+        unsafe {
+            let sse2 = crate::simd_ops::dot_f32_sse2(&a, &b);
+            assert!((sse2 - simd).abs() < 1e-3, "sse2={sse2} simd={simd}");
+            let before = std::arch::x86_64::_mm_getcsr();
+            {
+                let _g = DenormalGuard::new();
+                let inside = std::arch::x86_64::_mm_getcsr();
+                assert_eq!(
+                    inside & 0x8040,
+                    0x8040,
+                    "FTZ+DAZ must be enabled inside guard"
+                );
+            }
+            let after = std::arch::x86_64::_mm_getcsr();
+            assert_eq!(
+                before & 0x8040,
+                after & 0x8040,
+                "MXCSR FTZ+DAZ must restore cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn test_v12_cds_vactrol_ne570_bbd_adaa_spring_and_xfade() {
+        use crate::delay_bbd::DelayBbdEngine;
+        use crate::envelope_filter::EnvelopeFilterEngine;
+        use crate::harmonic_trem::HarmonicTremoloEngine;
+        use crate::spring_reverb::SpringReverbEngine;
+
+        let mut ef = EnvelopeFilterEngine::new(48_000.0);
+        ef.params.tau_dark_mem_s = 0.085;
+        ef.params.tau_rel_slow_s = 0.360;
+        ef.params.ota_rail = 0.75;
+
+        let mut dly = DelayBbdEngine::new(48_000.0, 500.0);
+        dly.delay_samples = 300.0;
+        dly.delay_xfade_enabled = true;
+        dly.bbd_compander_enabled = true;
+
+        let mut rev = SpringReverbEngine::new(256, true);
+        rev.dwell_sat_enabled = true;
+
+        let mut trem = HarmonicTremoloEngine::new(48_000.0);
+        trem.c0_mean = 0.7;
+        trem.c0_amp = 0.3;
+        trem.bias_throb_depth = 0.12;
+
+        for n in 0..2048 {
+            if n == 512 {
+                dly.delay_samples = 720.0; // Trigger C^1 dual-tap crossfade mid-stream
+            }
+            let x = 0.35 * ((n as f32) * 0.05).sin();
+            assert!(ef.process_sample(x).is_finite());
+            assert!(dly.process_sample(x).is_finite());
+            assert!(rev.process_sample(x).is_finite());
+            assert!(trem.process_sample(x).is_finite());
         }
     }
 }

@@ -127,3 +127,58 @@ def test_cross_platform_wav_pair_cli_roundtrip(tmp_path: Path):
     assert rc == 0
     assert (tmp_path / "out" / "captured_amp_weights.rs").is_file()
     assert (tmp_path / "out" / "crossplatformtest.nam").is_file()
+
+
+def test_pareto_mr_stft_polish_and_cab_tof_alignment():
+    from amp_profiler.cab_grid import align_cab_grid_tof, audit_cab_grid_tof
+    from amp_profiler.nonlinear_fit import fit_amp_180_weights
+
+    # 1. Verify Pareto MR-STFT spectral polish preserves held-out accuracy & computes MR-STFT metric
+    sr = SR_DEFAULT
+    stim, slices = build_15s_composite_stimulus(sr=sr)
+    s_cal = slice(*slices["calibration"])
+    s_ho = slice(*slices["heldout_test"])
+    amp = SyntheticAmpBackend(sr=sr)
+    onset, _ = amp.probe_onset_latency()
+    amp.set_param(SyntheticAmpBackend.PID_GAIN, 0.55)
+    h_tot = capture_bipolar_ir(amp, ir_len=1024, onset=onset, imp_amp=1e-4)
+    h_post = measure_post_ir_hard_sat(amp, post_len=64, drive_amp=0.35, n_tones=24, sr=sr)
+    h_pre = deconvolve_pre_from_total(h_tot, h_post, pre_len=1024)
+    y_full = amp.render_mono(stim)
+    y = np.zeros_like(y_full)
+    y[: len(y_full) - onset] = y_full[onset:]
+
+    u_cal = np.convolve(stim[s_cal].astype(np.float64), h_pre.astype(np.float64))[: len(stim[s_cal])].astype(np.float32)
+    w_pol = fit_amp_180_weights(u_cal, y[s_cal], h_post=h_post, sr=sr, spectral_polish=True)
+    u_ho = np.convolve(stim[s_ho].astype(np.float64), h_pre.astype(np.float64))[: len(stim[s_ho])].astype(np.float32)
+    bridge = get_rust_bridge(allow_missing=True)
+    if bridge is not None:
+        y_nl = bridge.render_amp_core(u_ho, w_pol, sr=sr)
+    else:
+        phi, sat0, pp, pz = eval_amp_features(u_ho, sr=sr, prefer_rust=False)
+        y_nl = apply_post_inv_shelf(sat0 + phi @ w_pol, pp, pz)
+    y_pred = np.convolve(y_nl.astype(np.float64), h_post.astype(np.float64))[: len(y_nl)].astype(np.float32)
+    m = compute_null_metrics(y[s_ho], y_pred, sr=sr, label="Polished Amp")
+    assert m.corr_pct > 99.0
+    assert m.mr_stft_db < 1.5, f"Expected low MR-STFT error, got {m.mr_stft_db} dB"
+
+    # 2. Verify Cab Grid Time-of-Flight (ToF) audit detects distance lag and aligns phase cleanly
+    ir_len = 256
+    t = np.arange(ir_len, dtype=np.float64)
+    base_ir = (np.exp(-t / 14.0) * np.sin(2.0 * np.pi * 0.08 * t + 0.3)).astype(np.float32)
+    # 3 distance knots shifted by 0, 5, and 11 samples (severe comb-filter risk if blended raw)
+    irs = np.zeros((3, ir_len), dtype=np.float32)
+    irs[0] = base_ir
+    irs[1, 5:] = base_ir[:-5]
+    irs[2, 11:] = base_ir[:-11]
+
+    rep_before = audit_cab_grid_tof(irs, num_cabs=1, num_mics=1, n_pos=1, n_dist=3, n_angle=1)
+    assert rep_before["comb_risk"] is True
+    assert abs(rep_before["max_tof_spread_samples"] - 11.0) < 0.2
+
+    aligned, delays = align_cab_grid_tof(irs, num_cabs=1, num_mics=1, n_pos=1, n_dist=3, n_angle=1)
+    assert abs(float(delays[1]) - 5.0) < 0.2
+    assert abs(float(delays[2]) - 11.0) < 0.2
+    rep_after = audit_cab_grid_tof(aligned, num_cabs=1, num_mics=1, n_pos=1, n_dist=3, n_angle=1)
+    assert rep_after["comb_risk"] is False
+    assert rep_after["max_tof_spread_samples"] < 0.15

@@ -94,3 +94,20 @@ Unconstrained least squares over wide-scale zero-slope channels often assigns la
 Always solve:
 $$\left(X^T W X + \operatorname{diag}\!\left(m_c \cdot (\lambda_{\text{rel}} \bar{d} + 0.5 \lambda_{\text{rel}} d_c + \lambda_{\text{abs}})\right)\right) w = X^T W r$$
 where $d_c = (X^T W X)_{cc}$, $\bar{d} = \operatorname{mean}(d)$, and $m_c \ge 1$ applies extra penalty to high-threshold branches (e.g., $m_c = 3.0$ on wide-headroom amp branches and $m_c = 1 + (s_i / 4.0)^2$ on pedal scales).
+
+---
+
+## 6. High-Resolution 9-Bracket Grids, Coupled Pareto `MR-STFT` Polish & 1st-Order ADAA (`v1.2+`)
+
+### 6.1 9-Bracket Gain Grid (`AMP_GAIN_BRACKETS_9`)
+For amps with pronounced clean-to-crunch transition knees, capturing `9` brackets (`[0.15, 0.30, 0.40, 0.50, 0.60, 0.70, 0.75, 0.85, 1.00]`, defined in both `amp_core.rs` and `nonlinear_fit.py`) eliminates mid-knob interpolation sag compared to coarse 5-point grids.
+
+### 6.2 Coupled Pareto Multi-Resolution STFT (`MR-STFT`) Spectral Polish
+Pure time-domain ESR weights fundamental energy heavily (`80–400 Hz`) and can leave `0.5–1.5 dB` error in upper harmonics (`2–10 kHz`). `polish_weights_pareto_mr_stft()` refines the closed-form ridge solution by searching top-energy & sparse basis directions under a **strict Pareto gate**:
+- Accept a perturbation **only** if Multi-Resolution STFT log-magnitude error (`[256, 512, 1024]` Hann windows, `60 Hz – 12 kHz`) strictly decreases **and** time-domain ESR stays within `+0.15 dB` of the ridge baseline.
+- Verified via `verify.py::compute_mr_stft_loss()` (`MR-STFT dB` column in the held-out scorecard).
+
+### 6.3 Closed-Form Zero-`libm` 1st-Order ADAA (`simd_ops.rs`)
+To suppress harmonic aliasing in high-gain waveshapers, BBD bucket rails, and spring-tank dwell drivers without `4×–8×` brute-force oversampling, `simd_ops.rs` provides overflow-safe `f64` antiderivative anti-aliasing (`ln_cosh_f64` accurate to `< 1e-15` for all finite `x`):
+$$y_{\text{ADAA}}[n] = \begin{cases} \dfrac{F(x[n]) - F(x[n-1])}{x[n] - x[n-1]} & |x[n] - x[n-1]| \ge 10^{-5} \\[8pt] \tfrac{1}{2}\left(f(x[n]) + f(x[n-1])\right) & |x[n] - x[n-1]| < 10^{-5} \end{cases}$$
+Available as `adaa_tanh_sample`, `adaa_soft_sat_sample` ($F(v) = c^2 \ln\cosh(v/c)$), and `adaa_soft_knee_sample` ($C^2$-continuous linear-to-`tanh` knee with exact $F'(v) = f(v)$ everywhere). Remember: 1st-order ADAA introduces `0.5` samples of group delay, and callers must zero `x_prev` inside `reset()`.

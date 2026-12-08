@@ -27,7 +27,8 @@ from __future__ import annotations
 import math
 import numpy as np
 from .backends.base import TargetBackend
-from .nonlinear_fit import soft_sat_vec, solve_scale_penalized_ridge
+from .linear_bode import ir_to_bode64, synthesize_min_phase_ir
+from .nonlinear_fit import fast_tanh_f32, soft_sat_vec, solve_scale_penalized_ridge
 from .rust_bridge import get_rust_bridge
 
 SR_DEFAULT = 48_000
@@ -80,10 +81,12 @@ def profile_reverb_svd(
     n_steps: int = 21,
     tone_fir_len: int = 64,
     imp_amp: float = 0.08,
+    min_phase_tone: bool = False,
 ) -> dict:
     """
     Profiles a reverb module into `n_basis` SVD impulse-response basis vectors,
-    `n_steps` decay projection weights, optional causal Wet Tone FIRs, and Dry/Wet Mix laws.
+    `n_steps` decay projection weights, optional causal (or cepstrally minimum-phase when
+    `min_phase_tone=True`) Wet Tone FIRs, and Dry/Wet Mix laws.
     """
     pre_pad = 256
     total = pre_pad + onset + ir_len + 256
@@ -167,6 +170,18 @@ def profile_reverb_svd(
             backend.settle(full=False)
             yt = backend.render_mono(imp[: start + eval_n]).astype(np.float64) / imp_amp
             h_t, c_t = _solve_causal_toeplitz_fir(ref_t10, yt[start : start + eval_n], fir_len=tone_fir_len)
+            if min_phase_tone:
+                # Fold Toeplitz magnitude into zero-excess-phase minimum-phase FIR via real cepstrum
+                mag_db = ir_to_bode64(h_t, sr=backend.sr)
+                dirac = np.zeros(tone_fir_len, dtype=np.float32)
+                dirac[0] = 1.0
+                h_t = synthesize_min_phase_ir(dirac, mag_db, sr=backend.sr, out_len=tone_fir_len, fade_len=8)
+                pred_mp = np.convolve(ref_t10, h_t.astype(np.float64))[: len(ref_t10)]
+                tgt_seg = yt[start : start + eval_n]
+                c_t = float(
+                    np.dot(tgt_seg, pred_mp)
+                    / (np.linalg.norm(tgt_seg) * np.linalg.norm(pred_mp) + 1e-12)
+                ) * 100.0
             tone_firs[idx] = h_t
             tone_corrs.append(c_t)
 
@@ -512,6 +527,92 @@ def eval_envelope_filter_py(
     return out
 
 
+def eval_envelope_filter_v2_py(
+    x_in: np.ndarray,
+    params_17: np.ndarray,
+    sr: float = SR_DEFAULT,
+    drive_knob: float = 0.60,
+    peak_q_scale: float = 1.0,
+    slow_mult: float = 1.0,
+    sweep_down: bool = False,
+) -> np.ndarray:
+    """
+    Pure-Python reference matching `v1.2` `dsp-core-rust/src/envelope_filter.rs`
+    (2-state CdS photocell dark-history memory + internal OTA nonlinear ZDF TPT SVF).
+
+    `params_17` = 14 base params + `[tau_dark_mem_s, tau_rel_slow_s, ota_rail]`.
+    """
+    p = [float(v) for v in params_17]
+    (
+        f_hp, f_lp, sens_0, sens_exp, tau_atk, tau_rel, tau_opt,
+        cv_pow, f_min, f_max, q_base, q_cv, g_base, bp_mix,
+        tau_dark_mem, tau_rel_slow, ota_rail,
+    ) = p
+    x = np.asarray(x_in, dtype=np.float64)
+    n = len(x)
+    out = np.zeros(n, dtype=np.float32)
+
+    a_hp = math.exp(-2.0 * math.pi * f_hp / sr)
+    a_lp = math.exp(-2.0 * math.pi * f_lp / sr)
+    slow = max(slow_mult, 0.25)
+    a_atk = math.exp(-1.0 / (max(tau_atk, 1e-4) * slow * sr))
+    a_rel = math.exp(-1.0 / (max(tau_rel, 1e-3) * slow * sr))
+    a_opt = math.exp(-1.0 / (max(tau_opt, 1e-4) * slow * sr))
+    a_mem = math.exp(-1.0 / (max(tau_dark_mem, 1e-3) * slow * sr)) if tau_dark_mem > 0.0 else 0.0
+    sens = sens_0 * ((0.15 + 0.85 * max(0.0, min(1.0, drive_knob))) ** sens_exp)
+    cv_p = max(cv_pow, 0.25)
+    mix_bp = max(0.0, min(1.0, bp_mix))
+    use_ota = ota_rail < 25.0 and ota_rail > 1e-4
+
+    sc_hp_x1 = sc_hp_y1 = sc_lp_y1 = env_rect = env_dark_mem = env_opt = ic1 = ic2 = 0.0
+    for i in range(n):
+        xi = float(x[i])
+        sc_hp = a_hp * (sc_hp_y1 + xi - sc_hp_x1)
+        sc_hp_x1 = xi
+        sc_hp_y1 = sc_hp
+        sc_lp_y1 = a_lp * sc_lp_y1 + (1.0 - a_lp) * sc_hp
+
+        rect = abs(sc_lp_y1)
+        if rect > env_rect:
+            c = a_atk
+            if tau_dark_mem > 0.0:
+                mem_drive = min(1.5, rect * sens)
+                env_dark_mem = a_mem * env_dark_mem + (1.0 - a_mem) * mem_drive
+        elif tau_dark_mem > 0.0:
+            mem_drive = min(1.5, rect * sens)
+            env_dark_mem = a_mem * env_dark_mem + (1.0 - a_mem) * mem_drive
+            m01 = max(0.0, min(1.0, env_dark_mem))
+            tau_eff = max(1e-3, tau_rel + (tau_rel_slow - tau_rel) * m01)
+            c = math.exp(-1.0 / (tau_eff * slow * sr))
+        else:
+            c = a_rel
+        env_rect = c * env_rect + (1.0 - c) * rect
+        env_opt = a_opt * env_opt + (1.0 - a_opt) * env_rect
+
+        raw_cv = min(10.0, max(0.0, env_opt * sens))
+        cv = (raw_cv / (1.0 + raw_cv)) ** cv_p
+        sweep = (1.0 - cv) if sweep_down else cv
+        fc = min(sr * 0.42, max(40.0, f_min + (f_max - f_min) * sweep))
+        q = min(28.0, max(0.6, (q_base + q_cv * cv) * peak_q_scale))
+
+        w = min(1.35, max(0.0, math.pi * fc / sr))
+        w2 = w * w
+        g = (w * (945.0 - w2 * (105.0 - w2))) / max(945.0 - w2 * (420.0 - 15.0 * w2), 1e-6)
+        k = 1.0 / q
+        a1 = 1.0 / (1.0 + g * (g + k))
+        a2 = g * a1
+        a3 = g * a2
+
+        ic1_nl = (ota_rail * float(fast_tanh_f32(np.float32(ic1 / ota_rail)))) if use_ota else ic1
+        v3 = xi - ic2
+        v1 = a1 * ic1_nl + a2 * v3
+        v2 = ic2 + a2 * ic1_nl + a3 * v3
+        ic1 = 2.0 * v1 - ic1_nl
+        ic2 = 2.0 * v2 - ic2
+        out[i] = ((1.0 - mix_bp) * v2 + mix_bp * v1) * g_base
+    return out
+
+
 def profile_envelope_filter(
     backend: TargetBackend,
     pid_drive: int,
@@ -522,12 +623,14 @@ def profile_envelope_filter(
     n_rounds: int = 6,
     sweep_down: bool = False,
     seed: int = 42,
+    use_cds_vactrol_v2: bool = False,
 ) -> dict:
     """
     Profiles a dynamic Vactrol + SVF Envelope Filter:
       1. Sweeps `Peak` with small-signal `1e-3` impulses to extract equivalent SVF Q & DC gain.
-      2. Optimizes the 14 physical Vactrol+SVF parameters on disjoint dynamic DI across 3 corners
-         (Rust FFI accelerated when compiled).
+      2. Optimizes the 14 physical Vactrol+SVF parameters (or 17 parameters when
+         `use_cds_vactrol_v2=True`, adding 2-state CdS dark-history memory + internal OTA
+         nonlinear SVF saturation) on disjoint dynamic DI across 3 corners.
     """
     sr = backend.sr
     # 1. Small-signal Peak -> Q curve
@@ -574,8 +677,19 @@ def profile_envelope_filter(
         [65.0, 450.0, 22.0, 2.5, 0.008, 0.22, 0.014, 2.0, 200.0, 1600.0, 4.5, 0.5, 1.0, 0.25],
         dtype=np.float32,
     )
+    if use_cds_vactrol_v2:
+        bounds.extend([(0.010, 0.45), (0.12, 0.90), (0.25, 12.0)])
+        p_best = np.concatenate([p_best, np.array([0.085, 0.38, 1.2], dtype=np.float32)])
 
     def _eval(p_vec: np.ndarray, drv: float, q_sc: float) -> np.ndarray:
+        if use_cds_vactrol_v2:
+            if bridge is not None and getattr(bridge, "_has_env_v2", False):
+                return bridge.eval_envelope_filter_v2(
+                    x_cal, p_vec, sr=sr, drive_knob=drv, peak_q_scale=q_sc, slow_mult=1.0, sweep_down=sweep_down
+                )
+            return eval_envelope_filter_v2_py(
+                x_cal, p_vec, sr=sr, drive_knob=drv, peak_q_scale=q_sc, slow_mult=1.0, sweep_down=sweep_down
+            )
         if bridge is not None:
             return bridge.eval_envelope_filter(
                 x_cal, p_vec, sr=sr, drive_knob=drv, peak_q_scale=q_sc, slow_mult=1.0, sweep_down=sweep_down
@@ -633,12 +747,15 @@ def profile_envelope_filter(
         a, b = yt[s0 : n - onset], yp[s0 : n - onset]
         corrs.append(float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12)) * 100.0)
 
-    return {
+    out_dict = {
         "peak_q": peak_q,
         "peak_gain": peak_g,
-        "params_14": p_best,
+        "params_14": p_best[:14],
         "fit_mean_corr_pct": round(float(np.mean(corrs)), 3),
     }
+    if use_cds_vactrol_v2:
+        out_dict["params_17"] = p_best
+    return out_dict
 
 
 # =============================================================================

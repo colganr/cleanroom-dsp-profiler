@@ -9,13 +9,15 @@
 //! preservation of the Wiener-Hammerstein small-signal Bode response `H_pre(f) * H_post(f)`.
 
 use crate::reservoir::{AmpReservoirSpec, AMP_RESERVOIR_DEFAULT};
-use crate::simd_ops::{fast_powf_pos, fast_tanh};
+use crate::simd_ops::{fast_exp, fast_powf_pos, fast_tanh};
 use std::f32::consts::PI;
 
 pub const AMP_CHANNELS: usize = 180;
 pub const AMP_BRANCHES: usize = 14;
 pub const AMP_RING_LEN: usize = 32;
 pub const AMP_DEFAULT_BRACKETS: [f32; 5] = [0.15, 0.35, 0.55, 0.75, 1.00];
+/// High-resolution 9-bracket amp gain grid (`v1.2+`) for smoother edge-of-breakup transitions.
+pub const AMP_DEFAULT_BRACKETS_9: [f32; 9] = [0.15, 0.30, 0.40, 0.50, 0.60, 0.70, 0.75, 0.85, 1.00];
 
 // Precomputed 48 kHz coefficients (zero exp() in hot sample loop)
 const P_POLE_48K: f32 = 0.988_934_9_f32; // exp(-2*pi*85 / 48000)
@@ -69,6 +71,41 @@ pub fn soft_sat_sample(x: f32, cp: f32, cn: f32, knee: f32, inv_knee: f32) -> f3
         return c.copysign(x);
     }
     x / fast_powf_pos(1.0_f32 + fast_powf_pos(r, knee), inv_knee)
+}
+
+/// Dual-knee asymmetric soft saturator (separate positive/negative knees, zero `libm`).
+///
+/// Useful for modeling asymmetric JFET gate-diode clamps and triode stages whose positive
+/// grid-conduction knee is sharper than negative cutoff rounding.
+#[inline(always)]
+pub fn soft_sat_2k_sample(
+    x: f32,
+    cp: f32,
+    cn: f32,
+    kp: f32,
+    inv_kp: f32,
+    kn: f32,
+    inv_kn: f32,
+) -> f32 {
+    if x >= 0.0_f32 {
+        let r = x / cp;
+        if r <= 0.004_f32 {
+            return x;
+        }
+        if r >= 24.0_f32 {
+            return cp;
+        }
+        x / fast_powf_pos(1.0_f32 + fast_powf_pos(r, kp), inv_kp)
+    } else {
+        let r = -x / cn;
+        if r <= 0.004_f32 {
+            return x;
+        }
+        if r >= 24.0_f32 {
+            return -cn;
+        }
+        x / fast_powf_pos(1.0_f32 + fast_powf_pos(r, kn), inv_kn)
+    }
 }
 
 /// Bounded Zero-Slope 12AX7 Triode Transconductance "Bloom" Base Saturator.
@@ -270,18 +307,18 @@ fn sample_rate_coeffs(sr: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, 
     } else {
         let k = -2.0 * PI / sr.max(8_000.0);
         (
-            (k * 85.0).exp(),
-            (k * (85.0 * 1.34)).exp(),
-            (k * 35.0).exp(),
-            (k * 180.0).exp(),
-            (k * 383.0).exp(),
-            (k * 720.0).exp(),
-            (k * 1200.0).exp(),
-            (k * 2400.0).exp(),
-            (k * 95.0).exp(),
-            (k * 12.0).exp(),
-            (k * 16.0).exp(),
-            (k * 28.0).exp(),
+            fast_exp(k * 85.0),
+            fast_exp(k * (85.0 * 1.34)),
+            fast_exp(k * 35.0),
+            fast_exp(k * 180.0),
+            fast_exp(k * 383.0),
+            fast_exp(k * 720.0),
+            fast_exp(k * 1200.0),
+            fast_exp(k * 2400.0),
+            fast_exp(k * 95.0),
+            fast_exp(k * 12.0),
+            fast_exp(k * 16.0),
+            fast_exp(k * 28.0),
         )
     }
 }
@@ -620,11 +657,11 @@ impl TubeSpineState {
     #[inline(always)]
     pub fn process_preamp(&mut self, u_pre: f32, sr: f32, sp: &TubeSpineParams) -> f32 {
         let k = -2.0 * PI / sr.max(8_000.0);
-        let p1 = (k * sp.f_p1).exp();
+        let p1 = fast_exp(k * sp.f_p1);
         let q1 = (1.0 - sp.g_dc1 * (1.0 - p1)).clamp(0.0, 0.9997);
-        let a_env1 = 1.0 - (k * sp.f_env1).exp();
+        let a_env1 = 1.0 - fast_exp(k * sp.f_env1);
 
-        let p2 = (k * sp.f_p2).exp();
+        let p2 = fast_exp(k * sp.f_p2);
         let q2 = (1.0 - sp.g_dc2 * (1.0 - p2)).clamp(0.0, 0.9997);
 
         let w1 = u_pre - p1 * self.u0_z1 + q1 * self.w1_z1;
@@ -657,9 +694,9 @@ impl TubeSpineState {
     #[inline(always)]
     pub fn process_power_stage(&mut self, y_pi: f32, sr: f32, sp: &TubeSpineParams) -> f32 {
         let k = -2.0 * PI / sr.max(8_000.0);
-        let px = (k * sp.f_px).exp();
+        let px = fast_exp(k * sp.f_px);
         let qx = (1.0 - sp.g_dcx * (1.0 - px)).clamp(0.0, 0.9997);
-        let a_sag = 1.0 - (k * 18.0).exp();
+        let a_sag = 1.0 - fast_exp(k * 18.0);
 
         let wx = y_pi - px * self.ypi_z1 + qx * self.wx_z1;
         self.ypi_z1 = y_pi;

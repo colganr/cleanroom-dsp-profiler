@@ -10,7 +10,7 @@
 //!   dilations `[0, 1, 2, 4, 8]`) calibrated cleanly at `Intensity = 0.0` (phase-locked).
 
 use crate::amp_core::soft_sat_sample;
-use crate::simd_ops::dot_stereo_f32;
+use crate::simd_ops::{dot_stereo_f32, fast_exp};
 use std::f32::consts::TAU;
 
 pub const TREM_FIR_LEN: usize = 128;
@@ -39,10 +39,16 @@ pub struct HarmonicTremoloEngine {
     pub sat_knee: f32,
     pub sat_weights: [f32; TREM_SAT_CHANNELS],
 
+    /// Optional tube cathode-bias envelope throb depth (`v1.2+`, `0.0` = disabled).
+    pub bias_throb_depth: f32,
+
     hist: [f32; TREM_FIR_LEN * 2],
     wp: usize,
     sat_ring: [[f32; TREM_RING_LEN]; 3],
     sat_wp: usize,
+    bias_env: f32,
+    c_sr: f32,
+    a_bias_env: f32,
 }
 
 impl Default for HarmonicTremoloEngine {
@@ -71,10 +77,14 @@ impl HarmonicTremoloEngine {
             sat_cn0: 0.35,
             sat_knee: 2.2,
             sat_weights: [0.0; TREM_SAT_CHANNELS],
+            bias_throb_depth: 0.0,
             hist: [0.0; TREM_FIR_LEN * 2],
             wp: 0,
             sat_ring: [[0.0; TREM_RING_LEN]; 3],
             sat_wp: 0,
+            bias_env: 0.0,
+            c_sr: sr.max(8_000.0),
+            a_bias_env: fast_exp(-TAU * 14.0 / sr.max(8_000.0)),
         }
     }
 
@@ -84,6 +94,7 @@ impl HarmonicTremoloEngine {
         self.lfo_phase = 0.0;
         self.sat_ring = [[0.0; TREM_RING_LEN]; 3];
         self.sat_wp = 0;
+        self.bias_env = 0.0;
     }
 
     /// Interpolates LFO speed and SVD crossover modulation curves from 21-point profiled tables.
@@ -132,7 +143,20 @@ impl HarmonicTremoloEngine {
             self.lfo_phase -= 1.0;
         }
 
-        let u = (self.c0_mean + self.c0_amp * lfo) * y0 + (self.c1_mean + self.c1_amp * lfo) * y1;
+        let mut u =
+            (self.c0_mean + self.c0_amp * lfo) * y0 + (self.c1_mean + self.c1_amp * lfo) * y1;
+
+        if self.bias_throb_depth > 0.0 {
+            let sr = self.sr.max(8_000.0);
+            if sr != self.c_sr {
+                self.c_sr = sr;
+                self.a_bias_env = fast_exp(-TAU * 14.0 / sr);
+            }
+            self.bias_env = self.a_bias_env * self.bias_env + (1.0 - self.a_bias_env) * u.abs();
+            let throb =
+                (1.0 - self.bias_throb_depth * self.bias_env * (0.5 + 0.5 * lfo)).clamp(0.5, 1.25);
+            u *= throb;
+        }
 
         if !self.tube_sat_enabled {
             return u;

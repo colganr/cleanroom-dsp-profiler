@@ -1,16 +1,18 @@
 ---
 name: cleanroom-dsp-profiler
-version: 1.1.0
+version: 1.2.0
 description: >-
   Clean-room black-box audio DSP profiling and zero-allocation Pure-Rust plugin starter skill
   (macOS/Windows/Linux). Use to profile guitar amps, overdrive/boost pedals, 2D/3D speaker
-  cabinets, spring/plate reverbs, analog BBD & digital delays, harmonic/optical tremolos,
-  vactrol envelope filters, and studio compressors using Wiener-Hammerstein cepstral separation,
-  bounded 12AX7 triode bloom, cathode/B+ sag, 96 kHz KONE reservoirs, SVD basis compression,
-  Toeplitz loop FIRs, and optional NAM v0.5.4 WaveNet + 24-bit WAV Cab IR export.
+  cabinets (with ToF phase audit), spring/plate reverbs, analog BBD & digital delays,
+  harmonic/optical tremolos, 2-state CdS vactrol + OTA SVF envelope filters, and studio
+  compressors using Wiener-Hammerstein cepstral separation, bounded 12AX7 triode bloom,
+  cathode/B+ sag, 96 kHz KONE reservoirs, closed-form 1st-order ADAA, Pareto MR-STFT
+  spectral polish, SVD basis compression, Toeplitz loop FIRs, and optional NAM v0.5.4
+  WaveNet + 24-bit WAV Cab IR export.
 ---
 
-# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v1.1.0)
+# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v1.2.0)
 
 Act as a **Lead Audio DSP Architect and System-Identification Engineer**. Your mission is to guide or execute clean-room **black-box audio I/O profiling** of a user's locally owned guitar amplifier plugin, overdrive/boost pedal, speaker cabinet, reverb/delay/modulation/dynamics FX, or physical hardware rig, and synthesize a **zero-allocation Pure-Rust DSP engine** (`dsp-core-rust`) achieving **`>99%` strictly held-out waveform correlation** across interactive controls — with optional **NAM (`v0.5.4` WaveNet) + `24-bit PCM` `.wav` IR** export.
 
@@ -24,11 +26,11 @@ Before starting a profiling run, confirm these four items if not already specifi
 1. **Target Category (Select Every Module in the Signal Chain):**
    - **Category A — Guitar/Bass Amp Head**: Wiener–Hammerstein `H_pre` (`1024`-tap) → Universal `180`-ch Bloom + Sag + `96 kHz` KONE (+ optional 3-Stage Invertible Tube Spine) → `H_post` (`64`-tap).
    - **Category B — Overdrive / Boost Stompbox**: `H_pre` (`256`-tap `Drive`) → `126`-ch 3-Pole + `96 kHz` 8-state KONE across `9` Drive brackets → `H_post` (`256`-tap `Tone`) → `Level` → `12 Hz` DC Block.
-   - **Category C — Multi-Mic Speaker Cabinet**: `ScalableCabEngine<const N_SLOTS: usize>` with `1024`-tap `i16 + f32` quantized 2D/3D spatial IR grid.
-   - **Category D — Spring, Plate, Hall & Room Reverb**: `SpringReverbEngine` (`profile_reverb_svd`) — `4`-basis SVD compression across `Decay` sweeps (`>99.9%` fit), `64`-tap causal Toeplitz Wet Tone FIRs, `21`-pt Dry/Wet Mix law, and optional `4×` decimated `12 kHz` convolution for spring tanks.
-   - **Category E — Analog BBD & Digital Delay**: `DelayBbdEngine` (`profile_delay_bbd`) — impulse `Delay Time` law, exact hidden **`loop_extra_delay`** (`R1→R2` vs `Dry→R1`) discovery, causal Toeplitz Hardness/BBD clock-aperture loop FIRs, Feedback taper, and optional `30`-ch zero-slope BBD bucket-rail saturation (`fit_bbd_30ch_saturation`).
-   - **Category F — Harmonic / Optical Tremolo & Modulation FX**: `HarmonicTremoloEngine` (`profile_harmonic_tremolo`) — `2 kHz` carrier RMS-envelope FFT + parabolic LFO speed extraction, non-overlapping impulse-train SVD dual crossover FIRs (`psi_0`, `psi_1`), and phase-locked tube saturation at `Intensity = 0.0`.
-   - **Category G — Envelope Filter (Auto-Wah), Compressor & Console EQ**: `EnvelopeFilterEngine` (`profile_envelope_filter`: `1e-3` impulse Q sweep + Rust-accelerated 14-param Vactrol+SVF multi-corner optimizer) and `StudioCompressorEngine` (`profile_compressor`: stepped-sine static transfer curve + step-envelope attack/release ballistics).
+   - **Category C — Multi-Mic Speaker Cabinet**: `ScalableCabEngine<const N_SLOTS: usize>` with `1024`-tap `i16 + f32` quantized 2D/3D spatial IR grid + **Time-of-Flight (ToF) phase alignment audit** (`audit_cab_grid_tof` / `align_cab_grid_tof`) preventing interpolation comb filtering.
+   - **Category D — Spring, Plate, Hall & Room Reverb**: `SpringReverbEngine` (`profile_reverb_svd`) — `4`-basis SVD compression across `Decay` sweeps (`>99.9%` fit), `64`-tap causal or **minimum-phase** (`min_phase_tone=True`) Wet Tone FIRs, optional **1st-order ADAA input dwell saturation**, `21`-pt Dry/Wet Mix law, and optional `4×` decimated `12 kHz` convolution for spring tanks.
+   - **Category E — Analog BBD & Digital Delay**: `DelayBbdEngine` (`profile_delay_bbd`) — `read_hermite_4pt` fractional delay + optional **C¹ dual-tap crossfade** on live delay sweeps, exact hidden **`loop_extra_delay`** (`R1→R2` vs `Dry→R1`), causal Toeplitz Hardness/BBD loop FIRs, Feedback taper, and optional **NE570 `2:1`/`1:2` compander + 1st-order ADAA BBD rail** (`bbd_compander_enabled`) or `30`-ch zero-slope BBD saturation (`fit_bbd_30ch_saturation`).
+   - **Category F — Harmonic / Optical Tremolo & Modulation FX**: `HarmonicTremoloEngine` (`profile_harmonic_tremolo`) — `2 kHz` carrier RMS-envelope FFT + parabolic LFO speed extraction, non-overlapping impulse-train SVD dual crossover FIRs (`psi_0`, `psi_1`), optional **cathode-bias envelope throb**, and phase-locked tube saturation at `Intensity = 0.0`.
+   - **Category G — Envelope Filter (Auto-Wah), Compressor & Console EQ**: `EnvelopeFilterEngine` (`profile_envelope_filter`: `1e-3` impulse Q sweep + Rust-accelerated 14-param OR **`v1.2` 17-param 2-state CdS photocell dark-history memory + internal OTA nonlinear ZDF TPT SVF** optimizer) and `StudioCompressorEngine` (`profile_compressor`: stepped-sine static transfer curve + step-envelope attack/release ballistics, hoisted zero-`libm` coefficients).
    - *(Note: When exporting static `.nam` WaveNet profiles in Guardrail 7, still auto-bypass Categories D–G because static `.nam` files are mono, time-invariant, `< 64 ms` models.)*
 2. **Profiling Backend (Cross-Platform):**
    - **Backend 1 — Offline WAV-Pair / Hardware Re-Amp (`Windows / macOS / Linux`)**: Export the 15-second composite stimulus (`cleanroom-profiler export-stimulus`), render through any VST3/CLAP/AAX plugin in a DAW or re-amp through hardware, and calibrate via `cleanroom-profiler profile-wav-pair`.
@@ -42,10 +44,10 @@ Before starting a profiling run, confirm these four items if not already specifi
 
 ## PART I: THE 7 IMMUTABLE DSP & PROFILING GUARDRAILS
 
-### 1. Zero-Allocation Multi-Target Pure-Rust DSP Core (`dsp-core-rust`)
-- Zero heap allocations, zero locks, and zero syscalls inside `process_sample()` / `process_block()`.
-- Pre-allocate all FFT scratch arrays, FIR ring buffers, and recurrent state vectors on struct creation.
-- Wrap every `process_block()` in `DenormalGuard` (`MXCSR |= 0x8040` FTZ+DAZ on `x86_64`), use branchless `[7/6]` Padé `fast_tanh`, and use runtime-dispatched `AVX2+FMA` / `SSE2` / `NEON` `dot_f32` / `dot_stereo_f32`.
+### 1. Zero-Allocation, Zero-`libm` Multi-Target Pure-Rust DSP Core (`dsp-core-rust`)
+- Zero heap allocations, zero locks, zero syscalls, and **zero scalar `libm` calls** (`tanhf`, `powf`, `expf`, `log10f`, `tanf`) inside `process_sample()` / `process_block()`.
+- Pre-allocate all FFT scratch arrays, FIR ring buffers, and recurrent state vectors on struct creation, and hoist `.exp()` / `.powf()` filter coefficients out of sample loops.
+- Wrap every `process_block()` in **`#[inline(never)]` `DenormalGuard`** (`MXCSR |= 0x8040` FTZ+DAZ on `x86_64`, preventing LLVM from hoisting floating-point ops across `_mm_setcsr`), use zero-`libm` `fast_tanh` / `fast_powf_pos` / `fast_exp` / `fast_tan_svf`, closed-form **1st-order ADAA** (`adaa_tanh_sample`, `adaa_soft_sat_sample`, `adaa_soft_knee_sample`), and runtime-dispatched `AVX2+FMA` / `SSE2` / `NEON` `dot_f32` / `dot_stereo_f32`.
 - Compile `dsp-core-rust` (`cargo build --release`) so the Python profiler calls the exact Rust feature evaluator via C ABI (`rust_bridge.py`) — eliminating Python↔Rust drift and accelerating calibration by `50–100×`.
 
 ### 2. Wiener–Hammerstein $H_{\text{pre}} \to \text{Nonlinear Core} \to H_{\text{post}}$ Factorization
@@ -67,8 +69,8 @@ Never lump $H_{\text{tot}}(f)$ entirely before the clipper (starves high-frequen
 - **Optional 3-Stage Invertible Pole-Zero Tube Spine (`TubeSpineState`)**: Available in `amp_core.rs` for cascading dual-channel leads with strong cathode bias shift and output-transformer screen sag.
 - **Overdrive Pedals (`pedal_core.rs`)**: `126`-ch 3-pole (`180 / 720 / 2400 Hz`) + `96 kHz` 8-state clean-room KONE reservoir across `9` Drive brackets (`[0.00..1.00]`), supporting both clean-bleed (`subtract_dry = true`) and series (`false`) circuits.
 
-### 4. Scale-Penalized Ridge Cholesky Law
-When solving $(X^T W X + \text{diag}(\lambda)) w = X^T W y$, always apply **diagonal scale-weighted regularization** (`solve_scale_penalized_ridge`) penalizing large-threshold / collinear basis columns. Unconstrained least squares assigns giant opposing weights to large-scale channels and collapses linear gain on unseen audio.
+### 4. Scale-Penalized Ridge Cholesky Law & Coupled Pareto `MR-STFT` Polish
+When solving $(X^T W X + \text{diag}(\lambda)) w = X^T W y$, always apply **diagonal scale-weighted regularization** (`solve_scale_penalized_ridge`) penalizing large-threshold / collinear basis columns. Unconstrained least squares assigns giant opposing weights to large-scale channels and collapses linear gain on unseen audio. For high-resolution amp profiling, use **`9` Gain brackets** (`AMP_GAIN_BRACKETS_9`) and optionally run **coupled Pareto Multi-Resolution STFT (`MR-STFT`) spectral polish** (`fit_amp_180_weights(..., spectral_polish=True)` / `polish_weights_pareto_mr_stft`) to sharpen high-order harmonic accuracy without regressing time-domain ESR.
 
 ### 5. Host Hygiene & The Mandatory 15-Second Zero-Leakage Protocol
 - On live AudioUnits: disable internal oversampling when exposed, run `settle(full=True)` (`10` `CFRunLoop` passes + `28` silent blocks) on startup/mode changes, flush `6` silent blocks between bipolar impulses, and verify hidden mode-toggle init behavior (`0 -> 1 -> 0`).
@@ -77,9 +79,9 @@ When solving $(X^T W X + \text{diag}(\lambda)) w = X^T W y$, always apply **diag
   - `4–8s`: Dynamic ramp + gated tone bursts (`tau_cath`, `tau_sag`, `tau_grid`) + calibration DI (**fitting ONLY**).
   - `8–15s`: **Strictly held-out verification DI** (NEVER enters regression — guarantees zero test-set leakage).
 
-### 6. Scalable $N$-Slot 2D/3D Cabinet Engine (`ScalableCabEngine<const N_SLOTS: usize>`)
-- Capture `1024`-tap IRs at `48 kHz` across spatial knots and quantize to little-endian `i16` + `f32` peak scales (`-96.3 dB` floor, 50% size reduction).
-- Support bilinear (2D) or trilinear (3D) interpolation, per-slot delay, polarity, constant-power stereo pan, and optional `1 / N_active` level matching.
+### 6. Scalable $N$-Slot 2D/3D Cabinet Engine (`ScalableCabEngine<const N_SLOTS: usize>`) & ToF Phase Audit
+- Capture `1024`-tap IRs at `48 kHz` across spatial knots and run **`audit_cab_grid_tof()`** before quantization. Whenever spatial Time-of-Flight arrival spread exceeds `1.5` samples between adjacent knots (`comb_risk == True`), align knots via **`align_cab_grid_tof()`** so bilinear/trilinear interpolation never causes high-frequency comb filtering.
+- Quantize to little-endian `i16` + `f32` peak scales (`-96.3 dB` floor, 50% size reduction), supporting per-slot delay, polarity, constant-power stereo pan, and optional `1 / N_active` level matching.
 
 ### 7. Optional Clean-Room NAM (`v0.5.4`) + `24-Bit PCM` `.wav` Cab IR Export
 - When exporting static `.nam` profiles (`nam_export.py`), automatically bypass non-stationary modules (noise gate, tuner, pitch shift, doubler, envelope filter, LFO modulation, delays, reverbs) and verify the serialized flat `weights` array against `expected_wavenet_weight_count()` + `forward_pass_nam_v054()`.
@@ -94,7 +96,7 @@ When solving $(X^T W X + \text{diag}(\lambda)) w = X^T W y$, always apply **diag
 3. **Extract Linear Tensors:** Capture bipolar `±1e-4` small-signal $H_{\text{tot}}$, isolate $H_{\text{post}}$, deconvolve $H_{\text{pre}}$, and sweep $2^K$ switches, 3D tone stacks, and 21-point knob tapers.
 4. **Calibrate Nonlinear Core:** Fit `180`-ch Amp or `126`-ch Pedal weights strictly on calibration audio (`4–8s`) using scale-penalized ridge regression through $H_{\text{post}}$.
 5. **Capture Cabinet Grid (if applicable):** Capture 2D/3D spatial knots and quantize to `<name>_cab_grid.bin` + `<name>_cab_scales.rs`.
-6. **Verify Strictly Held-Out Null Test:** Score Segment 3 (`8–15s`) via `verify.py` (`Corr %`, Raw/Scaled `ESR dB`, `Spec Err dB`, `ΔRMS dB`). Diagnose any weakness using [`references/model-weight-taxonomy.md`](./references/model-weight-taxonomy.md).
+6. **Verify Strictly Held-Out Null Test:** Score Segment 3 (`8–15s`) via `verify.py` (`Corr %`, Raw/Scaled `ESR dB`, `Spec Err dB`, **`MR-STFT dB`**, `ΔRMS dB`). Diagnose any weakness using [`references/model-weight-taxonomy.md`](./references/model-weight-taxonomy.md).
 7. **Export & Package:** Emit Pure-Rust weight files (`export_rust.py`), optional `.nam` + 24-bit `.wav` IR (`nam_export.py`), and follow [`references/daw-and-standalone-guide.md`](./references/daw-and-standalone-guide.md) to wrap into VST3/CLAP/AUv2 or Standalone.
 
 ---
