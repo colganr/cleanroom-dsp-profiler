@@ -171,7 +171,7 @@ def compute_null_metrics(
 def format_scorecard_markdown(results: list[VerificationMetrics]) -> str:
     """Formats a list of verification metrics into a clean Markdown scorecard table."""
     lines = [
-        "| Test Case (Strictly Held-Out) | Corr % | Raw ESR (dB) | Scaled ESR (dB) | Spec Err (dB) | MR-STFT (dB) | ΔRMS (dB) | Lag |",
+        "| Test Case (Strictly Held-Out) | Corr % | Raw ESR (dB) | Scaled ESR (dB) | Spec Err (dB) | MR-STFT (dB) | dRMS (dB) | Lag |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for m in results:

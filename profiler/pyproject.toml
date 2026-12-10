@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "cleanroom-dsp-profiler"
 version = "2.2.0"
 description = "Clean-room black-box audio DSP, cross-platform CLAP 1.2 host & MIDI synthesizer profiling engine (Windows/macOS/Linux)."
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",

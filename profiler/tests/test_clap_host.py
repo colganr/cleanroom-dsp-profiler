@@ -205,3 +205,11 @@ def test_linear_phase_onset_detection_and_named_set_param_cli(tmp_path):
     )
     assert rc == 0
     assert (out_dir / "captured_tape_machine_weights.rs").is_file()
+
+    # Verify scorecard output is strictly Windows cp1252 console safe (zero UnicodeEncodeError).
+    from amp_profiler.verify import VerificationMetrics, format_scorecard_markdown
+
+    sample_md = format_scorecard_markdown(
+        [VerificationMetrics("CP1252 Check", 0, 99.9, -28.0, -28.1, 1.0, 0.01, 0.2, 0.3)]
+    )
+    sample_md.encode("cp1252")
