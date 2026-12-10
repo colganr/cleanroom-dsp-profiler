@@ -92,13 +92,13 @@ flowchart TD
 
 | Component | Location | Description |
 | :--- | :--- | :--- |
-| **Portable AI Agent Skill** | `skill/cleanroom-dsp-profiler/` | Ready-to-load `SKILL.md` (`v2.1.0`) + **7 technical reference manuals** (including Time-Based/Mod/Dynamics/Tape/Fuzz FX, **Synthesizer Capture**, and hardened Windows/CLAP/Linux DAW integration) compatible with **Antigravity, Claude Code, Codex, and Cursor** so your AI coding agent follows every guardrail automatically. |
+| **Portable AI Agent Skill** | `skill/cleanroom-dsp-profiler/` | Ready-to-load `SKILL.md` (`v2.2.0`) + **7 technical reference manuals** (including Time-Based/Mod/Dynamics/Tape/Fuzz FX, **Synthesizer Capture**, and hardened Windows/CLAP/Linux DAW integration) compatible with **Antigravity, Claude Code, Codex, and Cursor** so your AI coding agent follows every guardrail automatically. |
 | **End-to-End Profiling Workflow** | `WORKFLOW.md` | Complete 7-stage engineering playbook from parameter discovery & host settling to Rust codegen, Pareto MR-STFT polish, Cab ToF audit, studio FX & synth capture, held-out null testing, DAW wrapping, and NAM export. |
-| **Cross-Platform Python Profiler** | `profiler/amp_profiler/` | Lightweight **NumPy-only** profiling engine (no PyTorch/SciPy required) covering **Amps, Overdrives, Bias-Starve Fuzz/Octave, 2D/3D Cabs (with ToF phase audit), Spring/Plate & Modulated `8×8` FDN Reverbs, Analog BBD & Digital Delays, Stereo Chorus/Flanger, Multi-Stage Phasers/Uni-Vibe, Harmonic/Optical Tremolo, 2-State CdS Vactrol+OTA SVF Envelope Filters, Program-Dependent Feedback/FF Compressors & Lookahead Limiters, Jiles–Atherton Tape Machines, and Polyphonic Wavetable/VA/Unison/FM Synthesizers** via `cleanroom-profiler` (`list-aus`, `discover`, `demo`, `demo-fx`, `demo-studio-fx`, `demo-synth`, `export-stimulus`, `export-synth-midi`, `profile-wav-pair`, `profile-studio-fx-au`, `profile-synth-au`). |
-| **Dual Target Backends** | `profiler/amp_profiler/backends/` | (1) **Cross-Platform Offline Stereo WAV-Pair / `.mid` / Hardware Re-Amp** (`Windows / macOS / Linux`); (2) **Live Headless macOS AudioUnit (`aufx`, `aumf`, `aumu`)** with true stereo, `AudioUnitScheduleParameters` event flushing, & sample-accurate `MusicDeviceMIDIEvent` + BPM clock; plus a clean `TargetBackend` ABC for community PRs. |
-| **Clean-Room Pure-Rust DSP Crate** | `dsp-core-rust/` | Zero-allocation, zero-`libm` `rlib` + `cdylib` crate (`v2.1.0`): `#[inline(never)]` `DenormalGuard` (FTZ/DAZ), `fast_tanh` / `fast_powf_pos` / `fast_exp` / `fast_exp2` / `fast_log2_pos` / `fast_tan_svf` / `fast_sin_2pi` / `fast_cos_2pi`, closed-form **1st-order ADAA**, `read_hermite_4pt`, runtime-dispatched `AVX2+FMA` / `SSE2` / `NEON` SIMD dot products, `cepstral_fir`, `amp_core`, `pedal_core`, `cab_grid`, `spring_reverb`, `delay_bbd`, `harmonic_trem`, `envelope_filter`, **`studio_fx` (Chorus/Flanger, Phaser, Modulated FDN Reverb, Program Dynamics, Jiles–Atherton Tape, Fuzz/Octave)**, **`synth_core` (`CleanroomSynthEngine`)**, `nam_capture`, and C ABI FFI. |
+| **Cross-Platform Python Profiler** | `profiler/amp_profiler/` | Lightweight **NumPy-only** profiling engine (no PyTorch/SciPy required) covering **Amps, Overdrives, Bias-Starve Fuzz/Octave, 2D/3D Cabs (with ToF phase audit), Spring/Plate & Modulated `8×8` FDN Reverbs, Analog BBD & Digital Delays, Stereo Chorus/Flanger, Multi-Stage Phasers/Uni-Vibe, Harmonic/Optical Tremolo, 2-State CdS Vactrol+OTA SVF Envelope Filters, Program-Dependent Feedback/FF Compressors & Lookahead Limiters, Jiles–Atherton Tape Machines, and Polyphonic Wavetable/VA/Unison/FM Synthesizers** via `cleanroom-profiler` (`list-claps`, `discover-clap`, `profile-synth-clap`, `profile-studio-fx-clap`, `list-aus`, `discover`, `demo`, `demo-fx`, `demo-studio-fx`, `demo-synth`, `export-stimulus`, `export-synth-midi`, `profile-wav-pair`, `profile-studio-fx-au`, `profile-synth-au`). |
+| **Triple Target Backends** | `profiler/amp_profiler/backends/` | (1) **Universal Live Headless CLAP 1.2 Host (`Windows / Linux / macOS`)** (`ClapHostBackend`: zero-dependency Pure-Rust `LoadLibraryW` / `dlopen`, true stereo, multi-port sidechain, sample-accurate MIDI & CLAP note events, deterministic BPM transport, `on_main_thread` pumping); (2) **Cross-Platform Offline Stereo WAV-Pair / `.mid` / Hardware Re-Amp** (`Windows / macOS / Linux`); (3) **Live Headless macOS AudioUnit (`aufx`, `aumf`, `aumu`)**; plus a clean `TargetBackend` ABC for community PRs. |
+| **Clean-Room Pure-Rust DSP Crate** | `dsp-core-rust/` | Zero-dependency, zero-allocation, zero-`libm` `rlib` + `cdylib` crate (`v2.2.0`): `#[inline(never)]` `DenormalGuard` (FTZ/DAZ), `fast_tanh` / `fast_powf_pos` / `fast_exp` / `fast_exp2` / `fast_log2_pos` / `fast_tan_svf` / `fast_sin_2pi` / `fast_cos_2pi`, closed-form **1st-order ADAA**, `read_hermite_4pt`, runtime-dispatched `AVX2+FMA` / `SSE2` / `NEON` SIMD dot products, `cepstral_fir`, `amp_core`, `pedal_core`, `cab_grid`, `spring_reverb`, `delay_bbd`, `harmonic_trem`, `envelope_filter`, `studio_fx`, `synth_core`, **`clap_host` (cross-platform CLAP 1.2 headless host + built-in CI test plugins)**, `nam_capture`, and C ABI FFI. |
 | **NAM `v0.5.4` & 24-Bit Cab IR Exporter** | `profiler/amp_profiler/nam_export.py` | Clean-room WaveNet distiller (`standard` / `feather` / `nano`) matching NeuralAmpModelerCore's exact flat weight layout, plus `2048`-sample `48 kHz` `24-bit PCM` `.wav` IR writer. |
-| **Synthetic Reference Demo & Test Suite** | `examples/` & `profiler/tests/` | Built-in copyright-free procedural guitar DI + MIDI suites + **16 synthetic clean-room targets** across Amps, Pedals, Fuzz/Octave, Reverbs, Delays, Chorus/Flanger, Phaser, Tremolo, Envelope Filter, Program Dynamics, Magnetic Tape, and Polyphonic Synthesizers, verified by `16` Rust unit tests and `32` Python parity, MR-STFT, Cab ToF & held-out accuracy tests in CI. |
+| **Synthetic Reference Demo & Test Suite** | `examples/` & `profiler/tests/` | Built-in copyright-free procedural guitar DI + MIDI suites + **16 synthetic clean-room targets** + **built-in CLAP 1.2 self-test plugins**, verified by `17` Rust unit tests and `34` Python parity, cross-platform CLAP dynamic-loading, MR-STFT, Cab ToF & held-out accuracy tests across Windows, Linux, and macOS in CI. |
 | **Privacy & Clean-Room Audit Gate** | `scripts/audit_public_release.py` | Automated scanner run locally and in GitHub Actions CI to prevent accidental PII, hardcoded OS paths, secrets, or proprietary assets from entering commits or PRs. |
 
 ---
@@ -112,7 +112,7 @@ To keep this project strictly clean-room, legally sound, and focused on core DSP
 - **No binary disassembly, memory dumping, or reverse-engineering scripts** — this toolkit performs **strictly black-box audio I/O system identification** (feeding test signals in and measuring audio out). All KONE reservoir matrices in `reservoir.rs` / `reservoir.py` are 100% mathematically generated clean-room constants.
 - **No turnkey DAW plugin installers, GUI frameworks, DRM/licensing, encrypted weight vaults, or cloud update backends** — `dsp-core-rust` provides the compiled audio engine + C ABI + engineering guide (`skill/cleanroom-dsp-profiler/references/daw-and-standalone-guide.md`) for integrating into `nih-plug` (VST3/CLAP), AUv2, or `cpal` standalone apps.
 - **No copyrighted guitar DI audio stems** — includes a procedural multi-harmonic guitar DI generator for demos/CI; drop in your own `48 kHz` dry guitar `.wav` for musical profiling.
-- **No native live VST3/CLAP headless host driver yet** — use the **Cross-Platform Offline WAV-Pair backend** on Windows/Linux/macOS today, or the native macOS AudioUnit backend on macOS. *(Native VST3/CLAP host backends are our #1 welcome PR contribution!)*
+- **No native live VST3 headless host driver yet** — live unattended headless hosting is now **100% cross-platform on Windows, Linux, and macOS via CLAP 1.2 (`ClapHostBackend`)**, plus native macOS AudioUnit (`MacOSAudioUnitBackend`) and cross-platform offline DAW WAV-pair / `.mid` capture (`WavPairBackend`) for VST3/AAX plugins and hardware rigs. *(Native VST3 headless hosting and live ASIO/CoreAudio/PipeWire hardware loopback drivers are welcome PR contributions!)*
 - **No pitch/formant shifters, multiband dynamic EQ, or 6-operator arbitrary FM routing graphs yet** — time, modulation, dynamics, tape, fuzz, and synthesizer capture now cover SVD + modulated `8×8` Householder FDN reverbs, Hermite/BBD delays, true-stereo BBD chorus/flanger, `2..12`-stage staggered phasers/Uni-Vibe, harmonic/optical tremolos, 2-state CdS Vactrol+SVF envelope filters, feed-forward & feedback program-dependent compressors/limiters, Jiles–Atherton tape machines, bias-starve sputter fuzz + octave rectifiers, and wavetable/VA/unison/2-op FM synthesizers. *(Granular/phase-vocoder pitch shifters, multiband dynamic EQ, rotary Leslie horn/drum doppler fields, and 6-op DX7 FM graphs are welcome PR additions!)*
 
 ---
@@ -183,40 +183,53 @@ cleanroom-profiler profile-wav-pair \
   --export-nam
 ```
 
-### 3. Live Headless Parameter Sweep, Studio FX & Synthesizer Capture (macOS AudioUnit)
+### 3. Live Headless Parameter Sweep, Studio FX & Synthesizer Capture (Cross-Platform CLAP 1.2 + macOS AudioUnit)
+
+**Universal Cross-Platform CLAP 1.2 (`Windows`, `Linux`, and `macOS` — zero third-party SDK dependencies):**
 
 ```bash
-# List installed AudioUnits (`aumu` synths, `aumf` MIDI FX, `aufx` audio FX) with exact FourCCs
+# List installed `.clap` plugins across standard OS directories (and $CLAP_PATH)
+cleanroom-profiler list-claps
+
+# Inspect any `.clap` FX or synth plugin (parameters, ports, latency, impulse or MIDI probe)
+cleanroom-profiler discover-clap --plugin-id org.surge-synth-team.surge-xt --probe-midi-note 60
+cleanroom-profiler discover-clap --plugin-id org.surge-synth-team.surge-xt-fx --probe-impulse
+
+# Profile a live `.clap` synthesizer cross-platform (Windows / Linux / macOS) into Pure-Rust weights
+cleanroom-profiler profile-synth-clap --config examples/config_surge_xt_template.json --out-dir captures/surge_xt_clap
+cleanroom-profiler profile-synth-clap --config examples/config_vital_template.json --out-dir captures/vital_clap
+
+# Profile a live `.clap` Studio FX plugin cross-platform (Tape, Chorus/Flanger, Phaser, FDN Reverb, Dynamics, Fuzz)
+cleanroom-profiler profile-studio-fx-clap --plugin-id org.surge-synth-team.surge-xt-fx --fx-type tape_machine --auto-onset --out-dir captures/tape_clap
+```
+
+**macOS AudioUnit (`aumu` / `aumf` / `aufx`) & Cross-Platform Offline `.mid`:**
+
+```bash
+# List installed AudioUnits with exact FourCCs
 cleanroom-profiler list-aus --type aumu
 
-# Discover FX parameter IDs & exact onset latency
-cleanroom-profiler discover --type aufx --subtype XXXX --mfg YYYY --probe-impulse
-
-# Discover Synth AudioUnit parameters & verify stereo MIDI playback (e.g., Vital or Surge XT)
-cleanroom-profiler discover --type aumu --subtype SgXT --mfg VmbA --probe-midi-note 60
-
-# Capture a live macOS `aumu` synthesizer (e.g., Surge XT, Vital, Diva) into Pure-Rust weights
+# Capture a live macOS `aumu` synth or `aufx` Studio FX AudioUnit
 cleanroom-profiler profile-synth-au --config examples/config_surge_xt_template.json --out-dir captures/surge_xt_patch
-cleanroom-profiler profile-synth-au --config examples/config_vital_template.json --out-dir captures/vital_patch
-
-# Capture a live macOS `aufx` Studio FX AudioUnit (e.g., Tape, Chorus/Flanger, Phaser, FDN Reverb, Dynamics, Fuzz)
 cleanroom-profiler profile-studio-fx-au --subtype SFXT --mfg VmbA --fx-type tape_machine --auto-onset --out-dir captures/tape_fx
 
-# Or export calibration + held-out `.mid` files for cross-platform VST3/CLAP synth bouncing in any DAW
+# Or export calibration + held-out `.mid` files for cross-platform VST3/AAX synth bouncing in any DAW
 cleanroom-profiler export-synth-midi --out-dir captures/synth_midi --bpm 120
 ```
 
 Then copy `examples/config_amp_template.json`, `examples/config_pedal_template.json`, `examples/config_cab_template.json`, `examples/config_surge_xt_template.json`, or `examples/config_vital_template.json`, fill in your discovered PIDs or parameter names, and follow [`WORKFLOW.md`](WORKFLOW.md) (plus [`skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md`](skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md) and [`skill/cleanroom-dsp-profiler/references/synthesizer-capture.md`](skill/cleanroom-dsp-profiler/references/synthesizer-capture.md)).
 
-#### Verified Real-World Third-Party AudioUnit Benchmarks (Strictly Held-Out, Clean-Room Black-Box I/O)
+#### Verified Real-World Third-Party CLAP & AudioUnit Benchmarks (Strictly Held-Out, Clean-Room Black-Box I/O)
 
-| Live Open-Source C++ AudioUnit Target | CLI Command | Held-Out Corr % | Raw / Scaled ESR | Spec Err / MR-STFT |
-| :--- | :--- | :---: | :---: | :---: |
-| **Surge XT (`aumu/SgXT/VmbA`) Polyphonic Synth** | `profile-synth-au --config examples/config_surge_xt_template.json` | **`99.69%`** | `-22.10 / -22.11 dB` | `0.21 / 0.94 dB` |
-| **Surge XT Effects (`aufx/SFXT/VmbA`) ChowTape** | `profile-studio-fx-au --fx-type tape_machine --auto-onset` | **`99.79%`** | `-22.01 / -23.77 dB` | `0.38 / 0.71 dB` |
-| **Surge XT Effects (`aufx/SFXT/VmbA`) Stereo Flanger** | `profile-studio-fx-au --fx-type chorus_flanger` | **`98.39%`** | `-14.94 / -14.96 dB` | `1.15 / 1.84 dB` |
+| Live Open-Source C++ Plugin Target | Host Backend | CLI Command | Held-Out Corr % | Raw / Scaled ESR | Spec Err / MR-STFT |
+| :--- | :---: | :--- | :---: | :---: | :---: |
+| **Surge XT (`org.surge-synth-team.surge-xt`)** | **CLAP 1.2 (Win/Linux/macOS)** | `profile-synth-clap --config examples/config_surge_xt_template.json` | **`95.64%`** (`99.69%` AU) | `-10.58 / -10.69 dB` | `1.54 / 2.12 dB` |
+| **Surge XT Effects ChowTape (`org.surge-synth-team.surge-xt-fx`)** | **CLAP 1.2 (Win/Linux/macOS)** | `profile-studio-fx-clap --fx-type tape_machine --auto-onset` | **`99.78%`** | `-23.56 / -23.61 dB` | `0.10 / 0.29 dB` |
+| **Surge XT (`aumu/SgXT/VmbA`) Polyphonic Synth** | macOS AudioUnit | `profile-synth-au --config examples/config_surge_xt_template.json` | **`99.69%`** | `-22.10 / -22.11 dB` | `0.21 / 0.94 dB` |
+| **Surge XT Effects ChowTape (`aufx/SFXT/VmbA`)** | macOS AudioUnit | `profile-studio-fx-au --fx-type tape_machine --auto-onset` | **`99.79%`** | `-22.01 / -23.77 dB` | `0.38 / 0.71 dB` |
+| **Surge XT Effects Stereo Flanger (`aufx/SFXT/VmbA`)** | macOS AudioUnit | `profile-studio-fx-au --fx-type chorus_flanger` | **`98.39%`** | `-14.94 / -14.96 dB` | `1.15 / 1.84 dB` |
 
-*(No third-party plugin binaries, presets, or captured weights are distributed in this repository — install any AudioUnit/VST3/CLAP you own locally and run the commands above to verify.)*
+*(No third-party plugin binaries, presets, or captured weights are distributed in this repository — install any CLAP/AudioUnit/VST3 you own locally and run the commands above to verify.)*
 
 ---
 
@@ -246,4 +259,4 @@ Users are solely responsible for complying with all applicable laws, intellectua
 
 ## Contributing & Pull Requests
 
-Pull requests are warmly welcomed! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for dev setup, invariants, and high-priority contribution ideas (including native live VST3/CLAP host backends, rotary Leslie horn/drum doppler models, granular/phase-vocoder pitch shifters, multiband dynamic EQ, 6-op arbitrary FM graphs, and SIMD/solver optimizations).
+Pull requests are warmly welcomed! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for dev setup, invariants, and high-priority contribution ideas (including native live VST3 host backends, live ASIO/CoreAudio/PipeWire hardware loopback drivers, rotary Leslie horn/drum doppler models, granular/phase-vocoder pitch shifters, multiband dynamic EQ, 6-op arbitrary FM graphs, and SIMD/solver optimizations).

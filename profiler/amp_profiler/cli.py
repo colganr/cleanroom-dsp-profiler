@@ -2,6 +2,10 @@
 Unified Cross-Platform CLI for `cleanroom-dsp-profiler`.
 
 Subcommands:
+  - `list-claps`       : List installed cross-platform CLAP 1.2 plugins (Windows / macOS / Linux).
+  - `discover-clap`    : Inspect any `.clap` plugin's parameters, ports, latency & audio/MIDI probe.
+  - `profile-synth-clap`: Profile any `.clap` synthesizer cross-platform into Pure-Rust weights.
+  - `profile-studio-fx-clap`: Profile any `.clap` Studio FX plugin cross-platform into Pure-Rust v2.1 weights.
   - `list-aus`         : List installed macOS AudioUnits (`aumu`, `aumf`, `aufx`) with FourCC codes.
   - `discover`         : Inspect installed macOS AudioUnit parameters, onset latency & MIDI probe.
   - `export-stimulus`  : Write the 15s Zero-Leakage Composite Stimulus (24-bit WAV) for DAW/hardware re-amping.
@@ -23,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from .backends.base import MidiEvent
+from .backends.clap_host import ClapHostBackend, list_installed_claps
 from .backends.macos_au import MacOSAudioUnitBackend, list_installed_aus
 from .backends.synthetic import SyntheticAmpBackend, SyntheticOverdriveBackend
 from .backends.wav_pair import WavPairBackend
@@ -496,6 +501,12 @@ def cmd_profile_synth_au(args: argparse.Namespace) -> int:
     au = MacOSAudioUnitBackend(comp_type, subtype, mfg, sr=args.sr)
     au.settle(full=True)
     params = au.list_parameters()
+    for k_name, v_init in (cfg.get("init_params") or {}).items():
+        pid_i = _resolve_pid(params, None, k_name)
+        if pid_i is not None:
+            au.set_param(pid_i, float(v_init))
+    if cfg.get("init_params"):
+        au.settle(full=True)
 
     ctrl = cfg.get("synth_controls", {})
     pid_frame = _resolve_pid(params, ctrl.get("pid_frame"), ctrl.get("frame_name"))
@@ -655,6 +666,187 @@ def cmd_profile_studio_fx_au(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_clap_target(path: str | None, plugin_id: str | None, plugin_index: int) -> tuple[str, str | None, int]:
+    if path:
+        return str(Path(path).expanduser()), plugin_id, int(plugin_index)
+    if plugin_id:
+        for item in list_installed_claps():
+            if item.get("id") == plugin_id:
+                return str(item["path"]), plugin_id, int(item.get("index", 0))
+        raise ValueError(f"CLAP plugin ID {plugin_id!r} not found in standard CLAP directories; pass --path.")
+    raise ValueError("Provide --path /path/to/Plugin.clap or --plugin-id <clap-id>.")
+
+
+def cmd_list_claps(args: argparse.Namespace) -> int:
+    extra = [args.dir] if args.dir else None
+    claps = list_installed_claps(extra_dirs=extra)
+    print(json.dumps({"count": len(claps), "claps": claps}, indent=2))
+    return 0
+
+
+def cmd_discover_clap(args: argparse.Namespace) -> int:
+    cpath, pid, pidx = _resolve_clap_target(args.path, args.plugin_id, args.plugin_index)
+    with ClapHostBackend(cpath, plugin_id=pid, plugin_index=pidx, sr=args.sr) as clap:
+        info = clap.get_info()
+        out: dict = {
+            "path": cpath,
+            "id": info.get("id"),
+            "name": info.get("name"),
+            "vendor": info.get("vendor"),
+            "version": info.get("version"),
+            "audio_in_ports": info.get("audio_in_ports"),
+            "audio_out_ports": info.get("audio_out_ports"),
+            "supports_midi": clap.supports_midi,
+            "reported_latency_samples": clap.latency_samples,
+            "parameter_count": len(info.get("parameters", [])),
+            "parameters": [
+                {
+                    "pid": p.pid,
+                    "name": p.name,
+                    "min": p.min_value,
+                    "max": p.max_value,
+                    "default": p.default_value,
+                }
+                for p in clap.list_parameters()
+            ],
+        }
+        if args.probe_impulse and clap.audio_in_ports > 0:
+            onset, peak = clap.probe_onset_latency()
+            out["onset_latency_samples"] = onset
+            out["impulse_peak"] = peak
+        if args.probe_midi_note is not None and clap.supports_midi:
+            clap.settle(full=True)
+            ev = [
+                MidiEvent.note_on(256, int(args.probe_midi_note), 110),
+                MidiEvent.note_off(256 + int(0.45 * args.sr), int(args.probe_midi_note)),
+            ]
+            yl, yr = clap.render_midi_stereo(ev, int(0.75 * args.sr))
+            out["midi_probe"] = {
+                "note": int(args.probe_midi_note),
+                "left_peak": round(float(np.max(np.abs(yl))), 5),
+                "right_peak": round(float(np.max(np.abs(yr))), 5),
+                "stereo_diff_peak": round(float(np.max(np.abs(yl - yr))), 5),
+            }
+        print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_profile_synth_clap(args: argparse.Namespace) -> int:
+    """Profiles any cross-platform `.clap` synthesizer (Windows, Linux, macOS) into Pure-Rust weights."""
+    from .synth_profiler import profile_synth_patch, verify_synth_capture
+
+    cfg: dict = {}
+    if args.config:
+        cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+
+    bcfg = cfg.get("backend", {})
+    cpath, pid, pidx = _resolve_clap_target(
+        args.path or bcfg.get("clap_path"),
+        args.plugin_id or bcfg.get("clap_plugin_id"),
+        args.plugin_index if args.plugin_index is not None else int(bcfg.get("clap_plugin_index", 0)),
+    )
+    with ClapHostBackend(cpath, plugin_id=pid, plugin_index=pidx, sr=args.sr) as clap:
+        clap.settle(full=True)
+        params = clap.list_parameters()
+        for k_name, v_init in (cfg.get("init_params") or {}).items():
+            pid_i = _resolve_pid(params, None, k_name)
+            if pid_i is not None:
+                clap.set_param(pid_i, float(v_init))
+        for kv in args.set_param or []:
+            pid_s, val_s = kv.split("=", 1)
+            clap.set_param(int(pid_s), float(val_s))
+        if cfg.get("init_params") or args.set_param:
+            clap.settle(full=True)
+        ctrl = cfg.get("synth_controls", {})
+        pid_frame = _resolve_pid(params, ctrl.get("pid_frame"), ctrl.get("frame_name"))
+        pid_cutoff = _resolve_pid(params, ctrl.get("pid_cutoff"), ctrl.get("cutoff_name"))
+        pid_res = _resolve_pid(params, ctrl.get("pid_resonance"), ctrl.get("resonance_name"))
+        pid_fdrv = _resolve_pid(params, ctrl.get("pid_filter_drive"), ctrl.get("filter_drive_name"))
+        pid_fon = _resolve_pid(params, ctrl.get("pid_filter_on"), ctrl.get("filter_on_name"))
+        pid_fenv = _resolve_pid(params, ctrl.get("pid_filter_env_depth"), ctrl.get("filter_env_depth_name"))
+        pid_uni = _resolve_pid(params, ctrl.get("pid_unison_voices"), ctrl.get("unison_voices_name"))
+
+        model = profile_synth_patch(
+            clap,
+            name=args.name or cfg.get("target_name", clap.plugin_name or "Captured CLAP Synth"),
+            pid_frame=pid_frame,
+            pid_cutoff=pid_cutoff,
+            pid_resonance=pid_res,
+            pid_filter_drive=pid_fdrv,
+            pid_filter_on=pid_fon,
+            pid_filter_env_depth=pid_fenv,
+            pid_unison_voices=pid_uni,
+            n_frames=int(args.n_frames),
+            n_harmonics=int(args.n_harmonics),
+            sr=args.sr,
+        )
+        ver = verify_synth_capture(clap, model)
+        print("\n" + format_scorecard_markdown([ver["metrics_l"], ver["metrics_r"]]) + "\n")
+        print(
+            f"Stereo Width Delta: {ver['stereo_width_delta_db']:+.2f} dB | "
+            f"Mean MR-STFT: {ver['mean_mr_stft_db']:.2f} dB"
+        )
+
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rs_path = export_synth_rust_weights(
+            out_dir / "captured_synth_weights.rs",
+            model.params_60,
+            model.wt_cos,
+            model.wt_sin,
+            cutoff_hz_lut=model.cutoff_hz_lut,
+        )
+        (out_dir / "synth_diagnostics.json").write_text(
+            json.dumps(model.diagnostics, indent=2), encoding="utf-8"
+        )
+        print(f"Exported Pure-Rust synth weights -> {rs_path}")
+    return 0
+
+
+def cmd_profile_studio_fx_clap(args: argparse.Namespace) -> int:
+    """Profiles any cross-platform `.clap` Studio FX plugin (Windows, Linux, macOS) into Pure-Rust v2.1 weights."""
+    from .studio_fx_profiler import (
+        profile_chorus_flanger,
+        profile_fdn_reverb,
+        profile_fuzz_rectifier,
+        profile_phaser,
+        profile_program_dynamics,
+        profile_tape_machine,
+    )
+
+    dispatch = {
+        "chorus_flanger": profile_chorus_flanger,
+        "phaser": profile_phaser,
+        "fdn_reverb": profile_fdn_reverb,
+        "program_dynamics": profile_program_dynamics,
+        "tape_machine": profile_tape_machine,
+        "fuzz_rectifier": profile_fuzz_rectifier,
+    }
+    cpath, pid, pidx = _resolve_clap_target(args.path, args.plugin_id, args.plugin_index)
+    with ClapHostBackend(cpath, plugin_id=pid, plugin_index=pidx, sr=args.sr) as clap:
+        for kv in args.set_param or []:
+            pid_s, val_s = kv.split("=", 1)
+            clap.set_param(int(pid_s), float(val_s))
+            clap.settle(full=True)
+        clap.settle(full=True)
+
+        onset = clap.probe_onset_latency()[0] if args.auto_onset else int(args.onset)
+        cap = dispatch[args.fx_type](clap, sr=args.sr, onset=onset)
+        m = cap["held_out_metrics"]
+        print(format_scorecard_markdown([m]) + "\n")
+        print(json.dumps({"fx_type": args.fx_type, "onset_samples": onset, "named_params": cap["named_params"]}, indent=2))
+
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rs_path = export_studio_fx_rust_weights(
+            out_dir / f"captured_{args.fx_type}_weights.rs",
+            [cap],
+            prefix="CAPTURED_CLAP",
+        )
+        print(f"Exported Pure-Rust v2.1 Studio FX weights -> {rs_path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cleanroom-profiler",
@@ -665,6 +857,48 @@ def main(argv: list[str] | None = None) -> int:
     p_list = sub.add_parser("list-aus", help="List installed macOS AudioUnits and FourCC identifiers")
     p_list.add_argument("--type", default="aumu", choices=["aumu", "aumf", "aufx", "all"])
     p_list.set_defaults(func=cmd_list_aus)
+
+    p_lclap = sub.add_parser("list-claps", help="List installed CLAP 1.2 plugins cross-platform (Windows / macOS / Linux)")
+    p_lclap.add_argument("--dir", default=None, help="Optional extra directory to scan for .clap bundles")
+    p_lclap.set_defaults(func=cmd_list_claps)
+
+    p_dclap = sub.add_parser("discover-clap", help="Inspect a CLAP 1.2 plugin cross-platform (parameters, ports, latency, MIDI)")
+    p_dclap.add_argument("--path", default=None, help="Path to .clap bundle or shared library")
+    p_dclap.add_argument("--plugin-id", default=None, help="CLAP plugin ID (searches standard CLAP paths if --path omitted)")
+    p_dclap.add_argument("--plugin-index", type=int, default=0)
+    p_dclap.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_dclap.add_argument("--probe-impulse", action="store_true")
+    p_dclap.add_argument("--probe-midi-note", type=int, default=None)
+    p_dclap.set_defaults(func=cmd_discover_clap)
+
+    p_sclap = sub.add_parser("profile-synth-clap", help="Profile a CLAP 1.2 synthesizer cross-platform (Windows / macOS / Linux)")
+    p_sclap.add_argument("--path", default=None, help="Path to .clap bundle or shared library")
+    p_sclap.add_argument("--plugin-id", default=None, help="CLAP plugin ID")
+    p_sclap.add_argument("--plugin-index", type=int, default=None)
+    p_sclap.add_argument("--config", default=None, help="Optional synth JSON config")
+    p_sclap.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE pairs before capture")
+    p_sclap.add_argument("--name", default=None)
+    p_sclap.add_argument("--out-dir", default="captures/synth_clap")
+    p_sclap.add_argument("--n-frames", type=int, default=5)
+    p_sclap.add_argument("--n-harmonics", type=int, default=64)
+    p_sclap.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_sclap.set_defaults(func=cmd_profile_synth_clap)
+
+    p_fclap = sub.add_parser("profile-studio-fx-clap", help="Profile a CLAP 1.2 Studio FX plugin cross-platform (Windows / macOS / Linux)")
+    p_fclap.add_argument("--path", default=None, help="Path to .clap bundle or shared library")
+    p_fclap.add_argument("--plugin-id", default=None, help="CLAP plugin ID")
+    p_fclap.add_argument("--plugin-index", type=int, default=0)
+    p_fclap.add_argument(
+        "--fx-type",
+        required=True,
+        choices=["chorus_flanger", "phaser", "fdn_reverb", "program_dynamics", "tape_machine", "fuzz_rectifier"],
+    )
+    p_fclap.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE pairs before capture")
+    p_fclap.add_argument("--onset", type=int, default=0)
+    p_fclap.add_argument("--auto-onset", action="store_true")
+    p_fclap.add_argument("--out-dir", default="captures/studio_fx_clap")
+    p_fclap.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_fclap.set_defaults(func=cmd_profile_studio_fx_clap)
 
     p_disc = sub.add_parser("discover", help="Inspect a locally installed macOS AudioUnit")
     p_disc.add_argument("--type", default="aufx", help="4-char Component Type (aufx / aumf / aumu)")

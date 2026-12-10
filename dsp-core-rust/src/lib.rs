@@ -29,6 +29,7 @@
 pub mod amp_core;
 pub mod cab_grid;
 pub mod cepstral_fir;
+pub mod clap_host;
 pub mod delay_bbd;
 pub mod envelope_filter;
 pub mod harmonic_trem;
@@ -1527,5 +1528,39 @@ mod tests {
             y_tiny.abs() < 1.0e-6,
             "Dead-zone sputter gate must suppress sub-threshold hiss, got {y_tiny}"
         );
+    }
+
+    #[test]
+    fn test_clap_host_entry_descriptor_and_struct_layouts() {
+        use crate::clap_host::{
+            clap_entry, ClapPluginFactory, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_ON,
+            CLAP_EVENT_PARAM_VALUE,
+        };
+        use std::ffi::CStr;
+
+        assert_eq!(clap_entry.clap_version.major, 1);
+        assert_eq!(CLAP_EVENT_NOTE_ON, 0);
+        assert_eq!(CLAP_EVENT_PARAM_VALUE, 5);
+        assert_eq!(CLAP_EVENT_MIDI, 10);
+
+        unsafe {
+            assert!((clap_entry.init.unwrap())(c"".as_ptr()));
+            let f_ptr = (clap_entry.get_factory.unwrap())(c"clap.plugin-factory".as_ptr())
+                as *const ClapPluginFactory;
+            assert!(!f_ptr.is_null());
+            let count = ((*f_ptr).get_plugin_count.unwrap())(f_ptr);
+            assert_eq!(count, 2);
+            let d0 = ((*f_ptr).get_plugin_descriptor.unwrap())(f_ptr, 0);
+            let d1 = ((*f_ptr).get_plugin_descriptor.unwrap())(f_ptr, 1);
+            assert_eq!(
+                CStr::from_ptr((*d0).id).to_str().unwrap(),
+                "com.cleanroom-dsp.test-gain-fx"
+            );
+            assert_eq!(
+                CStr::from_ptr((*d1).id).to_str().unwrap(),
+                "com.cleanroom-dsp.test-synth"
+            );
+            (clap_entry.deinit.unwrap())();
+        }
     }
 }

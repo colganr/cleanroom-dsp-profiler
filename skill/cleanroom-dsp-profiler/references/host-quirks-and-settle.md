@@ -23,6 +23,19 @@ Real-world audio plugins and hardware loops have subtle runtime traps that silen
 
 ---
 
+## 1b. Cross-Platform Headless CLAP 1.2 Quirks (`ClapHostBackend` on Windows / Linux / macOS)
+
+1. **Always Render Full Aligned Power-of-2 Blocks (`frames_count = block_size`):**
+   - Plugins with internal fixed sub-block FIFOs (e.g., `32`- or `64`-sample modulation blocks such as Surge XT) can drift out of sub-block alignment if fed an unaligned trailing block length (like `80` samples). `ClapHostBackend` always renders full aligned `block_size` buffers (zero-padding trailing samples and slicing `out[..take]`) to match DAW audio callbacks identically.
+2. **4-Block Post-Reset Flush & `on_main_thread()` Pumping:**
+   - Immediately after `plugin.reset()`, internal modulation smoothers and sub-block buffers can take 2–4 silent blocks to realign to sample `0`. `cleanroom_clap_settle(..., do_reset=1)` resets MIDI (`CC 123`, `CC 120`, center Pitch Bend), calls `plugin.reset()`, pumps `plugin.on_main_thread()` whenever requested via `clap_host.request_callback`, and renders 4 aligned silent flush blocks.
+3. **Strict `clap.thread-check` Discipline:**
+   - CLAP plugins validate `is_main_thread()` / `is_audio_thread()` via `clap.thread-check`. `ClapHostInstance` flips the atomic thread flag around `start_processing`/`process`/`stop_processing`/`reset` vs. `init`/`activate`/`params.flush`/`on_main_thread`.
+4. **Deterministic Retrigger for Phase-Locked Synth Comparison:**
+   - Many factory synth patches ship with free-running oscillator phases; pass `"init_params": {"A Osc 1 Retrigger": 1.0}` (or equivalent) in your JSON config when you want exact sample-by-sample waveform verification alongside phase-invariant `MR-STFT`.
+
+---
+
 ## 2. Cross-Platform Offline WAV-Pair & Hardware Re-Amping Hygiene
 
 When profiling VST3/CLAP/AAX plugins in a DAW (Windows/macOS/Linux) or re-amping a physical amplifier:
