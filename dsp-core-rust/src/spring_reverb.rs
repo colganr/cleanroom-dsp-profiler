@@ -22,6 +22,10 @@ pub struct SpringReverbEngine {
     pub ir_len: usize,
     pub dry_gain: f32,
     pub wet_gain: f32,
+    /// Pre-tank Send gain (`v2.4+`, default `1.0`; pulling to `0.0` lets active tails ring out).
+    pub send_gain: f32,
+    /// Post-tank Return multiplier (`v2.4+`, default `1.0`, stacks with `wet_gain`).
+    pub return_gain: f32,
     /// Optional 1st-order ADAA input dwell saturation (`v1.2+`, authentic spring driver headroom).
     pub dwell_sat_enabled: bool,
     pub dwell_cp: f32,
@@ -57,6 +61,8 @@ impl SpringReverbEngine {
             ir_len: len,
             dry_gain: 1.0,
             wet_gain: 0.25,
+            send_gain: 1.0,
+            return_gain: 1.0,
             dwell_sat_enabled: false,
             dwell_cp: 0.45,
             dwell_cn: 0.42,
@@ -150,19 +156,21 @@ impl SpringReverbEngine {
     /// Processes a single mono sample with zero heap allocations.
     #[inline(always)]
     pub fn process_sample(&mut self, x_in: f32) -> f32 {
-        if !self.active || self.wet_gain <= 1e-6 {
+        let out_wet_gain = self.wet_gain * self.return_gain;
+        if !self.active || out_wet_gain <= 1e-6 {
             return x_in * self.dry_gain;
         }
 
+        let send_in = x_in * self.send_gain;
         let tank_in = if self.dwell_sat_enabled {
             adaa_soft_sat_sample(
-                x_in,
+                send_in,
                 &mut self.dwell_adaa_prev,
                 self.dwell_cp,
                 self.dwell_cn,
             )
         } else {
-            x_in
+            send_in
         };
 
         let raw_wet = if self.decimate_4x {
@@ -192,6 +200,6 @@ impl SpringReverbEngine {
             &self.active_tone_fir,
         );
 
-        self.dry_gain * x_in + self.wet_gain * toned_wet
+        self.dry_gain * x_in + out_wet_gain * toned_wet
     }
 }

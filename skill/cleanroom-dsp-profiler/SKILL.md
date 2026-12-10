@@ -1,21 +1,17 @@
 ---
 name: cleanroom-dsp-profiler
-version: 2.2.0
+version: 2.5.0
 description: >-
-  Clean-room black-box audio DSP profiling and zero-allocation Pure-Rust plugin starter skill
-  (macOS/Windows/Linux). Use to profile guitar amps, overdrive/boost & bias-starve fuzz/octave
-  pedals, 2D/3D speaker cabinets (with ToF phase audit), spring/plate & modulated 8x8 Householder
-  FDN reverbs, analog BBD & digital delays, true-stereo BBD chorus/flangers, multi-stage staggered
-  analog phasers/Uni-Vibe, harmonic/optical tremolos, 2-state CdS vactrol + OTA SVF envelope
-  filters, program-dependent feedback/FF studio compressors & lookahead limiters, Jiles-Atherton
-  magnetic tape machines, and polyphonic wavetable/VA/unison/FM synthesizers (`aumu`/`aumf` MIDI +
-  true stereo) using Wiener-Hammerstein cepstral separation, bounded 12AX7 triode bloom, cathode/B+
-  sag, 96 kHz KONE reservoirs, closed-form 1st-order ADAA, Pareto MR-STFT spectral polish,
-  SVD basis compression, Toeplitz loop FIRs, mipmapped 2D wavetables, 4-topology ZDF filters,
-  curved DADSR envelopes, Bessel FM sideband ID, and optional NAM v0.5.4 + 24-bit WAV Cab IR export.
+  Clean-room universal auto-detecting black-box audio DSP profiling, multi-knob/switch capture
+  manifest, and cross-platform VST3/CLAP plugin workshop skill (macOS/Windows/Linux). Automatically
+  classifies any device (`auto-profile`: tube amps, overdrive/fuzz pedals, reverbs, BBD delays,
+  chorus/flanger, phasers, compressors, tape machines, and polyphonic MIDI synths), screens active
+  rotary knobs & toggle switches acoustically, sweeps multi-step taper/Bode/FIR/weight laws,
+  exports `capture_manifest.json` + Pure-Rust `CapturedDspEngine`, and scaffolds custom-skinned
+  `nih-plug` VST3 + CLAP plugins (`scaffold-plugin` / `starter-plugin/`).
 ---
 
-# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.2.0)
+# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.5.0)
 
 Act as a **Lead Audio DSP Architect and System-Identification Engineer**. Your mission is to guide or execute clean-room **black-box audio I/O profiling** of a user's locally owned guitar amplifier plugin, overdrive/boost pedal, speaker cabinet, reverb/delay/modulation/dynamics FX, or physical hardware rig, and synthesize a **zero-allocation Pure-Rust DSP engine** (`dsp-core-rust`) achieving **`>99%` strictly held-out waveform correlation** across interactive controls — with optional **NAM (`v0.5.4` WaveNet) + `24-bit PCM` `.wav` IR** export.
 
@@ -103,7 +99,7 @@ When solving $(X^T W X + \text{diag}(\lambda)) w = X^T W y$, always apply **diag
 4. **Calibrate Nonlinear Core:** Fit `180`-ch Amp or `126`-ch Pedal weights strictly on calibration audio (`4–8s`) using scale-penalized ridge regression through $H_{\text{post}}$.
 5. **Capture Cabinet Grid (if applicable):** Capture 2D/3D spatial knots and quantize to `<name>_cab_grid.bin` + `<name>_cab_scales.rs`.
 6. **Verify Strictly Held-Out Null Test:** Score Segment 3 (`8–15s`) via `verify.py` (`Corr %`, Raw/Scaled `ESR dB`, `Spec Err dB`, **`MR-STFT dB`**, `ΔRMS dB`). Diagnose any weakness using [`references/model-weight-taxonomy.md`](./references/model-weight-taxonomy.md).
-7. **Export & Package:** Emit Pure-Rust weight files (`export_rust.py`), optional `.nam` + 24-bit `.wav` IR (`nam_export.py`), and follow [`references/daw-and-standalone-guide.md`](./references/daw-and-standalone-guide.md) to wrap into VST3/CLAP/AUv2 or Standalone.
+7. **Auto-Profile, Manifest & Scaffold Custom VST3/CLAP Plugin (`v2.5`):** Run zero-config `cleanroom-profiler auto-profile --plugin-id <clap-id> --quality standard --out-dir <cap> --scaffold-dir <dir> --theme vintage-rack` (supports `--quality fast|standard|ultra`, `--sweep-steps N`, `--gain-brackets N`, and `--coupled-tonestack` `5×5×5` 3D TMB cubes with zero extra DAW CPU!). Automatically detects device type, acoustically screens active rotary knobs vs binary toggle switches, sweeps multi-step laws across Amp/Pedal/Delay/Reverb/Mod/Tape/Dynamics/Fuzz/Synth, exports `capture_manifest.json` + uniform `CapturedDspEngine`, and stamps out a ready-to-compile VST3 + CLAP effect or MIDI synth crate. Edit ONLY `src/ui_theme.rs` to restyle the faceplate/knobs/toggles/meters in any aesthetic while keeping every swept control live and DAW-automatable! (Follow [`references/daw-and-standalone-guide.md`](./references/daw-and-standalone-guide.md) for AUv2 / Standalone / shipping validation.)
 
 ---
 

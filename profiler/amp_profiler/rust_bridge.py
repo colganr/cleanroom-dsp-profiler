@@ -143,6 +143,11 @@ class RustDspBridge:
                 self.lib.cleanroom_eval_tape_machine_v2.argtypes = stereo_sig
                 self.lib.cleanroom_eval_tape_machine_v2.restype = ctypes.c_int
 
+            self._has_fdn_v2 = hasattr(self.lib, "cleanroom_eval_fdn_reverb_v2")
+            if self._has_fdn_v2:
+                self.lib.cleanroom_eval_fdn_reverb_v2.argtypes = stereo_sig
+                self.lib.cleanroom_eval_fdn_reverb_v2.restype = ctypes.c_int
+
             phased_sig = [_FP, _FP, ctypes.c_size_t, ctypes.c_float, ctypes.c_float, _FP, _FP, _FP]
             for fn_name in ("cleanroom_eval_chorus_flanger_phased", "cleanroom_eval_phaser_phased"):
                 if hasattr(self.lib, fn_name):
@@ -549,9 +554,12 @@ class RustDspBridge:
         return self._call_stereo_v21("cleanroom_eval_phaser", 11, in_l, in_r, params_11, sr)
 
     def eval_fdn_reverb(
-        self, in_l: np.ndarray, in_r: np.ndarray, params_10: np.ndarray, sr: float = 48_000.0
+        self, in_l: np.ndarray, in_r: np.ndarray, params: np.ndarray, sr: float = 48_000.0
     ) -> tuple[np.ndarray, np.ndarray]:
-        return self._call_stereo_v21("cleanroom_eval_fdn_reverb", 10, in_l, in_r, params_10, sr)
+        p = np.ascontiguousarray(params, dtype=np.float32)
+        if len(p) >= 12 and getattr(self, "_has_fdn_v2", False):
+            return self._call_stereo_v21("cleanroom_eval_fdn_reverb_v2", 12, in_l, in_r, p[:12], sr)
+        return self._call_stereo_v21("cleanroom_eval_fdn_reverb", 10, in_l, in_r, p[:10], sr)
 
     def eval_program_dynamics(
         self, in_l: np.ndarray, in_r: np.ndarray, params_14: np.ndarray, sr: float = 48_000.0

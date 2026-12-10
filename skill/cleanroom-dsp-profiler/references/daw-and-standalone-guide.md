@@ -1,6 +1,21 @@
-# Cross-Platform DAW Plugin & Standalone Integration Guide (`v1.2.0`)
+# Cross-Platform DAW Plugin & Standalone Integration Guide (`v2.4.0`)
 
-Once your profiled weights are exported into `dsp-core-rust`, you can ship the exact same zero-allocation Pure-Rust engine across macOS, Windows, and Linux as VST3, CLAP, AUv2, and Standalone apps. This checklist captures hard-won cross-platform audio, SIMD, CLAP/VST3, and real-time QA traps verified on Apple Silicon, modern AVX2 Windows/Linux systems, and legacy non-AVX `x86_64` CPUs.
+Once your profiled weights and interactive knob LUTs are exported into `capture_manifest.json` + `captured_*_weights.rs`, you can ship the exact same zero-allocation Pure-Rust engine across macOS, Windows, and Linux as VST3, CLAP, AUv2, and Standalone apps.
+
+## 0. Fast Path: `scaffold-plugin` & Clean-Room `starter-plugin/` (`v2.4`)
+
+1. **Generate a Ready-to-Compile VST3 + CLAP Crate From Any Capture Manifest:**
+   ```bash
+   cleanroom-profiler scaffold-plugin \
+     --manifest captures/<my_capture>/capture_manifest.json \
+     --out-dir my-custom-plugin \
+     --theme vintage-rack   # vintage-rack | neon-pedal | dark-studio | tweed-combo
+   cd my-custom-plugin && cargo xtask bundle my-custom-plugin --release
+   ```
+2. **Always Depend on `cleanroom-dsp` with `default-features = false` in User CLAP Plugins:**
+   `dsp-core-rust` enables `clap-host` by default (which exports a built-in CI self-test `clap_entry` symbol). Passing `default-features = false` in your plugin's `Cargo.toml` prevents duplicate `_clap_entry` linker collisions with `nih_export_clap!` across macOS, Windows, and Linux.
+3. **Decoupled Visual Styling (`src/ui_theme.rs`):**
+   Keep all palette colors, faceplate geometry, 270-degree rotary knobs, and peak meters inside `src/ui_theme.rs` so AI agents or designers can freely restyle the look without touching `src/captured_weights.rs` or `src/lib.rs`.
 
 ---
 

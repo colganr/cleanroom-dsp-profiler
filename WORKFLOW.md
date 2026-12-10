@@ -115,12 +115,61 @@ If you want to take a snapshot of your dialed-in Pure-Rust chain onto a hardware
 
 ---
 
-## Stage 7 — Wrap Into a Cross-Platform Plugin or Standalone App
+## Stage 7 — Interactive Knob Sweeps, `capture_manifest.json` & Custom-Skinned VST3/CLAP Plugin (`v2.4`)
 
-Your `dsp-core-rust` crate compiles with zero heap allocations and zero hot-loop `libm` calls on `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`/`msvc`, and `x86_64-unknown-linux-gnu`:
-- **VST3 & CLAP:** Wrap `StarterRigEngine` inside [`nih-plug`](https://github.com/robbert-vdh/nih-plug) (follow the `v1.2` CLAP state-chunking, `Task::RescanParamValues`, equal-channel `in_place_pair` + `"Mono -> Stereo"` `PortNames`, and `#[inline(never)]` `FTZ|DAZ` checklist, then validate with `clap-validator` and `pluginval`).
-- **macOS AUv2:** Link `libcleanroom_dsp` via C ABI into an `AudioComponent` bundle and validate with `auval -v`.
-- **Standalone App:** Drive `process_mono_to_stereo` (`48,000 Hz / 512` default, supporting `32–128` low latency via CoreAudio on macOS, native Win32 COM `IASIO` + `IAudioClient3` low-latency WASAPI on Windows, and `ALSA / PipeWire` + `SCHED_FIFO` on Linux).
-- **Linux `x86_64` Cross-Builds on Apple Silicon:** Cross-compile inside a native `--platform linux/arm64` Docker container using `gcc-x86-64-linux-gnu` rather than `--platform linux/amd64` QEMU emulation.
+Once a base capture passes held-out verification, turn it into a **functional, custom-styled cross-platform VST3 + CLAP plugin** in three commands:
+
+1. **Zero-Config Universal Auto-Profile (`auto-profile`, `v2.5`) OR Explicit `--sweep`:**
+   Point `cleanroom-profiler auto-profile` at ANY CLAP or AudioUnit plugin (Tube Amp, Overdrive Pedal, Delay, Reverb, Tape, Chorus/Flanger, Phaser, Dynamics, Fuzz, or Polyphonic MIDI Synth). It automatically classifies the device via acoustic/MIDI probes, screens active rotary knobs vs. binary toggle switches (skipping silent/bypassed parameters), sweeps multi-step curves, exports **`capture_manifest.json`** + **`captured_*_weights.rs`** (`CapturedDspEngine`), and optionally scaffolds a ready-to-compile VST3 + CLAP plugin in one shot:
+   ```bash
+   # Zero-config auto-profile across ALL 5 built-in clean-room device families (Amp, Pedal, Delay, Reverb, Synth):
+   cleanroom-profiler demo-auto-profile \
+     --target all \
+     --out-dir captures/demo_auto \
+     --scaffold-dir plugins/demo_auto
+
+   # Zero-config auto-profile of ANY live open-source CLAP plugin -> ready-to-compile VST3 + CLAP:
+   # Use `--quality fast | standard | ultra` (plus optional `--sweep-steps N`, `--gain-brackets N`, `--coupled-tonestack`, `--tonestack-grid N`)
+   # to trade capture time against knot density with ZERO extra runtime DAW CPU!
+   cleanroom-profiler auto-profile \
+     --plugin-id michaelwillis.dragonfly.plate \
+     --quality standard \
+     --out-dir captures/my_plate_reverb \
+     --scaffold-dir my-custom-reverb \
+     --theme vintage-rack
+
+   # Studio-reference Ultra amp capture (21 steps, 9 nonlinear Gain brackets, coupled 5x5x5 3D Bass x Mid x Treble cube):
+   cleanroom-profiler demo-auto-profile --target amp --quality ultra --out-dir captures/amp_ultra --scaffold-dir my-ultra-amp
+
+   # Works identically on Tape Machines & Polyphonic MIDI Synthesizers:
+   cleanroom-profiler auto-profile --plugin-id org.chowdsp.CHOWTapeModel     --out-dir captures/my_tape  --scaffold-dir my-tape  --theme dark-studio
+   cleanroom-profiler auto-profile --plugin-id org.surge-synth-team.surge-xt --out-dir captures/my_synth --scaffold-dir my-synth --theme neon-pedal
+
+   # Or use explicit manual `--sweep` overrides on `profile-studio-fx-clap` / `profile-studio-fx-au` / `demo-interactive-reverb`:
+   cleanroom-profiler demo-interactive-reverb \
+     --out-dir captures/demo_interactive_reverb \
+     --scaffold-dir my-custom-reverb \
+     --theme vintage-rack
+   ```
+2. **Scaffold & Build Real VST3 + CLAP Bundles (`starter-plugin` / `scaffold-plugin`):**
+   ```bash
+   cleanroom-profiler scaffold-plugin \
+     --manifest captures/my_plate_reverb/capture_manifest.json \
+     --out-dir my-custom-reverb \
+     --theme neon-pedal   # vintage-rack | neon-pedal | dark-studio | tweed-combo
+
+   cd my-custom-reverb
+   cargo xtask bundle <crate-name> --release
+   # Outputs target/bundled/<crate-name>.clap AND target/bundled/<crate-name>.vst3!
+   # (Synthesizers automatically compile as true polyphonic MIDI instruments!)
+   ```
+3. **Restyle Visually With Any AI Coding Agent (Zero Risk to DSP):**
+   Every visual detail (palette, faceplate, screws, power LED, 270-degree hardware rotary knobs, metallic toggle switches, stereo peak meters) lives cleanly inside **`src/ui_theme.rs`**, decoupled from `src/captured_weights.rs` (`CapturedDspEngine`) and `src/lib.rs`. Tell your AI agent:
+   > *"Open `my-custom-reverb/src/ui_theme.rs` and redesign it into a 1970s brushed-aluminum studio rack with warm amber meters, toggle switches, and bakelite knobs — leave `src/captured_weights.rs` and `src/lib.rs` untouched."*
+4. **Advanced Integration (AUv2 / Standalone / Hardened Shipping Checklist):**
+   - Your `dsp-core-rust` crate compiles with zero heap allocations and zero hot-loop `libm` calls on `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`/`msvc`, and `x86_64-unknown-linux-gnu`. Downstream VST3/CLAP plugins depend with `default-features = false` so the built-in CI test `clap_entry` symbol never collides with `nih_export_clap!`.
+   - **macOS AUv2:** Link `libcleanroom_dsp` via C ABI into an `AudioComponent` bundle and validate with `auval -v`.
+   - **Standalone App:** Drive `process_mono_to_stereo` (`48,000 Hz / 512` default, supporting `32–128` low latency via CoreAudio on macOS, native Win32 COM `IASIO` + `IAudioClient3` low-latency WASAPI on Windows, and `ALSA / PipeWire` + `SCHED_FIFO` on Linux).
+   - **Linux `x86_64` Cross-Builds on Apple Silicon:** Cross-compile inside a native `--platform linux/arm64` Docker container using `gcc-x86-64-linux-gnu` rather than `--platform linux/amd64` QEMU emulation.
 
 See [`skill/cleanroom-dsp-profiler/references/daw-and-standalone-guide.md`](skill/cleanroom-dsp-profiler/references/daw-and-standalone-guide.md) for the complete cross-platform DAW, Windows ASIO/WASAPI, Linux cross-build, and real-time QA guide.
