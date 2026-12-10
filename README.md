@@ -199,6 +199,16 @@ cleanroom-profiler discover-clap --plugin-id org.surge-synth-team.surge-xt-fx --
 cleanroom-profiler profile-synth-clap --config examples/config_surge_xt_template.json --out-dir captures/surge_xt_clap
 cleanroom-profiler profile-synth-clap --config examples/config_vital_template.json --out-dir captures/vital_clap
 
+# Profile a live `.clap` guitar amp / overdrive / distortion plugin cross-platform (180-ch Bloom+Sag+KONE + optional NAM)
+cleanroom-profiler profile-amp-clap \
+  --plugin-id org.surge-synth-team.surge-xt-fx \
+  --name "Surge XT Guitar Drive" \
+  --set-param "FX Type=0.14814815" \
+  --set-param "Distortion Feedback=0.0" \
+  --set-param "Distortion Drive=0.65" \
+  --auto-onset \
+  --out-dir captures/guitar_drive_clap
+
 # Profile a live `.clap` Studio FX plugin cross-platform (e.g., open-source CHOWTapeModel v2.11.4 — Tape, Chorus/Flanger, Phaser, FDN Reverb, Dynamics, Fuzz)
 cleanroom-profiler profile-studio-fx-clap \
   --plugin-id org.chowdsp.CHOWTapeModel \
@@ -232,8 +242,11 @@ Then copy `examples/config_amp_template.json`, `examples/config_pedal_template.j
 
 | Live Open-Source C++ Plugin Target | Host Backend | CLI Command | Held-Out Corr % | Raw / Scaled ESR | Spec Err / MR-STFT |
 | :--- | :---: | :--- | :---: | :---: | :---: |
+| **Surge XT Guitar Drive (`org.surge-synth-team.surge-xt-fx`)** | **CLAP 1.2 (Win/Linux/macOS)** | `profile-amp-clap --auto-onset` | **`100.00%`** | `-48.20 / -48.25 dB` | `0.02 / 0.03 dB` |
 | **CHOWTapeModel v2.11.4 (`org.chowdsp.CHOWTapeModel`, Warm Driven 7.5 IPS)** | **CLAP 1.2 (Win/Linux/macOS)** | `profile-studio-fx-clap --fx-type tape_machine --auto-onset` | **`99.91%`** | `-24.98 / -27.59 dB` | `0.36 / 0.24 dB` |
 | **CHOWTapeModel v2.11.4 (`org.chowdsp.CHOWTapeModel`, Default 15 IPS)** | **CLAP 1.2 (Win/Linux/macOS)** | `profile-studio-fx-clap --fx-type tape_machine --auto-onset` | **`99.86%`** | `-24.97 / -25.55 dB` | `0.28 / 0.41 dB` |
+| **Dragonfly Plate Reverb v3.2.10 (`michaelwillis.dragonfly.plate`, DPF)** | **CLAP 1.2 (Win/Linux/macOS)** | `profile-studio-fx-clap --fx-type fdn_reverb` (`99.9987%` 4-basis SVD) | **`98.35%`** | `-14.84 / -14.84 dB` | `1.10 / 1.96 dB` |
+| **ZL Compressor v0.6.1 (`aufx/Comp/Zliu`, JUCE 8 Lookahead / Bus Comp)** | macOS AudioUnit | `profile-studio-fx-au --fx-type program_dynamics` | **`99.86%`** (`99.01%` Bus) | `-20.91 / -25.40 dB` | `0.60 / 0.77 dB` |
 | **Surge XT (`org.surge-synth-team.surge-xt`)** | **CLAP 1.2 (Win/Linux/macOS)** | `profile-synth-clap --config examples/config_surge_xt_template.json` | **`95.64%`** (`99.69%` AU) | `-10.58 / -10.69 dB` | `1.54 / 2.12 dB` |
 | **Surge XT Effects ChowTape (`org.surge-synth-team.surge-xt-fx`)** | **CLAP 1.2 (Win/Linux/macOS)** | `profile-studio-fx-clap --fx-type tape_machine --auto-onset` | **`99.78%`** | `-23.56 / -23.61 dB` | `0.10 / 0.29 dB` |
 | **Surge XT (`aumu/SgXT/VmbA`) Polyphonic Synth** | macOS AudioUnit | `profile-synth-au --config examples/config_surge_xt_template.json` | **`99.69%`** | `-22.10 / -22.11 dB` | `0.21 / 0.94 dB` |

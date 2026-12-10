@@ -133,8 +133,57 @@ def test_linear_phase_onset_detection_and_named_set_param_cli(tmp_path):
     assert onset == 38, f"Expected linear-phase group delay 38, got {onset}"
     assert pk > 3e-4
 
-    # Verify CLI `profile-studio-fx-clap --name ... --set-param 'Gain=0.85'` resolves parameter names cleanly
+    # Verify minimum-phase speaker cabinet IR (PDC = 23, acoustic peak at 64) keeps causal onset ~23!
+    class _MinPhaseCabBackend(TargetBackend):
+        def __init__(self):
+            self.latency_samples = 23
+            ir = np.zeros(128, dtype=np.float64)
+            # Slow acoustic cone rise starting at sample 23, peaking at sample 64
+            t = np.arange(0, 105, dtype=np.float64)
+            ir[23:] = (t / 41.0) ** 3 * np.exp(-t / 13.5)
+            ir[23] = 0.004 * np.max(ir)  # small causal leading tap at PDC=23
+            self.ir = ir / np.max(ir)
+
+        def list_parameters(self) -> list[ParamInfo]:
+            return [ParamInfo(pid=0, name="Level", min_value=0.0, max_value=100.0, default_value=50.0)]
+
+        def set_param(self, pid: int, value: float) -> None:
+            self._v = value
+
+        def get_param(self, pid: int) -> float:
+            return getattr(self, "_v", 50.0)
+
+        def render_mono(self, x_in: np.ndarray) -> np.ndarray:
+            return np.convolve(x_in.astype(np.float64), self.ir)[: len(x_in)].astype(np.float32)
+
+    cab = _MinPhaseCabBackend()
+    cab_onset, _ = cab.probe_onset_latency()
+    assert cab_onset == 23, f"Minimum-phase cab IR must keep PDC causal onset 23, got {cab_onset}"
+    assert abs(cab.set_param_norm(0, 0.75) - 75.0) < 1e-6
+
+    # Verify CLI `profile-amp-clap` end-to-end on built-in clean-room CLAP FX
     lib_path = _require_clap_lib()
+    amp_out = tmp_path / "amp_clap_fx"
+    rc_amp = cli_main(
+        [
+            "profile-amp-clap",
+            "--path",
+            str(lib_path),
+            "--plugin-id",
+            "com.cleanroom-dsp.test-gain-fx",
+            "--name",
+            "Self-Test CLAP Amp",
+            "--set-param",
+            "Gain=0.9",
+            "--auto-onset",
+            "--out-dir",
+            str(amp_out),
+        ]
+    )
+    assert rc_amp == 0
+    assert (amp_out / "captured_amp_weights.rs").is_file()
+
+    # Verify CLI `profile-studio-fx-clap --name ... --set-param 'Gain=0.85'` resolves parameter names cleanly
     out_dir = tmp_path / "named_param_fx"
     rc = cli_main(
         [

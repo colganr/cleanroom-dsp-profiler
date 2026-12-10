@@ -10,10 +10,12 @@ macOS AudioUnit hosting.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
 import platform
+import sys
 from pathlib import Path
 import numpy as np
 
@@ -77,17 +79,66 @@ def default_clap_search_dirs() -> list[Path]:
     return out
 
 
+@contextlib.contextmanager
+def _suppress_c_stdout():
+    """
+    Temporarily silences C-level fd 1 (`stdout`) while loading third-party `.clap` bundles
+    so stray C++ library startup banners (e.g., `JUCE v8.x`) cannot corrupt CLI JSON output.
+    """
+    saved_fd: int | None = None
+    devnull_fd: int | None = None
+    try:
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        saved_fd = os.dup(1)
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_fd, 1)
+    except OSError:
+        if devnull_fd is not None:
+            try:
+                os.close(devnull_fd)
+            except OSError:
+                pass
+        if saved_fd is not None:
+            try:
+                os.close(saved_fd)
+            except OSError:
+                pass
+        saved_fd = None
+        devnull_fd = None
+    try:
+        yield
+    finally:
+        if saved_fd is not None:
+            try:
+                os.dup2(saved_fd, 1)
+            except OSError:
+                pass
+            try:
+                os.close(saved_fd)
+            except OSError:
+                pass
+        if devnull_fd is not None:
+            try:
+                os.close(devnull_fd)
+            except OSError:
+                pass
+
+
 def inspect_clap_bundle(path: str | Path) -> list[dict]:
     """Inspects a single `.clap` bundle/file and returns its list of plugin descriptors."""
     bridge = _require_clap_bridge()
     resolved = Path(path).expanduser()
     path_b = str(resolved).encode("utf-8")
-    need = bridge.lib.cleanroom_clap_inspect_bundle(path_b, None, 0)
-    if need < 0:
-        raise RuntimeError(f"Failed to inspect CLAP bundle: {path}")
-    cap = max(need + 64, 4096)
-    buf = ctypes.create_string_buffer(cap)
-    written = bridge.lib.cleanroom_clap_inspect_bundle(path_b, buf, cap)
+    with _suppress_c_stdout():
+        need = bridge.lib.cleanroom_clap_inspect_bundle(path_b, None, 0)
+        if need < 0:
+            raise RuntimeError(f"Failed to inspect CLAP bundle: {path}")
+        cap = max(need + 64, 4096)
+        buf = ctypes.create_string_buffer(cap)
+        written = bridge.lib.cleanroom_clap_inspect_bundle(path_b, buf, cap)
     if written < 0:
         raise RuntimeError(f"Failed to read CLAP descriptors from: {path}")
     raw = buf.value.decode("utf-8", errors="replace")
@@ -97,8 +148,7 @@ def inspect_clap_bundle(path: str | Path) -> list[dict]:
     return items
 
 
-def list_installed_claps(extra_dirs: list[str | Path] | None = None) -> list[dict]:
-    """Scans standard OS CLAP directories (and optional `extra_dirs`) and enumerates all plugins."""
+def _collect_clap_bundles(extra_dirs: list[str | Path] | None = None) -> list[Path]:
     search_dirs = default_clap_search_dirs()
     for d in extra_dirs or []:
         p = Path(d).expanduser()
@@ -122,7 +172,38 @@ def list_installed_claps(extra_dirs: list[str | Path] | None = None) -> list[dic
                         if key not in seen_paths:
                             seen_paths.add(key)
                             bundles.append(sub)
+    return bundles
 
+
+def find_clap_by_id(
+    plugin_id: str,
+    extra_dirs: list[str | Path] | None = None,
+) -> dict | None:
+    """
+    Locates a single CLAP plugin descriptor by ID, prioritizing filename token matches and
+    returning immediately on hit to avoid loading unrelated bundles into the process.
+    """
+    bundles = _collect_clap_bundles(extra_dirs=extra_dirs)
+    tokens = [tok for tok in plugin_id.lower().replace("-", ".").replace("_", ".").split(".") if len(tok) >= 3]
+
+    def _score(bpath: Path) -> tuple[int, str]:
+        stem = bpath.stem.lower()
+        hits = sum(1 for tok in tokens if tok in stem)
+        return (-hits, stem)
+
+    for bpath in sorted(bundles, key=_score):
+        try:
+            for item in inspect_clap_bundle(bpath):
+                if item.get("id") == plugin_id:
+                    return item
+        except Exception:
+            continue
+    return None
+
+
+def list_installed_claps(extra_dirs: list[str | Path] | None = None) -> list[dict]:
+    """Scans standard OS CLAP directories (and optional `extra_dirs`) and enumerates all plugins."""
+    bundles = _collect_clap_bundles(extra_dirs=extra_dirs)
     plugins: list[dict] = []
     for bpath in bundles:
         try:
@@ -151,7 +232,7 @@ class ClapHostBackend(TargetBackend):
         if path is None:
             if not plugin_id:
                 raise ValueError("Provide `path` or `plugin_id` to ClapHostBackend.")
-            matched = next((it for it in list_installed_claps() if it.get("id") == plugin_id), None)
+            matched = find_clap_by_id(plugin_id)
             if matched is None:
                 raise FileNotFoundError(
                     f"CLAP plugin ID {plugin_id!r} not found in standard CLAP directories; pass `path`."
@@ -166,13 +247,14 @@ class ClapHostBackend(TargetBackend):
 
         path_b = self.path.encode("utf-8")
         pid_b = plugin_id.encode("utf-8") if plugin_id else None
-        h = self._bridge.lib.cleanroom_clap_open(
-            path_b,
-            ctypes.c_uint32(int(plugin_index)),
-            pid_b,
-            ctypes.c_double(float(self.sr)),
-            ctypes.c_uint32(self.block_size),
-        )
+        with _suppress_c_stdout():
+            h = self._bridge.lib.cleanroom_clap_open(
+                path_b,
+                ctypes.c_uint32(int(plugin_index)),
+                pid_b,
+                ctypes.c_double(float(self.sr)),
+                ctypes.c_uint32(self.block_size),
+            )
         if not h:
             raise RuntimeError(
                 f"Failed to open CLAP plugin at {self.path!r} (index={plugin_index}, id={plugin_id!r})."
