@@ -1084,10 +1084,14 @@ def scaffold_plugin_project(
     slug = slugify_plugin_name(str(manifest.get("plugin_slug") or manifest["plugin_name"]))
     pkg_name = (crate_name or slug).replace("_", "-")
 
-    # Resolve clean relative path to `dsp-core-rust` (zero hardcoded OS home paths!)
+    # Resolve clean relative path to `dsp-core-rust` (falls back to absolute path across
+    # distinct Windows drive mounts, e.g. repo on D:\ and output folder on C:\)
     if dsp_crate_path is None:
         repo_dsp = Path(__file__).resolve().parents[2] / "dsp-core-rust"
-        rel_dsp = os.path.relpath(repo_dsp, out).replace("\\", "/")
+        try:
+            rel_dsp = os.path.relpath(repo_dsp, out).replace("\\", "/")
+        except ValueError:
+            rel_dsp = str(repo_dsp.resolve()).replace("\\", "/")
     else:
         rel_dsp = str(dsp_crate_path).replace("\\", "/")
 
