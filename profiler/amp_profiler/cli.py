@@ -11,6 +11,8 @@ Subcommands:
   - `demo`             : Run end-to-end clean-room synthetic Amp + Overdrive capture, Rust export & held-out null test.
   - `demo-fx`          : Run all 5 clean-room synthetic Time-Based, Modulation & Dynamics FX profilers.
   - `demo-synth`       : Run clean-room Wavetable/VA + Ladder Filter + Unison + 2-Op FM synth capture demos.
+  - `demo-studio-fx`   : Run all 6 v2.1 clean-room Studio FX profilers (Chorus, Phaser, FDN Reverb, Program Dynamics, Tape, Fuzz).
+  - `profile-studio-fx-au`: Profile an installed macOS `aufx` stereo/mono Studio FX AudioUnit into Pure-Rust v2.1 weights.
 """
 
 from __future__ import annotations
@@ -24,7 +26,11 @@ from .backends.base import MidiEvent
 from .backends.macos_au import MacOSAudioUnitBackend, list_installed_aus
 from .backends.synthetic import SyntheticAmpBackend, SyntheticOverdriveBackend
 from .backends.wav_pair import WavPairBackend
-from .export_rust import export_amp_rust_weights, export_synth_rust_weights
+from .export_rust import (
+    export_amp_rust_weights,
+    export_studio_fx_rust_weights,
+    export_synth_rust_weights,
+)
 from .linear_bode import (
     capture_bipolar_ir,
     deconvolve_pre_from_total,
@@ -555,6 +561,100 @@ def cmd_profile_synth_au(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demo_studio_fx(args: argparse.Namespace) -> int:
+    """Runs all 6 clean-room v2.1 Studio, Modulation, FDN Reverb, Program Dynamics, Tape & Fuzz profilers."""
+    from .backends.synthetic_studio_fx import (
+        SyntheticAnalogPhaserBackend,
+        SyntheticFuzzRectifierBackend,
+        SyntheticModulatedFdnReverbBackend,
+        SyntheticProgramDynamicsBackend,
+        SyntheticStereoChorusFlangerBackend,
+        SyntheticTapeMachineBackend,
+    )
+    from .studio_fx_profiler import (
+        profile_chorus_flanger,
+        profile_fdn_reverb,
+        profile_fuzz_rectifier,
+        profile_phaser,
+        profile_program_dynamics,
+        profile_tape_machine,
+    )
+
+    print("=== Clean-Room Studio, Modulation, FDN Reverb, Dynamics, Tape & Fuzz Suite (v2.1) ===\n")
+    jobs = [
+        ("[1/6] True-Stereo BBD Chorus / Flanger", profile_chorus_flanger, SyntheticStereoChorusFlangerBackend()),
+        ("[2/6] Multi-Stage Staggered Analog Phaser", profile_phaser, SyntheticAnalogPhaserBackend()),
+        ("[3/6] Modulated 8x8 Householder FDN Reverb", profile_fdn_reverb, SyntheticModulatedFdnReverbBackend()),
+        ("[4/6] Program-Dependent Feedback/FF Dynamics", profile_program_dynamics, SyntheticProgramDynamicsBackend()),
+        ("[5/6] Jiles-Atherton Magnetic Tape + Wow/Flutter", profile_tape_machine, SyntheticTapeMachineBackend()),
+        ("[6/6] Bias-Starve Sputter Fuzz & Octave Rectifier", profile_fuzz_rectifier, SyntheticFuzzRectifierBackend()),
+    ]
+    captures: list[dict] = []
+    scorecards = []
+    for title, fn, be in jobs:
+        cap = fn(be)
+        captures.append(cap)
+        m = cap["held_out_metrics"]
+        scorecards.append(m)
+        print(f"{title}: Held-out Corr={m.corr_pct:.2f}%, ESR={m.esr_raw_db:.2f} dB, MR-STFT={m.mr_stft_db:.2f} dB")
+        print(f"      Params: {cap['named_params']}\n")
+
+    print(format_scorecard_markdown(scorecards))
+
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rs_path = export_studio_fx_rust_weights(
+            out_dir / "demo_studio_fx_weights.rs",
+            captures,
+            prefix="DEMO_STUDIO_FX",
+        )
+        print(f"\nExported Pure-Rust v2.1 Studio FX weights -> {rs_path}")
+    return 0
+
+
+def cmd_profile_studio_fx_au(args: argparse.Namespace) -> int:
+    """Profiles an installed macOS `aufx` Studio FX AudioUnit into Pure-Rust v2.1 weights."""
+    from .studio_fx_profiler import (
+        profile_chorus_flanger,
+        profile_fdn_reverb,
+        profile_fuzz_rectifier,
+        profile_phaser,
+        profile_program_dynamics,
+        profile_tape_machine,
+    )
+
+    dispatch = {
+        "chorus_flanger": profile_chorus_flanger,
+        "phaser": profile_phaser,
+        "fdn_reverb": profile_fdn_reverb,
+        "program_dynamics": profile_program_dynamics,
+        "tape_machine": profile_tape_machine,
+        "fuzz_rectifier": profile_fuzz_rectifier,
+    }
+    au = MacOSAudioUnitBackend(args.type, args.subtype, args.mfg, sr=args.sr)
+    for kv in args.set_param or []:
+        pid_s, val_s = kv.split("=", 1)
+        au.set_param(int(pid_s), float(val_s))
+    au.settle(full=True)
+
+    onset = au.probe_onset_latency()[0] if args.auto_onset else int(args.onset)
+    cap = dispatch[args.fx_type](au, sr=args.sr, onset=onset)
+    m = cap["held_out_metrics"]
+    print(format_scorecard_markdown([m]) + "\n")
+    print(json.dumps({"fx_type": args.fx_type, "onset_samples": onset, "named_params": cap["named_params"]}, indent=2))
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rs_path = export_studio_fx_rust_weights(
+        out_dir / f"captured_{args.fx_type}_weights.rs",
+        [cap],
+        prefix="CAPTURED_AU",
+    )
+    print(f"Exported Pure-Rust v2.1 Studio FX weights -> {rs_path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cleanroom-profiler",
@@ -624,6 +724,32 @@ def main(argv: list[str] | None = None) -> int:
     p_dsyn = sub.add_parser("demo-synth", help="Run built-in clean-room Wavetable/VA + Stereo Unison + 2-Op FM synth capture demos")
     p_dsyn.add_argument("--out-dir", default=None, help="Optional directory to write exported Pure-Rust synth weights")
     p_dsyn.set_defaults(func=cmd_demo_synth)
+
+    p_dsfx = sub.add_parser(
+        "demo-studio-fx",
+        help="Run built-in v2.1 clean-room Chorus/Flanger, Phaser, Modulated FDN Reverb, Program Dynamics, Tape & Fuzz demos",
+    )
+    p_dsfx.add_argument("--out-dir", default=None, help="Optional directory to write exported Pure-Rust v2.1 studio FX weights")
+    p_dsfx.set_defaults(func=cmd_demo_studio_fx)
+
+    p_psfx = sub.add_parser(
+        "profile-studio-fx-au",
+        help="Profile an installed macOS aufx AudioUnit with one of the v2.1 Studio FX engines",
+    )
+    p_psfx.add_argument("--type", default="aufx")
+    p_psfx.add_argument("--subtype", required=True)
+    p_psfx.add_argument("--mfg", required=True)
+    p_psfx.add_argument(
+        "--fx-type",
+        required=True,
+        choices=["chorus_flanger", "phaser", "fdn_reverb", "program_dynamics", "tape_machine", "fuzz_rectifier"],
+    )
+    p_psfx.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE pairs before capture")
+    p_psfx.add_argument("--onset", type=int, default=0)
+    p_psfx.add_argument("--auto-onset", action="store_true")
+    p_psfx.add_argument("--out-dir", default="captures/studio_fx_au")
+    p_psfx.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_psfx.set_defaults(func=cmd_profile_studio_fx_au)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

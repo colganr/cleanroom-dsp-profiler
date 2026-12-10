@@ -10,6 +10,14 @@ from .synthetic_fx import (
     SyntheticHarmonicTremoloBackend,
     SyntheticSpringReverbBackend,
 )
+from .synthetic_studio_fx import (
+    SyntheticAnalogPhaserBackend,
+    SyntheticFuzzRectifierBackend,
+    SyntheticModulatedFdnReverbBackend,
+    SyntheticProgramDynamicsBackend,
+    SyntheticStereoChorusFlangerBackend,
+    SyntheticTapeMachineBackend,
+)
 from .synthetic_synth import SyntheticFmSynthBackend, SyntheticWavetableVaSynthBackend
 from .wav_pair import WavPairBackend
 
@@ -29,4 +37,10 @@ __all__ = [
     "SyntheticCompressorBackend",
     "SyntheticWavetableVaSynthBackend",
     "SyntheticFmSynthBackend",
+    "SyntheticStereoChorusFlangerBackend",
+    "SyntheticAnalogPhaserBackend",
+    "SyntheticModulatedFdnReverbBackend",
+    "SyntheticProgramDynamicsBackend",
+    "SyntheticTapeMachineBackend",
+    "SyntheticFuzzRectifierBackend",
 ]

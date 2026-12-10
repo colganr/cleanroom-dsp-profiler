@@ -37,6 +37,7 @@ pub mod pedal_core;
 pub mod reservoir;
 pub mod simd_ops;
 pub mod spring_reverb;
+pub mod studio_fx;
 pub mod synth_core;
 
 use amp_core::{
@@ -726,6 +727,272 @@ pub unsafe extern "C" fn cleanroom_render_synth_midi(
     0
 }
 
+/// Evaluates `ChorusFlangerEngine` across `n` stereo samples (`params_11`) with explicit `init_phase`.
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_11` to `11` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_chorus_flanger_phased(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    init_phase: f32,
+    params_11: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_11.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_11, studio_fx::CHORUS_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::ChorusFlangerEngine::new(sr);
+    eng.params = studio_fx::ChorusFlangerParams::from_slice_11(p);
+    eng.set_lfo_phase(init_phase);
+    for i in 0..n {
+        let (l, r) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
+/// Evaluates `ChorusFlangerEngine` across `n` stereo samples (`params_11`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_11` to `11` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_chorus_flanger(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_11: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    cleanroom_eval_chorus_flanger_phased(in_l, in_r, n, sr, 0.0, params_11, out_l, out_r)
+}
+
+/// Evaluates `PhaserEngine` across `n` stereo samples (`params_11`) with explicit `init_phase`.
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_11` to `11` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_phaser_phased(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    init_phase: f32,
+    params_11: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_11.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_11, studio_fx::PHASER_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::PhaserEngine::new(sr);
+    eng.params = studio_fx::PhaserParams::from_slice_11(p);
+    eng.set_lfo_phase(init_phase);
+    for i in 0..n {
+        let (l, r) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
+/// Evaluates `PhaserEngine` across `n` stereo samples (`params_11`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_11` to `11` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_phaser(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_11: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    cleanroom_eval_phaser_phased(in_l, in_r, n, sr, 0.0, params_11, out_l, out_r)
+}
+
+/// Evaluates `ModulatedFdnReverbEngine` across `n` stereo samples (`params_10`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_10` to `10` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_fdn_reverb(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_10: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_10.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_10, studio_fx::FDN_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::ModulatedFdnReverbEngine::new(sr);
+    eng.params = studio_fx::FdnReverbParams::from_slice_10(p);
+    for i in 0..n {
+        let (l, r) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
+/// Evaluates `ProgramDynamicsEngine` across `n` stereo samples (`params_14`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_14` to `14` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_program_dynamics(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_14: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_14.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_14, studio_fx::PROG_DYN_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::ProgramDynamicsEngine::new(sr);
+    eng.params = studio_fx::ProgramDynamicsParams::from_slice_14(p);
+    for i in 0..n {
+        let (l, r) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
+/// Evaluates `TapeMachineEngine` across `n` stereo samples (`params_12`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_12` to `12` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_tape_machine(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_12: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_12.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_12, studio_fx::TAPE_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::TapeMachineEngine::new(sr);
+    eng.params = studio_fx::TapeMachineParams::from_slice_12(p);
+    for i in 0..n {
+        let (l, r) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
+/// Evaluates `FuzzRectifierEngine` across `n` mono samples (`params_10`).
+///
+/// # Safety
+/// - `x_in` and `y_out` must each point to `n` `f32` values; `params_10` to `10` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_fuzz_rectifier(
+    x_in: *const f32,
+    n: usize,
+    sr: f32,
+    params_10: *const f32,
+    y_out: *mut f32,
+) -> i32 {
+    if x_in.is_null() || params_10.is_null() || y_out.is_null() || n == 0 {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xs = slice::from_raw_parts(x_in, n);
+    let p = slice::from_raw_parts(params_10, studio_fx::FUZZ_PARAMS_LEN);
+    let ys = slice::from_raw_parts_mut(y_out, n);
+
+    let mut eng = studio_fx::FuzzRectifierEngine::new(sr);
+    eng.params = studio_fx::FuzzRectifierParams::from_slice_10(p);
+    for i in 0..n {
+        ys[i] = eng.process_sample(xs[i]);
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,6 +1455,77 @@ mod tests {
             ol[8191].abs() < 1e-3,
             "Expected release decay, end={}",
             ol[8191]
+        );
+    }
+
+    #[test]
+    fn test_v21_studio_mod_fdn_dynamics_tape_and_fuzz_engines() {
+        use crate::studio_fx::{
+            ChorusFlangerEngine, FuzzRectifierEngine, ModulatedFdnReverbEngine, PhaserEngine,
+            ProgramDynamicsEngine, TapeMachineEngine,
+        };
+
+        let sr = 48_000.0_f32;
+        let mut chorus = ChorusFlangerEngine::new(sr);
+        chorus.params.voices = 2;
+        chorus.params.sat_rail = 0.8;
+
+        let mut phaser = PhaserEngine::new(sr);
+        phaser.params.stages = 6;
+        phaser.params.stage_stagger = 1.45; // Asymmetric Uni-Vibe stagger
+
+        let mut fdn = ModulatedFdnReverbEngine::new(sr);
+        let mut dyn_fb = ProgramDynamicsEngine::new(sr);
+        dyn_fb.params.feedback_topology = true;
+        dyn_fb.params.lookahead_samples = 24;
+
+        let mut tape = TapeMachineEngine::new(sr);
+        let mut fuzz = FuzzRectifierEngine::new(sr);
+        fuzz.params.octave_rect_mix = 0.75;
+
+        let mut fdn_tail_e = 0.0_f64;
+        let mut chorus_diff = 0.0_f32;
+        for n in 0..8192 {
+            let x = if n < 4096 {
+                0.35 * ((n as f32) * 0.045).sin()
+            } else {
+                0.0
+            };
+            let (cl, cr) = chorus.process_sample(x, x);
+            let (pl, pr) = phaser.process_sample(x, x);
+            let (rl, rr) = fdn.process_sample(if n == 0 { 0.8 } else { 0.0 }, 0.0);
+            let (dl, dr) = dyn_fb.process_sample(x, x * 0.5);
+            let (tl, tr) = tape.process_sample(x, x);
+            let fz = fuzz.process_sample(x);
+
+            assert!(
+                cl.is_finite()
+                    && cr.is_finite()
+                    && pl.is_finite()
+                    && pr.is_finite()
+                    && rl.is_finite()
+                    && rr.is_finite()
+                    && dl.is_finite()
+                    && dr.is_finite()
+                    && tl.is_finite()
+                    && tr.is_finite()
+                    && fz.is_finite()
+            );
+            chorus_diff = chorus_diff.max((cl - cr).abs());
+            if n > 2000 {
+                fdn_tail_e += (rl as f64) * (rl as f64) + (rr as f64) * (rr as f64);
+            }
+        }
+        assert!(chorus_diff > 0.01, "Expected stereo chorus decorrelation");
+        assert!(fdn_tail_e > 1e-4, "Expected FDN reverb diffused tail");
+        // Verify fuzz dead-zone sputter gate kills tiny residual input noise
+        let mut fuzz_quiet = FuzzRectifierEngine::new(sr);
+        fuzz_quiet.params.gate_threshold = 0.25;
+        fuzz_quiet.params.drive = 10.0;
+        let y_tiny = fuzz_quiet.process_sample(1.0e-4);
+        assert!(
+            y_tiny.abs() < 1.0e-6,
+            "Dead-zone sputter gate must suppress sub-threshold hiss, got {y_tiny}"
         );
     }
 }

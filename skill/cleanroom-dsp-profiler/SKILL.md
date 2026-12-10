@@ -1,19 +1,21 @@
 ---
 name: cleanroom-dsp-profiler
-version: 2.0.0
+version: 2.1.0
 description: >-
   Clean-room black-box audio DSP profiling and zero-allocation Pure-Rust plugin starter skill
-  (macOS/Windows/Linux). Use to profile guitar amps, overdrive/boost pedals, 2D/3D speaker
-  cabinets (with ToF phase audit), spring/plate reverbs, analog BBD & digital delays,
-  harmonic/optical tremolos, 2-state CdS vactrol + OTA SVF envelope filters, studio
-  compressors, and polyphonic wavetable/VA/unison/FM synthesizers (`aumu`/`aumf` MIDI + true
-  stereo) using Wiener-Hammerstein cepstral separation, bounded 12AX7 triode bloom, cathode/B+
+  (macOS/Windows/Linux). Use to profile guitar amps, overdrive/boost & bias-starve fuzz/octave
+  pedals, 2D/3D speaker cabinets (with ToF phase audit), spring/plate & modulated 8x8 Householder
+  FDN reverbs, analog BBD & digital delays, true-stereo BBD chorus/flangers, multi-stage staggered
+  analog phasers/Uni-Vibe, harmonic/optical tremolos, 2-state CdS vactrol + OTA SVF envelope
+  filters, program-dependent feedback/FF studio compressors & lookahead limiters, Jiles-Atherton
+  magnetic tape machines, and polyphonic wavetable/VA/unison/FM synthesizers (`aumu`/`aumf` MIDI +
+  true stereo) using Wiener-Hammerstein cepstral separation, bounded 12AX7 triode bloom, cathode/B+
   sag, 96 kHz KONE reservoirs, closed-form 1st-order ADAA, Pareto MR-STFT spectral polish,
   SVD basis compression, Toeplitz loop FIRs, mipmapped 2D wavetables, 4-topology ZDF filters,
   curved DADSR envelopes, Bessel FM sideband ID, and optional NAM v0.5.4 + 24-bit WAV Cab IR export.
 ---
 
-# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.0.0)
+# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.1.0)
 
 Act as a **Lead Audio DSP Architect and System-Identification Engineer**. Your mission is to guide or execute clean-room **black-box audio I/O profiling** of a user's locally owned guitar amplifier plugin, overdrive/boost pedal, speaker cabinet, reverb/delay/modulation/dynamics FX, or physical hardware rig, and synthesize a **zero-allocation Pure-Rust DSP engine** (`dsp-core-rust`) achieving **`>99%` strictly held-out waveform correlation** across interactive controls — with optional **NAM (`v0.5.4` WaveNet) + `24-bit PCM` `.wav` IR** export.
 
@@ -33,7 +35,8 @@ Before starting a profiling run, confirm these four items if not already specifi
    - **Category F — Harmonic / Optical Tremolo & Modulation FX**: `HarmonicTremoloEngine` (`profile_harmonic_tremolo`) — `2 kHz` carrier RMS-envelope FFT + parabolic LFO speed extraction, non-overlapping impulse-train SVD dual crossover FIRs (`psi_0`, `psi_1`), optional **cathode-bias envelope throb**, and phase-locked tube saturation at `Intensity = 0.0`.
    - **Category G — Envelope Filter (Auto-Wah), Compressor & Console EQ**: `EnvelopeFilterEngine` (`profile_envelope_filter`: `1e-3` impulse Q sweep + Rust-accelerated 14-param OR **`v1.2` 17-param 2-state CdS photocell dark-history memory + internal OTA nonlinear ZDF TPT SVF** optimizer) and `StudioCompressorEngine` (`profile_compressor`: stepped-sine static transfer curve + step-envelope attack/release ballistics, hoisted zero-`libm` coefficients).
    - **Category H — Polyphonic Wavetable, VA Subtractive, Stereo Unison & FM/PM Synthesizers (`v2.0`)**: `CleanroomSynthEngine` (`synth_profiler.py`) — sample-accurate MIDI `aumu`/`aumf` + true-stereo capture of onset-anchored 2D mipmapped wavetable harmonics, 4 nonlinear self-oscillating ZDF filter topologies (`Ladder24`, `Svf12`, `Diode24`, `Comb`), window-matched 6-stage curved DADSR envelopes, up to `8`-voice detuned stereo unison + analog drift, and analytical Bessel `J_n(β)` 2-op FM/PM sideband identification (`cleanroom-profiler profile-synth-au` / `demo-synth` / `export-synth-midi`).
-   - *(Note: When exporting static `.nam` WaveNet profiles in Guardrail 7, still auto-bypass Categories D–H because static `.nam` files are mono, time-invariant, `< 64 ms` models.)*
+   - **Category I — Studio Modulation, Algorithmic FDN Reverb, Program Dynamics, Magnetic Tape & Sputter Fuzz/Octave (`v2.1`)**: `studio_fx.rs` + `studio_fx_profiler.py` — `ChorusFlangerEngine` (dual-tone quadrature phase-unwrap + free-running LFO sync), `PhaserEngine` (`2..12`-stage staggered TPT allpass + Uni-Vibe lamp skew), `ModulatedFdnReverbEngine` (`8×8` Householder FDN + 2-band Schroeder `T60`), `ProgramDynamicsEngine` (FF/Feedback `1176`/`LA-2A` + 2-stage soak release + true-peak lookahead), `TapeMachineEngine` (RK2 Jiles–Atherton hysteresis + HF self-erasure + IPS head-bump + wow/flutter FM), and `FuzzRectifierEngine` (dead-zone Velcro sputter gate + bias starve + analog octave-up rectifier) via `cleanroom-profiler demo-studio-fx` / `profile-studio-fx-au`.
+   - *(Note: When exporting static `.nam` WaveNet profiles in Guardrail 7, still auto-bypass Categories D–I because static `.nam` files are mono, time-invariant, `< 64 ms` models.)*
 2. **Profiling Backend (Cross-Platform):**
    - **Backend 1 — Offline WAV-Pair / Hardware Re-Amp (`Windows / macOS / Linux`)**: Export the 15-second composite stimulus (`cleanroom-profiler export-stimulus`), render through any VST3/CLAP/AAX plugin in a DAW or re-amp through hardware, and calibrate via `cleanroom-profiler profile-wav-pair`.
    - **Backend 2 — Live Headless macOS AudioUnit (`AudioToolbox` + `CFRunLoop`)**: Automated multi-knob, $2^K$ switch, 3D tone-stack, and cabinet grid sweeps via `MacOSAudioUnitBackend`.

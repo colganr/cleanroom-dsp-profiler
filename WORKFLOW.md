@@ -16,8 +16,9 @@ This workflow takes you (or your AI coding agent) from a target amplifier, overd
 | **F. Harmonic / Optical Tremolo & Mod** | `HarmonicTremoloEngine` (carrier-demod LFO speed + impulse-train SVD dual crossover FIRs + phase-locked `Intensity=0` saturation) | `profile_harmonic_tremolo()` |
 | **G. Envelope Filter & Compressor / EQ** | `EnvelopeFilterEngine` (Vactrol + TPT 2-pole SVF) & `StudioCompressorEngine` (soft-knee static + attack/release ballistics) | `profile_envelope_filter()` & `profile_compressor()` |
 | **H. Polyphonic Wavetable / VA / Unison / FM Synth (`v2.0`)** | `CleanroomSynthEngine` (2D mipmapped wavetables, 8-voice stereo unison, 4-topology nonlinear ZDF filters, curved DADSRs, 2-op FM/PM) | `cleanroom-profiler profile-synth-au` (macOS `aumu`) or `export-synth-midi` + `synth_profiler.py` |
+| **I. Studio Chorus/Flanger, Phaser/Uni-Vibe, Modulated FDN Reverb, Program Dynamics, Jiles–Atherton Tape & Sputter Fuzz/Octave (`v2.1`)** | `ChorusFlangerEngine`, `PhaserEngine`, `ModulatedFdnReverbEngine`, `ProgramDynamicsEngine`, `TapeMachineEngine`, `FuzzRectifierEngine` (`studio_fx.rs`) | `cleanroom-profiler demo-studio-fx` or `cleanroom-profiler profile-studio-fx-au` (`studio_fx_profiler.py`) |
 
-*(For detailed step-by-step capture protocols for Categories D–H, see [`skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md`](skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md) and [`skill/cleanroom-dsp-profiler/references/synthesizer-capture.md`](skill/cleanroom-dsp-profiler/references/synthesizer-capture.md), or run `cleanroom-profiler demo-fx` / `cleanroom-profiler demo-synth`.)*
+*(For detailed step-by-step capture protocols for Categories D–I, see [`skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md`](skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md) and [`skill/cleanroom-dsp-profiler/references/synthesizer-capture.md`](skill/cleanroom-dsp-profiler/references/synthesizer-capture.md), or run `cleanroom-profiler demo-fx` / `cleanroom-profiler demo-studio-fx` / `cleanroom-profiler demo-synth`.)*
 
 ---
 

@@ -1,9 +1,9 @@
 [package]
 name = "cleanroom-dsp"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
-description = "Clean-room, zero-allocation Pure-Rust DSP core for Wiener-Hammerstein + Bloom + Sag + 96 kHz KONE amps/pedals, ADAA, 2D/3D cabs, time/mod/dynamics FX, and polyphonic wavetable/VA/FM synthesizers."
+description = "Clean-room, zero-allocation Pure-Rust DSP core for Wiener-Hammerstein + Bloom + Sag + 96 kHz KONE amps/pedals, ADAA, 2D/3D cabs, chorus/flanger/phaser/FDN-reverb/program-dynamics/tape/fuzz FX, and polyphonic wavetable/VA/FM synthesizers."
 repository = "https://github.com/colganr/cleanroom-dsp-profiler"
 
 [lib]

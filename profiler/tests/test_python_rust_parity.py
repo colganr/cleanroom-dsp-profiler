@@ -132,3 +132,69 @@ def test_synth_polyphonic_midi_render_python_rust_parity():
     corr_r = float(np.dot(r_py, r_rs) / (np.linalg.norm(r_py) * np.linalg.norm(r_rs) + 1e-12)) * 100.0
     assert corr_l > 99.95, f"Synth MIDI L Python <-> Rust corr={corr_l:.4f}%"
     assert corr_r > 99.95, f"Synth MIDI R Python <-> Rust corr={corr_r:.4f}%"
+
+
+def test_v21_studio_fx_all_6_engines_python_rust_parity():
+    from amp_profiler.backends.synthetic_studio_fx import (
+        SyntheticAnalogPhaserBackend,
+        SyntheticFuzzRectifierBackend,
+        SyntheticModulatedFdnReverbBackend,
+        SyntheticProgramDynamicsBackend,
+        SyntheticStereoChorusFlangerBackend,
+        SyntheticTapeMachineBackend,
+    )
+    from amp_profiler.studio_fx_profiler import (
+        eval_chorus_flanger_py,
+        eval_fdn_reverb_py,
+        eval_fuzz_rectifier_py,
+        eval_phaser_py,
+        eval_program_dynamics_py,
+        eval_tape_machine_py,
+        synthesize_heldout_musical_stereo,
+    )
+
+    bridge = get_rust_bridge(allow_missing=True)
+    if bridge is None or not getattr(bridge, "_has_studio_v21", False):
+        raise unittest.SkipTest("dsp-core-rust v2.1 cdylib not built")
+
+    xl, xr = synthesize_heldout_musical_stereo(sr=SR_DEFAULT, duration_s=0.45, seed=314)
+
+    # 1. Chorus / Flanger (including multi-voice ensemble nv = 2)
+    p_ch = SyntheticStereoChorusFlangerBackend().params_11.copy()
+    p_ch[7] = 1.15  # exercise ADAA BBD saturation rail too
+    p_ch[10] = 2.0  # exercise 2-voice quadrature stereo ensemble
+    pl, pr = eval_chorus_flanger_py(xl, xr, p_ch, sr=float(SR_DEFAULT))
+    rl, rr = bridge.eval_chorus_flanger(xl, xr, p_ch, sr=float(SR_DEFAULT))
+    assert max(float(np.max(np.abs(pl - rl))), float(np.max(np.abs(pr - rr)))) < 5e-4
+
+    # 2. Multi-stage Staggered Analog Phaser / Uni-Vibe
+    p_ph = SyntheticAnalogPhaserBackend().params_11.copy()
+    p_ph[8] = 1.25  # exercise internal OTA stage saturation
+    pl, pr = eval_phaser_py(xl, xr, p_ph, sr=float(SR_DEFAULT))
+    rl, rr = bridge.eval_phaser(xl, xr, p_ph, sr=float(SR_DEFAULT))
+    assert max(float(np.max(np.abs(pl - rl))), float(np.max(np.abs(pr - rr)))) < 5e-4
+
+    # 3. Modulated 8x8 Householder FDN Reverb
+    p_fdn = SyntheticModulatedFdnReverbBackend().params_10
+    pl, pr = eval_fdn_reverb_py(xl, xr, p_fdn, sr=float(SR_DEFAULT))
+    rl, rr = bridge.eval_fdn_reverb(xl, xr, p_fdn, sr=float(SR_DEFAULT))
+    assert max(float(np.max(np.abs(pl - rl))), float(np.max(np.abs(pr - rr)))) < 2e-4
+
+    # 4. Program-Dependent Feedback/FF Dynamics & Lookahead Limiter
+    p_dyn = SyntheticProgramDynamicsBackend().params_14.copy()
+    p_dyn[12] = 0.95  # exercise ADAA output transformer saturation
+    pl, pr = eval_program_dynamics_py(xl, xr, p_dyn, sr=float(SR_DEFAULT))
+    rl, rr = bridge.eval_program_dynamics(xl, xr, p_dyn, sr=float(SR_DEFAULT))
+    assert max(float(np.max(np.abs(pl - rl))), float(np.max(np.abs(pr - rr)))) < 2e-4
+
+    # 5. Jiles-Atherton Magnetic Tape Machine + Wow/Flutter
+    p_tp = SyntheticTapeMachineBackend().params_12
+    pl, pr = eval_tape_machine_py(xl, xr, p_tp, sr=float(SR_DEFAULT))
+    rl, rr = bridge.eval_tape_machine(xl, xr, p_tp, sr=float(SR_DEFAULT))
+    assert max(float(np.max(np.abs(pl - rl))), float(np.max(np.abs(pr - rr)))) < 2e-4
+
+    # 6. Bias-Starve Sputter Fuzz & Analog Octave-Up Rectifier
+    p_fz = SyntheticFuzzRectifierBackend().params_10
+    py_f = eval_fuzz_rectifier_py(xl, p_fz, sr=float(SR_DEFAULT))
+    rs_f = bridge.eval_fuzz_rectifier(xl, p_fz, sr=float(SR_DEFAULT))
+    assert float(np.max(np.abs(py_f - rs_f))) < 2e-4
