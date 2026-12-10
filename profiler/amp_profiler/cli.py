@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import sys
 from pathlib import Path
 import numpy as np
 
@@ -475,7 +476,7 @@ def cmd_demo_synth(args: argparse.Namespace) -> int:
         f"[2/3] 4-Voice Stereo Unison  : voices={int(uni_model.params_60[5])}, "
         f"detune={uni_model.params_60[6]:.1f} cents, spread={uni_model.params_60[7]:.2f} | "
         f"Held-out Corr={v_uni['mean_corr_pct']:.2f}%, MR-STFT={v_uni['mean_mr_stft_db']:.2f} dB, "
-        f"ΔWidth={v_uni['stereo_width_delta_db']:+.2f} dB"
+        f"dWidth={v_uni['stereo_width_delta_db']:+.2f} dB"
     )
 
     # 3. 2-Operator FM / Phase-Modulation Synth (Bessel J_n(beta) + Feedback)
@@ -959,6 +960,13 @@ def cmd_profile_amp_clap(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Ensure Windows cp1252 consoles never crash on Unicode plugin names or symbols.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(
         prog="cleanroom-profiler",
         description="Clean-room black-box audio DSP profiling & Pure-Rust export toolkit.",
