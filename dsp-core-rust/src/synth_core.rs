@@ -784,7 +784,8 @@ pub struct SynthPatchParams {
     pub glide_s: f32,       // Portamento glide time (seconds)
     pub mono_legato: bool,
     pub master_gain: f32,
-    pub bus_sat_rail: f32, // >= 20.0 disables ADAA bus soft-clipper
+    pub bus_sat_rail: f32,  // >= 20.0 disables ADAA bus soft-clipper
+    pub output_hpf_hz: f32, // 2-stage 1-pole output DC-blocker / HPF cutoff Hz (<= 0.5 disables)
 }
 
 impl Default for SynthPatchParams {
@@ -828,6 +829,7 @@ impl Default for SynthPatchParams {
             mono_legato: false,
             master_gain: 1.0,
             bus_sat_rail: 100.0,
+            output_hpf_hz: 0.0,
         }
     }
 }
@@ -904,6 +906,7 @@ impl SynthPatchParams {
         cfg.master_gain = p[56];
         cfg.bus_sat_rail = p[57];
         cfg.unison_phase_spread = p[58];
+        cfg.output_hpf_hz = p[59];
         cfg
     }
 }
@@ -1020,6 +1023,14 @@ pub struct CleanroomSynthEngine {
     rng_state: u32,
     bus_adaa_l: f32,
     bus_adaa_r: f32,
+    hpf_x1_l: f32,
+    hpf_y1_l: f32,
+    hpf_x2_l: f32,
+    hpf_y2_l: f32,
+    hpf_x1_r: f32,
+    hpf_y1_r: f32,
+    hpf_x2_r: f32,
+    hpf_y2_r: f32,
     fir_hist_l: [f32; SYNTH_VOICING_FIR_LEN * 2],
     fir_hist_r: [f32; SYNTH_VOICING_FIR_LEN * 2],
     fir_wp: usize,
@@ -1050,6 +1061,14 @@ impl CleanroomSynthEngine {
             rng_state: 0x1234_5678,
             bus_adaa_l: 0.0,
             bus_adaa_r: 0.0,
+            hpf_x1_l: 0.0,
+            hpf_y1_l: 0.0,
+            hpf_x2_l: 0.0,
+            hpf_y2_l: 0.0,
+            hpf_x1_r: 0.0,
+            hpf_y1_r: 0.0,
+            hpf_x2_r: 0.0,
+            hpf_y2_r: 0.0,
             fir_hist_l: [0.0; SYNTH_VOICING_FIR_LEN * 2],
             fir_hist_r: [0.0; SYNTH_VOICING_FIR_LEN * 2],
             fir_wp: 0,
@@ -1065,6 +1084,14 @@ impl CleanroomSynthEngine {
         self.rng_state = 0x1234_5678;
         self.bus_adaa_l = 0.0;
         self.bus_adaa_r = 0.0;
+        self.hpf_x1_l = 0.0;
+        self.hpf_y1_l = 0.0;
+        self.hpf_x2_l = 0.0;
+        self.hpf_y2_l = 0.0;
+        self.hpf_x1_r = 0.0;
+        self.hpf_y1_r = 0.0;
+        self.hpf_x2_r = 0.0;
+        self.hpf_y2_r = 0.0;
         self.fir_hist_l = [0.0; SYNTH_VOICING_FIR_LEN * 2];
         self.fir_hist_r = [0.0; SYNTH_VOICING_FIR_LEN * 2];
         self.fir_wp = 0;
@@ -1334,9 +1361,27 @@ impl CleanroomSynthEngine {
             mix_r += flt_out_r * vca;
         }
 
-        // Master gain + optional 1st-order ADAA bus saturation
+        // Master gain + optional 2-stage 1-pole output DC-blocker / HPF + optional ADAA bus sat
         let mut out_l = mix_l * p.master_gain;
         let mut out_r = mix_r * p.master_gain;
+        if p.output_hpf_hz > 0.5_f32 {
+            let a_hp = fast_exp(-std::f32::consts::TAU * p.output_hpf_hz.min(400.0) * inv_sr);
+            let s1_l = a_hp * (self.hpf_y1_l + out_l - self.hpf_x1_l);
+            self.hpf_x1_l = out_l;
+            self.hpf_y1_l = s1_l;
+            let s2_l = a_hp * (self.hpf_y2_l + s1_l - self.hpf_x2_l);
+            self.hpf_x2_l = s1_l;
+            self.hpf_y2_l = s2_l;
+            out_l = s2_l;
+
+            let s1_r = a_hp * (self.hpf_y1_r + out_r - self.hpf_x1_r);
+            self.hpf_x1_r = out_r;
+            self.hpf_y1_r = s1_r;
+            let s2_r = a_hp * (self.hpf_y2_r + s1_r - self.hpf_x2_r);
+            self.hpf_x2_r = s1_r;
+            self.hpf_y2_r = s2_r;
+            out_r = s2_r;
+        }
         if p.bus_sat_rail < 20.0_f32 && p.bus_sat_rail > 1e-4_f32 {
             out_l =
                 adaa_soft_sat_sample(out_l, &mut self.bus_adaa_l, p.bus_sat_rail, p.bus_sat_rail);

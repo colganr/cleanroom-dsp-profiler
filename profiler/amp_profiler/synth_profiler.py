@@ -550,6 +550,18 @@ def render_synth_midi_py(
         out_l[on_i:end_i] += yl_v * vca
         out_r[on_i:end_i] += yr_v * vca
 
+    if p[59] > 0.5:
+        a_hp = math.exp(-2.0 * math.pi * min(p[59], 400.0) / sr)
+        for ch_arr in (out_l, out_r):
+            for _st in range(2):
+                x1 = 0.0
+                y1 = 0.0
+                for i in range(n):
+                    xv = ch_arr[i]
+                    y1 = a_hp * (y1 + xv - x1)
+                    x1 = xv
+                    ch_arr[i] = y1
+
     return out_l.astype(np.float32), out_r.astype(np.float32)
 
 
@@ -685,6 +697,64 @@ def profile_synth_onset_and_velocity(
     if abs(tune_cents) < 0.15:
         tune_cents = 0.0
 
+    # 1b. Cross-octave (C2 -> C5) joint group-delay onset (`tau`) AND 2-stage output DC-blocker
+    # (`output_hpf_hz`) identification for 2x-oversampled / DC-blocked C++ synths (Surge XT, Vital, Diva):
+    # Linear-phase oversampling downsamplers emit tiny pre-ringing taps before t_0, while fixed
+    # scene/voice DC-blocking HPFs rotate low-note fundamentals by +20..+40 deg (`2 * atan(f_hp / f)`).
+    output_hpf_hz = 0.0
+    if phase_retrigger and pk > 1e-6:
+        ev_lo = [MidiEvent.note_on(note_on, 36, 127), MidiEvent.note_off(note_on + int(0.22 * fs), 36)]
+        ev_hi = [MidiEvent.note_on(note_on, 72, 127), MidiEvent.note_off(note_on + int(0.22 * fs), 72)]
+        backend.settle(full=False)
+        y_lo, _ = backend.render_midi_stereo(ev_lo, note_on + int(0.26 * fs))
+        backend.settle(full=False)
+        y_hi, _ = backend.render_midi_stereo(ev_hi, note_on + int(0.26 * fs))
+
+        f_lo = 440.0 * (2.0 ** ((36 + tune_cents * 0.01 - 69.0) / 12.0))
+        f_hi = 440.0 * (2.0 ** ((72 + tune_cents * 0.01 - 69.0) / 12.0))
+        skip_o = int(0.06 * fs)
+        len_o = int(0.12 * fs)
+        t_o = (np.arange(len_o, dtype=np.float64) + float(skip_o)) / float(fs)
+        n_h_test = 16
+        ks_o = np.arange(1, n_h_test + 1, dtype=np.float64)
+        ang_hi = (2.0 * math.pi * f_hi) * t_o[:, None] * ks_o[None, :]
+        cos_hi = np.cos(ang_hi)
+        sin_hi = np.sin(ang_hi)
+
+        def _hpf2_deconv_and_apply(c_arr: np.ndarray, s_arr: np.ndarray, f_base: float, f_target: float, f_hp: float) -> tuple[np.ndarray, np.ndarray]:
+            if f_hp <= 0.5:
+                return c_arr.astype(np.float64), s_arr.astype(np.float64)
+            # For s(t) = c*cos(wt) + s*sin(wt) = Re{(c - j*s) e^{jwt}}, filter H(jw) multiplies (c - j*s) by H(jw)
+            z = c_arr.astype(np.float64) - 1j * s_arr.astype(np.float64)
+            H_src = (1.0 / (1.0 - 1j * (f_hp / (ks_o * f_base)))) ** 2
+            H_dst = (1.0 / (1.0 - 1j * (f_hp / (ks_o * f_target)))) ** 2
+            z_adj = z * (H_dst / H_src)
+            return z_adj.real, -z_adj.imag
+
+        best_tau = onset
+        best_hpf = 0.0
+        best_oct_corr = -2.0
+        hpf_grid = (0.0, 8.0, 14.0, 18.0, 21.5, 25.0, 30.0, 38.0, 50.0)
+        for tau in range(max(0, onset - 1), onset + 16):
+            s_lo = y_lo[note_on + tau + skip_o : note_on + tau + skip_o + len_o]
+            s_hi = y_hi[note_on + tau + skip_o : note_on + tau + skip_o + len_o].astype(np.float64)
+            if len(s_lo) < len_o or len(s_hi) < len_o:
+                continue
+            c_l, s_l, _, _ = extract_harmonics_lsq(
+                s_lo, f0_hz=f_lo, sr=fs, t0_offset_samples=skip_o, n_harmonics=n_h_test
+            )
+            for f_hp in hpf_grid:
+                ca, sa = _hpf2_deconv_and_apply(c_l, s_l, f_lo, f_hi, f_hp)
+                pred_hi = cos_hi @ ca + sin_hi @ sa
+                c_oct = float(np.dot(s_hi, pred_hi) / (np.linalg.norm(s_hi) * np.linalg.norm(pred_hi) + 1e-12))
+                if c_oct > best_oct_corr + 1e-4:
+                    best_oct_corr = c_oct
+                    best_tau = tau
+                    best_hpf = float(f_hp)
+        if best_oct_corr > 0.94:
+            onset = int(best_tau)
+            output_hpf_hz = best_hpf
+
     # 2. Velocity ladder [32, 64, 96, 127] -> fit vel_gain = (1 - depth) + depth * (v/127)^curve
     vels = [32, 64, 96, 127]
     rms_vals = []
@@ -718,6 +788,7 @@ def profile_synth_onset_and_velocity(
 
     return {
         "onset_samples": int(onset),
+        "output_hpf_hz": round(float(output_hpf_hz), 2),
         "tune_cents": round(float(tune_cents), 3),
         "phase_retrigger": phase_retrigger,
         "retrigger_corr": round(retrig_corr, 4),
@@ -785,6 +856,7 @@ def profile_synth_wavetable(
     probe_note: int = 36,  # C2 = 65.41 Hz (captures up to 128+ harmonics cleanly below Nyquist)
     amp_scale: float = 1.0,
     tune_cents: float = 0.0,
+    output_hpf_hz: float = 0.0,
     sr: int | None = None,
 ) -> dict:
     """
@@ -821,8 +893,19 @@ def profile_synth_wavetable(
         c_h, s_h, n_rms, n_tilt = extract_harmonics_lsq(
             seg, f0_hz=f0, sr=fs, t0_offset_samples=skip, n_harmonics=n_harmonics
         )
-        wt_cos[idx] = c_h
-        wt_sin[idx] = s_h
+        # Deconvolve fixed 2-stage output DC-blocker HPF so stored wavetable harmonics stay
+        # pitch-invariant across C1..C7 (CleanroomSynthEngine re-applies output_hpf_hz at output!)
+        if output_hpf_hz > 0.5:
+            ks_h = np.arange(1, n_harmonics + 1, dtype=np.float64)
+            H_hp = (1.0 / (1.0 - 1j * (float(output_hpf_hz) / (ks_h * f0)))) ** 2
+            z_deconv = (c_h.astype(np.float64) - 1j * s_h.astype(np.float64)) / H_hp
+            c_deconv = z_deconv.real.astype(np.float32)
+            s_deconv = (-z_deconv.imag).astype(np.float32)
+        else:
+            c_deconv = c_h
+            s_deconv = s_h
+        wt_cos[idx] = c_deconv
+        wt_sin[idx] = s_deconv
         noise_levels.append(n_rms)
         noise_tilts.append(n_tilt)
 
@@ -1194,6 +1277,7 @@ def _synth_osc_mono(
     n_samples: int,
     sr: int,
     tune_cents: float = 0.0,
+    output_hpf_hz: float = 0.0,
 ) -> np.ndarray:
     c2 = np.asarray(wt_cos, dtype=np.float64)
     s2 = np.asarray(wt_sin, dtype=np.float64)
@@ -1213,7 +1297,18 @@ def _synth_osc_mono(
     t = np.arange(n_samples, dtype=np.float64) / float(sr)
     ks = np.arange(1, max_h + 1, dtype=np.float64)
     ang = (2.0 * math.pi * f0_hz) * t[:, None] * ks[None, :]
-    return (np.cos(ang) @ ch[:max_h] + np.sin(ang) @ sh[:max_h]).astype(np.float32)
+    sig = np.cos(ang) @ ch[:max_h] + np.sin(ang) @ sh[:max_h]
+    if output_hpf_hz > 0.5:
+        a_hp = math.exp(-2.0 * math.pi * min(float(output_hpf_hz), 400.0) / float(sr))
+        for _st in range(2):
+            x1 = 0.0
+            y1 = 0.0
+            for i in range(n_samples):
+                xv = sig[i]
+                y1 = a_hp * (y1 + xv - x1)
+                x1 = xv
+                sig[i] = y1
+    return sig.astype(np.float32)
 
 
 def profile_synth_filter(
@@ -1225,8 +1320,10 @@ def profile_synth_filter(
     onset: int = 0,
     frame_pos: float = 0.0,
     tune_cents: float = 0.0,
+    output_hpf_hz: float = 0.0,
     pid_cutoff: int | None = None,
     pid_filter_env_depth: int | None = None,
+    filter_env_neutral: float = 0.0,
     candidate_topologies: tuple[int, ...] = (0, 1),  # 0=Ladder24, 1=Svf12
     sr: int | None = None,
 ) -> dict:
@@ -1247,10 +1344,10 @@ def profile_synth_filter(
     n_eval = gate_n + tail_n
     total = note_on + onset + n_eval + 512
 
-    # 1. Static filter capture (zero filter env if PID exposed)
+    # 1. Static filter capture (neutralize filter env if PID exposed)
     saved_fenv = backend.get_param(pid_filter_env_depth) if pid_filter_env_depth is not None else None
     if pid_filter_env_depth is not None:
-        backend.set_param(pid_filter_env_depth, 0.0)
+        backend.set_param(pid_filter_env_depth, float(filter_env_neutral))
 
     ev_c2 = [MidiEvent.note_on(note_on, 36, 127), MidiEvent.note_off(note_on + gate_n, 36)]
     backend.settle(full=False)
@@ -1258,7 +1355,9 @@ def profile_synth_filter(
     y_c2 = y_c2_raw[note_on + onset : note_on + onset + n_eval].astype(np.float64)
 
     a_env = _eval_dadsr(n_eval, float(fs), 0, gate_n, amp_dadsr_9).astype(np.float64)
-    x_c2 = _synth_osc_mono(wt_cos, wt_sin, frame_pos, 36, n_eval, fs, tune_cents=tune_cents)
+    x_c2 = _synth_osc_mono(
+        wt_cos, wt_sin, frame_pos, 36, n_eval, fs, tune_cents=tune_cents, output_hpf_hz=output_hpf_hz
+    )
 
     # Active analysis window (skip first 40ms transient, evaluate 0.25s steady-state for ultra-fast static ID)
     w0 = int(0.05 * fs)
@@ -1347,49 +1446,70 @@ def profile_synth_filter(
 
     assert best_overall is not None
     static_esr, best_topo, best_v = best_overall
-    fc_c2 = 2.0 ** float(best_v[0])
-    best_res = float(best_v[1])
-    best_p6 = np.array(
-        [float(best_topo), best_v[2], best_v[3], best_v[4], 0.0, best_v[5]], dtype=np.float32
+
+    # Compare against transparent open-filter bypass baseline (prevents hallucinating a 20 kHz
+    # resonant filter when the target patch's filter is actually bypassed or completely open!)
+    pred_bypass = x_win[w0:w1].astype(np.float64) * a_seg
+    bypass_trim = float(np.dot(y_seg, pred_bypass) / (np.dot(pred_bypass, pred_bypass) + 1e-12))
+    bypass_trim = float(np.clip(bypass_trim, 0.5, 2.0))
+    bypass_esr = float(np.mean((y_seg - pred_bypass * bypass_trim) ** 2)) / (
+        float(np.mean(y_seg * y_seg)) + 1e-12
     )
+    if bypass_esr < 0.015 and bypass_esr <= static_esr * 1.25:
+        static_esr = bypass_esr
+        best_topo = 0
+        fc_c2 = 22_000.0
+        best_res = 0.0
+        best_p6 = np.array([0.0, 1.0, 25.0, 0.5, 0.0, bypass_trim], dtype=np.float32)
+        filter_is_bypassed = True
+    else:
+        fc_c2 = 2.0 ** float(best_v[0])
+        best_res = float(best_v[1])
+        best_p6 = np.array(
+            [float(best_topo), best_v[2], best_v[3], best_v[4], 0.0, best_v[5]], dtype=np.float32
+        )
+        filter_is_bypassed = False
 
     # 2. Keytracking measurement: compare C2 (36) vs C4 (60) static cutoff
     ev_c4 = [MidiEvent.note_on(note_on, 60, 127), MidiEvent.note_off(note_on + gate_n, 60)]
     backend.settle(full=False)
     y_c4_raw, _ = backend.render_midi_stereo(ev_c4, total)
     y_c4_seg = y_c4_raw[note_on + onset + w0 : note_on + onset + w1].astype(np.float64)
-    x_c4 = _synth_osc_mono(wt_cos, wt_sin, frame_pos, 60, w1, fs, tune_cents=tune_cents)
+    x_c4 = _synth_osc_mono(
+        wt_cos, wt_sin, frame_pos, 60, w1, fs, tune_cents=tune_cents, output_hpf_hz=output_hpf_hz
+    )
 
     best_kt = 0.0
-    best_kt_loss = 1e9
-    for kt_try in np.linspace(0.0, 1.0, 21):
-        fc_c4_try = fc_c2 * (2.0 ** (2.0 * kt_try))
-        yf = _eval_zdf_filter(
-            x_c4, np.full(w1, fc_c4_try, dtype=np.float32), float(fs), best_res, best_p6
-        )[w0:w1].astype(np.float64)
-        pred = yf * a_seg
-        lc = float(np.mean((y_c4_seg - pred) ** 2))
-        if lc < best_kt_loss:
-            best_kt_loss = lc
-            best_kt = float(kt_try)
-    # Local refinement of keytrack to 0.01 precision
-    step_kt = 0.04
-    for _ in range(4):
-        for d in (-1.0, 1.0):
-            kt_c = float(np.clip(best_kt + d * step_kt, 0.0, 1.0))
-            fc_c4_try = fc_c2 * (2.0 ** (2.0 * kt_c))
+    if not filter_is_bypassed:
+        best_kt_loss = 1e9
+        for kt_try in np.linspace(0.0, 1.0, 21):
+            fc_c4_try = fc_c2 * (2.0 ** (2.0 * kt_try))
             yf = _eval_zdf_filter(
                 x_c4, np.full(w1, fc_c4_try, dtype=np.float32), float(fs), best_res, best_p6
             )[w0:w1].astype(np.float64)
-            lc = float(np.mean((y_c4_seg - yf * a_seg) ** 2))
-            if lc < best_kt_loss - 1e-10:
+            pred = yf * a_seg
+            lc = float(np.mean((y_c4_seg - pred) ** 2))
+            if lc < best_kt_loss:
                 best_kt_loss = lc
-                best_kt = kt_c
-        step_kt *= 0.45
+                best_kt = float(kt_try)
+        # Local refinement of keytrack to 0.01 precision
+        step_kt = 0.04
+        for _ in range(4):
+            for d in (-1.0, 1.0):
+                kt_c = float(np.clip(best_kt + d * step_kt, 0.0, 1.0))
+                fc_c4_try = fc_c2 * (2.0 ** (2.0 * kt_c))
+                yf = _eval_zdf_filter(
+                    x_c4, np.full(w1, fc_c4_try, dtype=np.float32), float(fs), best_res, best_p6
+                )[w0:w1].astype(np.float64)
+                lc = float(np.mean((y_c4_seg - yf * a_seg) ** 2))
+                if lc < best_kt_loss - 1e-10:
+                    best_kt_loss = lc
+                    best_kt = kt_c
+            step_kt *= 0.45
 
     # Anchor base cutoff to C4 (60) matching CleanroomSynthEngine convention:
     # fc(note) = filter_cutoff_hz * 2^(keytrack * (note - 60) / 12)
-    fc_base_c4 = fc_c2 * (2.0 ** (best_kt * 2.0))
+    fc_base_c4 = 22_000.0 if filter_is_bypassed else fc_c2 * (2.0 ** (best_kt * 2.0))
 
     # 3. Restore Filter Envelope and solve [filter_env_depth_oct, f_atk, f_dec, f_sus, f_rel, f_dec_curve]
     if saved_fenv is not None and pid_filter_env_depth is not None:
@@ -1406,7 +1526,7 @@ def profile_synth_filter(
     f_dadsr = np.array([0.0, 0.006, 0.0, 0.20, 0.20, 0.16, -1.5, -3.5, -3.5], dtype=np.float64)
     f_depth_oct = 0.0
 
-    if dyn_diff > 1e-3 or pid_filter_env_depth is None:
+    if not filter_is_bypassed and (dyn_diff > 1e-3 or pid_filter_env_depth is None):
         # Jointly optimize [depth_oct, f_atk, f_dec, f_sus, f_rel, f_dec_curve]
         fv = np.array([2.0, 0.008, 0.20, 0.20, 0.16, -3.5], dtype=np.float64)
         fbnds = [
@@ -1469,10 +1589,10 @@ def profile_synth_filter(
 
     # 4. Optional 9-point Cutoff Knob -> Hz Taper LUT
     cutoff_lut = None
-    if pid_cutoff is not None:
+    if pid_cutoff is not None and not filter_is_bypassed:
         saved_co = backend.get_param(pid_cutoff)
         if pid_filter_env_depth is not None:
-            backend.set_param(pid_filter_env_depth, 0.0)
+            backend.set_param(pid_filter_env_depth, float(filter_env_neutral))
         knobs = np.linspace(0.0, 1.0, 9)
         hz_vals = []
         for kv in knobs:
@@ -1518,7 +1638,7 @@ def profile_synth_filter(
 
 def profile_synth_fm(
     backend: TargetBackend,
-    onset: int = 0,
+    onset: int | None = None,
     probe_note: int = 60,  # C4 = 261.63 Hz
     sr: int | None = None,
 ) -> dict:
@@ -1528,7 +1648,10 @@ def profile_synth_fm(
     Bessel sideband `|J_n(beta)|` matching followed by time-domain refinement.
     """
     fs = int(sr or backend.sr)
-    f_c = 440.0 * (2.0 ** ((probe_note - 69.0) / 12.0))
+    s1_info = profile_synth_onset_and_velocity(backend, probe_note=probe_note, sr=fs)
+    if onset is None:
+        onset = int(s1_info["onset_samples"])
+    f_c = 440.0 * (2.0 ** ((probe_note + float(s1_info["tune_cents"]) * 0.01 - 69.0) / 12.0))
     note_on = 256
     gate_n = int(0.65 * fs)
     tail_n = int(0.35 * fs)
@@ -1602,8 +1725,7 @@ def profile_synth_fm(
                 best_ratio = ratio
                 best_beta_sus = float(beta)
 
-    # 2. Estimate Amp envelope & Velocity via Stage S1 + S4 (pitch-synchronous RMS works on FM too!)
-    s1_info = profile_synth_onset_and_velocity(backend, probe_note=probe_note, sr=fs)
+    # 2. Estimate Amp envelope via Stage S4 (pitch-synchronous RMS works on FM too!)
     env_info = profile_synth_envelope(backend, onset=onset, probe_note=probe_note, gate_s=0.65, tail_s=0.35, sr=fs)
     amp_p9 = env_info["dadsr_9"]
 
@@ -1613,7 +1735,7 @@ def profile_synth_fm(
     e_rms = math.sqrt(float(np.mean(a_env_seg * a_env_seg)) + 1e-18)
     master_gain = y_rms / max(e_rms * 0.70710678, 1e-6)
 
-    # 3. Direct time-domain refinement of FM + Mod Env + Amp Env (decouples 2:1 Bessel RMS shift!)
+    #3. Direct time-domain refinement of FM + Mod Env + Amp Env (decouples 2:1 Bessel RMS shift!)
     p60_base = SynthPatchModel.default_params_60()
     p60_base[8] = 1.0
     p60_base[11] = float(best_ratio)
@@ -1621,14 +1743,11 @@ def profile_synth_fm(
     p60_base[29:38] = amp_p9
     p60_base[52] = float(s1_info["vel_amp_depth"])
     p60_base[53] = float(s1_info["vel_amp_curve"])
-    # Pure sine carrier wavetable
     wt_cos = np.zeros((1, 1), dtype=np.float32)
     wt_sin = np.ones((1, 1), dtype=np.float32)
     ev_zero = [MidiEvent.note_on(0, probe_note, 127), MidiEvent.note_off(gate_n, probe_note)]
     y_energy = float(np.mean(y * y)) + 1e-12
 
-    # Vector: [fm_index, fm_env_depth, fm_feedback, mod_atk, mod_dec, mod_sus, mod_rel,
-    #          master_gain, amp_atk, amp_dec, amp_sus, amp_rel]
     fv = np.array(
         [
             best_beta_sus, 1.0, 0.15, 0.005, 0.20, 0.15, 0.15,
@@ -1670,7 +1789,6 @@ def profile_synth_fm(
         return float(np.mean(err * err)) / y_energy
 
     best_l = _fm_loss(fv)
-    # Warm-start grid on (fm_index, fm_env_depth, fm_feedback)
     for b0_c in (max(0.0, best_beta_sus - 0.5), best_beta_sus * 0.7, best_beta_sus):
         for be_c in (0.0, 1.0, 2.0, 3.0):
             for fb_c in (0.0, 0.25, 0.55):
@@ -1741,6 +1859,7 @@ def profile_synth_patch(
     pid_filter_drive: int | None = None,
     pid_filter_on: int | None = None,
     pid_filter_env_depth: int | None = None,
+    filter_env_neutral: float | None = None,
     pid_unison_voices: int | None = None,
     n_frames: int = 5,
     n_harmonics: int = 64,
@@ -1752,6 +1871,18 @@ def profile_synth_patch(
     and returns a complete `SynthPatchModel` ready for Rust playback & weight export.
     """
     fs = int(sr or backend.sr)
+
+    # Auto-detect bipolar filter-envelope neutral value (0.5 in Surge XT FEG / Vital Mod Matrix vs 0.0 unipolar)
+    fenv_zero = 0.0
+    if filter_env_neutral is not None:
+        fenv_zero = float(filter_env_neutral)
+    elif pid_filter_env_depth is not None:
+        for p_info in backend.list_parameters():
+            if p_info.pid == pid_filter_env_depth:
+                pname = p_info.name.lower()
+                if any(k in pname for k in ("feg", "bipolar", "modulation")):
+                    fenv_zero = 0.5 * (p_info.min_value + p_info.max_value)
+                break
 
     # Save target's active patch state before opening/bypassing filter for dry osc/envelope capture
     saved: dict[int, float] = {}
@@ -1777,7 +1908,7 @@ def profile_synth_patch(
     if pid_filter_drive is not None:
         backend.set_param(pid_filter_drive, 0.0)
     if pid_filter_env_depth is not None:
-        backend.set_param(pid_filter_env_depth, 0.0)
+        backend.set_param(pid_filter_env_depth, fenv_zero)
     if pid_unison_voices is not None:
         backend.set_param(pid_unison_voices, 0.0)
 
@@ -1798,6 +1929,7 @@ def profile_synth_patch(
         probe_note=36,
         amp_scale=max(float(s4["sustain"]), 0.05),
         tune_cents=float(s1["tune_cents"]),
+        output_hpf_hz=float(s1["output_hpf_hz"]),
         sr=fs,
     )
 
@@ -1844,8 +1976,10 @@ def profile_synth_patch(
         onset=onset,
         frame_pos=active_frame,
         tune_cents=float(s1["tune_cents"]),
+        output_hpf_hz=float(s1["output_hpf_hz"]),
         pid_cutoff=pid_cutoff,
         pid_filter_env_depth=pid_filter_env_depth,
+        filter_env_neutral=fenv_zero,
         sr=fs,
     )
 
@@ -1875,6 +2009,7 @@ def profile_synth_patch(
     p60[52] = float(s1["vel_amp_depth"])
     p60[53] = float(s1["vel_amp_curve"])
     p60[56] = float(s2["master_gain"])
+    p60[59] = float(s1["output_hpf_hz"])
 
     return SynthPatchModel(
         name=name,

@@ -128,6 +128,21 @@ class _AURenderCallbackStruct(Structure):
     ]
 
 
+class _AudioUnitParameterEvent(Structure):
+    """Immediate parameter event struct for `AudioUnitScheduleParameters` (required by `clap-wrapper` AUs)."""
+
+    _fields_ = [
+        ("scope", c_uint32),
+        ("element", c_uint32),
+        ("parameter", c_uint32),
+        ("eventType", c_uint32),  # 1 = kParameterEvent_Immediate
+        ("bufferOffset", c_uint32),
+        ("value", c_float),
+        ("pad2", c_uint32),
+        ("pad3", c_uint32),
+    ]
+
+
 _RENDER_CB = CFUNCTYPE(
     c_int32,
     c_void_p,
@@ -257,6 +272,8 @@ class MacOSAudioUnitBackend(TargetBackend):
         self.block_size = int(block_size)
         self.bpm = float(bpm)
         self.sample_time = 0.0
+        self._pending_param_events: list[tuple[int, float]] = []
+        self._scheduled_buf = None
 
         self._at = ctypes.cdll.LoadLibrary(ctypes.util.find_library("AudioToolbox"))
         self._cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation"))
@@ -276,6 +293,10 @@ class MacOSAudioUnitBackend(TargetBackend):
         ]
         at.AudioUnitInitialize.argtypes = [c_void_p]
         at.AudioUnitSetParameter.argtypes = [c_void_p, c_uint32, c_uint32, c_uint32, c_float, c_uint32]
+        at.AudioUnitScheduleParameters.argtypes = [
+            c_void_p, POINTER(_AudioUnitParameterEvent), c_uint32
+        ]
+        at.AudioUnitScheduleParameters.restype = c_int32
         at.AudioUnitGetParameter.argtypes = [c_void_p, c_uint32, c_uint32, c_uint32, POINTER(c_float)]
         at.AudioUnitReset.argtypes = [c_void_p, c_uint32, c_uint32]
         at.AudioUnitRender.argtypes = [
@@ -418,7 +439,10 @@ class MacOSAudioUnitBackend(TargetBackend):
         return params
 
     def set_param(self, pid: int, value: float) -> None:
-        self._at.AudioUnitSetParameter(self.inst, c_uint32(pid), 0, 0, c_float(value), 0)
+        p_int = int(pid)
+        v_flt = float(value)
+        self._at.AudioUnitSetParameter(self.inst, c_uint32(p_int), 0, 0, c_float(v_flt), 0)
+        self._pending_param_events.append((p_int, v_flt))
 
     def get_param(self, pid: int) -> float:
         val = c_float(0.0)
@@ -437,6 +461,17 @@ class MacOSAudioUnitBackend(TargetBackend):
         )
 
     def _render_block(self, nframes: int | None = None) -> None:
+        if self._pending_param_events:
+            k = len(self._pending_param_events)
+            arr_t = _AudioUnitParameterEvent * k
+            self._scheduled_buf = arr_t(
+                *[
+                    _AudioUnitParameterEvent(0, 0, p_id, 1, 0, p_val, 0, 0)
+                    for p_id, p_val in self._pending_param_events
+                ]
+            )
+            self._pending_param_events.clear()
+            self._at.AudioUnitScheduleParameters(self.inst, self._scheduled_buf, c_uint32(k))
         nf = int(self.block_size if nframes is None else nframes)
         flags = c_uint32(0)
         ts = _AudioTimeStamp()
