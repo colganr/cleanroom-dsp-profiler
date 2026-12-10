@@ -765,6 +765,14 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn json_f64(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v}")
+    } else {
+        "0.0".to_string()
+    }
+}
+
 fn write_json_to_buf(json: &str, out_buf: *mut u8, out_cap: usize) -> i32 {
     let bytes = json.as_bytes();
     if out_buf.is_null() || out_cap == 0 {
@@ -1259,9 +1267,9 @@ impl ClapHostInstance {
             s.push_str(&format!("\"pid\":{},", p.id));
             s.push_str(&format!("\"name\":{},", json_escape(&p.name)));
             s.push_str(&format!("\"module\":{},", json_escape(&p.module)));
-            s.push_str(&format!("\"min\":{},", p.min_value));
-            s.push_str(&format!("\"max\":{},", p.max_value));
-            s.push_str(&format!("\"default\":{},", p.default_value));
+            s.push_str(&format!("\"min\":{},", json_f64(p.min_value)));
+            s.push_str(&format!("\"max\":{},", json_f64(p.max_value)));
+            s.push_str(&format!("\"default\":{},", json_f64(p.default_value)));
             s.push_str(&format!("\"flags\":{}", p.flags));
             s.push('}');
         }

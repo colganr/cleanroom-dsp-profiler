@@ -1346,12 +1346,16 @@ def profile_phaser(
     cal_phase = [0.0]
 
     def fast_loss_fn(cand_11: np.ndarray) -> float:
+        if float(cand_11[1]) > float(cand_11[2]):
+            return 1e9
         ml, mr = eval_phaser(cal_l[:n_fast], cal_r[:n_fast], cand_11, sr=float(sr), init_phase=cal_phase[0])
         dl = ref_cal_l[s_cal:n_fast] - ml[s_cal:n_fast]
         dr = ref_cal_r[s_cal:n_fast] - mr[s_cal:n_fast]
         return float(np.mean(dl * dl) + np.mean(dr * dr))
 
     def loss_fn(cand_11: np.ndarray) -> float:
+        if float(cand_11[1]) > float(cand_11[2]):
+            return 1e9
         ml, mr = eval_phaser(cal_l, cal_r, cand_11, sr=float(sr), init_phase=cal_phase[0])
         dl = ref_cal_l[s_cal:] - ml[s_cal:]
         dr = ref_cal_r[s_cal:] - mr[s_cal:]
@@ -1598,8 +1602,10 @@ def profile_fdn_reverb(
     ref_ir_l = ir_l[:imp_cal_len].astype(np.float32)
     ref_ir_r = ir_r[:imp_cal_len].astype(np.float32)
 
-    # Downsampled Schroeder EDC envelope targets for third-party reverbs with distinct prime lengths
+    # Downsampled Schroeder EDC envelope targets & wet-tail energy for third-party reverbs with distinct primes
     edc_ref_full = 10.0 * np.log10(np.cumsum((ref_ir_l.astype(np.float64) ** 2 + ref_ir_r.astype(np.float64) ** 2)[::-1])[::-1] + 1e-10)
+    ref_wet_rms = math.sqrt(float(np.mean(ref_ir_l.astype(np.float64) ** 2 + ref_ir_r.astype(np.float64) ** 2)) + 1e-12)
+    ref_mus_rms = math.sqrt(float(np.mean(ref_cal_l.astype(np.float64) ** 2 + ref_cal_r.astype(np.float64) ** 2)) + 1e-12)
 
     bounds = [
         (0.0, 3600.0),    # [0] pre_delay_samples
@@ -1635,6 +1641,43 @@ def profile_fdn_reverb(
     best_p, _ = _coordinate_polish(loss_fn, p_init, bounds, active, coarse_scales, n_rounds=5)
     fine_scales = [0.5, 0.0015, 0.04, 0.025, 80.0, 0.012, 0.015, 0.3, 0.006, 0.008]
     best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, fine_scales, n_rounds=5)
+
+    # Guard against MSE wet_gain collapse on decorrelated third-party algorithmic reverbs
+    # (when internal prime lengths differ, MSE drives wet_gain -> 0; restore true acoustic RMS/EDC).
+    chk_l, chk_r = eval_fdn_reverb(cal_l, cal_r, best_p, sr=float(sr))
+    chk_rms = math.sqrt(float(np.mean(chk_l.astype(np.float64) ** 2 + chk_r.astype(np.float64) ** 2)) + 1e-12)
+    chk_corr = float(
+        (np.dot(ref_cal_l.astype(np.float64), chk_l.astype(np.float64)) + np.dot(ref_cal_r.astype(np.float64), chk_r.astype(np.float64)))
+        / max(
+            math.sqrt(
+                float(np.sum(ref_cal_l.astype(np.float64) ** 2 + ref_cal_r.astype(np.float64) ** 2))
+                * float(np.sum(chk_l.astype(np.float64) ** 2 + chk_r.astype(np.float64) ** 2))
+            ),
+            1e-12,
+        )
+    )
+    if chk_corr < 0.90 and chk_rms < 0.88 * ref_mus_rms:
+        def acoustic_loss_fn(cand_10: np.ndarray) -> float:
+            p_wet = cand_10.copy()
+            p_wet[8] = 0.0
+            il_m, ir_m = eval_fdn_reverb(imp_cal, imp_cal, p_wet, sr=float(sr))
+            edc_m = 10.0 * np.log10(np.cumsum((il_m.astype(np.float64) ** 2 + ir_m.astype(np.float64) ** 2)[::-1])[::-1] + 1e-10)
+            edc_err = float(np.mean((edc_ref_full[::64] - edc_m[::64]) ** 2)) * 5e-4
+            est_wet_rms = math.sqrt(float(np.mean(il_m.astype(np.float64) ** 2 + ir_m.astype(np.float64) ** 2)) + 1e-12)
+            wet_rms_err = ((est_wet_rms - ref_wet_rms) / max(ref_wet_rms, 1e-5)) ** 2
+            ml, mr = eval_fdn_reverb(cal_l, cal_r, cand_10, sr=float(sr))
+            est_mus_rms = math.sqrt(float(np.mean(ml.astype(np.float64) ** 2 + mr.astype(np.float64) ** 2)) + 1e-12)
+            mus_rms_err = ((est_mus_rms - ref_mus_rms) / max(ref_mus_rms, 1e-5)) ** 2
+            return edc_err + wet_rms_err + 1.5 * mus_rms_err
+
+        best_p, _ = _coordinate_polish(
+            acoustic_loss_fn,
+            best_p,
+            bounds,
+            [2, 3, 4, 8, 9],
+            [0.30, 0.25, 400.0, 0.05, 0.08],
+            n_rounds=4,
+        )
 
     # 4. Strictly Held-Out Stereo Verification + Acoustic EDC / MR-STFT Metrics
     val_l, val_r = synthesize_heldout_musical_stereo(sr=sr, duration_s=2.6, seed=9103)
@@ -1774,7 +1817,7 @@ def profile_program_dynamics(
         (0.0, 1.0),       # [0] feedback_topology
         (-52.0, -2.0),    # [1] threshold_db
         (1.1, 40.0),      # [2] ratio
-        (0.0, 18.0),      # [3] knee_db
+        (0.0, 36.0),      # [3] knee_db (supports wide SSL/ZL soft knees up to 36 dB)
         (0.05, 120.0),    # [4] attack_ms
         (5.0, 600.0),     # [5] rel_fast_ms
         (40.0, 3500.0),   # [6] rel_slow_ms

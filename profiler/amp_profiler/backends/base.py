@@ -87,6 +87,22 @@ class TargetBackend(ABC):
     def get_param(self, pid: int) -> float:
         """Reads current value of parameter `pid`."""
 
+    def set_param_norm(self, pid: int, norm_0_1: float) -> float:
+        """
+        Sets parameter `pid` using a normalized `[0.0, 1.0]` knob position, automatically
+        mapping onto the parameter's plain `[min_value, max_value]` range (essential for
+        CLAP/AU plugins with physical plain ranges such as `[0..100]` or `[0.1..10.0]`).
+        Returns the plain value written.
+        """
+        t = float(min(max(norm_0_1, 0.0), 1.0))
+        info = next((p for p in self.list_parameters() if p.pid == pid), None)
+        if info is None or info.max_value <= info.min_value:
+            self.set_param(pid, t)
+            return t
+        plain = float(info.min_value + t * (info.max_value - info.min_value))
+        self.set_param(pid, plain)
+        return plain
+
     def set_tempo_bpm(self, bpm: float) -> None:
         """Sets deterministic host transport tempo for tempo-synced LFOs, delays, and arpeggiators."""
         self.bpm = float(max(20.0, min(300.0, bpm)))
@@ -164,14 +180,20 @@ class TargetBackend(ABC):
         causal_onset = int(np.argmax(np.abs(tail) > pk * 1e-3))
         peak_val = float(tail[pk_idx])
         # Linear-phase FIRs and oversamplers exhibit low-amplitude symmetric pre-ringing well
-        # before the main impulse center (`pk_idx`). If pre-peak taps lead `pk_idx` by >= 5 samples
-        # at tiny initial amplitude (< 2% of peak) and the pre-lobe holds < 8% of impulse energy,
-        # align to the true group-delay center `pk_idx` (while keeping minimum-phase causal onset intact).
+        # before the main impulse center (`pk_idx`). Distinguish true linear-phase pre-ringing
+        # from a minimum-phase speaker cabinet IR (whose peak can sit 20-60 samples past PDC!):
+        #   - If the host reports non-zero PDC latency, only snap to `pk_idx` when `pk_idx`
+        #     actually matches reported PDC (±4 samples).
+        #   - Otherwise require oscillating pre-ringing (>= 3 sign flips) and low pre-lobe energy.
         if pk_idx - causal_onset >= 5 and float(abs(tail[causal_onset])) < 0.02 * pk:
             pre_win = tail[causal_onset : max(causal_onset + 1, pk_idx - 3)]
             total_e = float(np.sum(tail * tail)) + 1e-18
             pre_e = float(np.sum(pre_win * pre_win))
-            if pre_e < 0.08 * total_e:
+            reported_lat = int(getattr(self, "latency_samples", 0) or 0)
+            sign_flips = int(np.sum(np.diff(np.signbit(pre_win)))) if len(pre_win) >= 4 else 0
+            pdc_matches = (reported_lat > 0 and abs(pk_idx - reported_lat) <= 4)
+            sym_pre_ring = (reported_lat == 0 and sign_flips >= 3)
+            if pre_e < 0.08 * total_e and (pdc_matches or sym_pre_ring):
                 return pk_idx, peak_val
         return causal_onset, peak_val
 

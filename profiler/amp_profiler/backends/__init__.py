@@ -1,7 +1,7 @@
 """Target plugin & hardware backend interfaces."""
 
 from .base import MidiEvent, ParamInfo, TargetBackend
-from .clap_host import ClapHostBackend, inspect_clap_bundle, list_installed_claps
+from .clap_host import ClapHostBackend, find_clap_by_id, inspect_clap_bundle, list_installed_claps
 from .macos_au import MacOSAudioUnitBackend, list_installed_aus
 from .synthetic import SyntheticAmpBackend, SyntheticOverdriveBackend
 from .synthetic_fx import (
@@ -27,6 +27,7 @@ __all__ = [
     "ParamInfo",
     "TargetBackend",
     "ClapHostBackend",
+    "find_clap_by_id",
     "inspect_clap_bundle",
     "list_installed_claps",
     "MacOSAudioUnitBackend",

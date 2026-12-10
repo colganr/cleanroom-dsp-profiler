@@ -4,6 +4,7 @@ Unified Cross-Platform CLI for `cleanroom-dsp-profiler`.
 Subcommands:
   - `list-claps`       : List installed cross-platform CLAP 1.2 plugins (Windows / macOS / Linux).
   - `discover-clap`    : Inspect any `.clap` plugin's parameters, ports, latency & audio/MIDI probe.
+  - `profile-amp-clap` : Profile any `.clap` guitar amp/overdrive/distortion cross-platform into Pure-Rust + NAM.
   - `profile-synth-clap`: Profile any `.clap` synthesizer cross-platform into Pure-Rust weights.
   - `profile-studio-fx-clap`: Profile any `.clap` Studio FX plugin cross-platform into Pure-Rust v2.1 weights.
   - `list-aus`         : List installed macOS AudioUnits (`aumu`, `aumf`, `aufx`) with FourCC codes.
@@ -28,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 from .backends.base import MidiEvent
-from .backends.clap_host import ClapHostBackend, list_installed_claps
+from .backends.clap_host import ClapHostBackend, find_clap_by_id, list_installed_claps
 from .backends.macos_au import MacOSAudioUnitBackend, list_installed_aus
 from .backends.synthetic import SyntheticAmpBackend, SyntheticOverdriveBackend
 from .backends.wav_pair import WavPairBackend
@@ -176,22 +177,21 @@ def _estimate_h_post_from_sweeps(
     return ir
 
 
-def cmd_profile_wav_pair(args: argparse.Namespace) -> int:
-    wp = WavPairBackend(args.input_wav, args.output_wav)
-    sr = wp.sr
-    x_all = wp.x_in
-    y_all = wp.y_aligned
-
-    if len(x_all) < 12 * sr:
-        raise ValueError(
-            f"Expected a 15-second composite stimulus WAV (>= 12s), got {len(x_all) / sr:.2f}s."
-        )
-
-    print(f"Loaded WAV pair @ {sr} Hz (auto-aligned lag = {wp.lag} samples)")
+def _run_15s_amp_capture_pipeline(
+    x_all: np.ndarray,
+    y_all: np.ndarray,
+    sr: int,
+    name: str,
+    out_dir: Path,
+    spectral_polish: bool = False,
+    export_nam: bool = False,
+    nam_preset: str = "feather",
+) -> None:
+    """Shared Wiener-Hammerstein + 180-ch Bloom+Sag+96 kHz KONE calibration & held-out verification."""
     s_lin = slice(0, 2 * sr)
     s_drv = slice(2 * sr, 4 * sr)
     s_cal = slice(4 * sr, 8 * sr)
-    s_ho = slice(8 * sr, min(len(x_all), 15 * sr))
+    s_ho = slice(8 * sr, min(len(x_all), len(y_all), 15 * sr))
 
     h_tot = _estimate_h_tot_from_linear_sweep(x_all[s_lin], y_all[s_lin], ir_len=1024)
     h_post = _estimate_h_post_from_sweeps(y_all[s_lin], y_all[s_drv], post_len=64, sr=sr)
@@ -203,7 +203,7 @@ def cmd_profile_wav_pair(args: argparse.Namespace) -> int:
         y_all[s_cal],
         h_post=h_post,
         sr=sr,
-        spectral_polish=bool(getattr(args, "spectral_polish", False)),
+        spectral_polish=bool(spectral_polish),
     )
 
     # Strictly held-out verification on Segment 3 (8.0s - 15.0s)
@@ -216,18 +216,41 @@ def cmd_profile_wav_pair(args: argparse.Namespace) -> int:
         y_nl_ho = apply_post_inv_shelf(sat0_ho + phi_ho @ w_180, pp, pz)
     y_pred_ho = np.convolve(y_nl_ho.astype(np.float64), h_post.astype(np.float64))[: len(y_nl_ho)].astype(np.float32)
 
-    m = compute_null_metrics(y_all[s_ho], y_pred_ho, sr=sr, label=args.name)
+    m = compute_null_metrics(y_all[s_ho], y_pred_ho, sr=sr, label=name)
     print("\n" + format_scorecard_markdown([m]) + "\n")
 
-    out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rs_path = export_amp_rust_weights(out_dir / "captured_amp_weights.rs", h_pre, h_post, [0.5], w_180)
     print(f"Exported Pure-Rust weights -> {rs_path}")
 
-    if args.export_nam:
-        nam_doc, nam_m = distill_nam_v054(x_all[s_cal], y_all[s_cal], preset=args.nam_preset, sr=sr, model_name=args.name)
-        nam_out, _ = save_nam_and_ir(out_dir / f"{args.name.lower().replace(' ', '_')}.nam", nam_doc, sr=sr)
+    if export_nam:
+        nam_doc, nam_m = distill_nam_v054(x_all[s_cal], y_all[s_cal], preset=nam_preset, sr=sr, model_name=name)
+        nam_out, _ = save_nam_and_ir(out_dir / f"{name.lower().replace(' ', '_')}.nam", nam_doc, sr=sr)
         print(f"Exported NAM v0.5.4 ({nam_m['preset']}, {nam_m['weight_count']} weights, corr={nam_m['corr_pct']:.2f}%) -> {nam_out}")
+
+
+def cmd_profile_wav_pair(args: argparse.Namespace) -> int:
+    wp = WavPairBackend(args.input_wav, args.output_wav)
+    sr = wp.sr
+    x_all = wp.x_in
+    y_all = wp.y_aligned
+
+    if len(x_all) < 12 * sr:
+        raise ValueError(
+            f"Expected a 15-second composite stimulus WAV (>= 12s), got {len(x_all) / sr:.2f}s."
+        )
+
+    print(f"Loaded WAV pair @ {sr} Hz (auto-aligned lag = {wp.lag} samples)")
+    _run_15s_amp_capture_pipeline(
+        x_all,
+        y_all,
+        sr=sr,
+        name=args.name,
+        out_dir=Path(args.out_dir),
+        spectral_polish=bool(getattr(args, "spectral_polish", False)),
+        export_nam=bool(args.export_nam),
+        nam_preset=str(args.nam_preset),
+    )
 
     return 0
 
@@ -626,7 +649,11 @@ def cmd_demo_studio_fx(args: argparse.Namespace) -> int:
 
 
 def _apply_cli_set_params(backend, set_params: list[str] | None) -> None:
-    """Applies `--set-param PID=VALUE` or `--set-param 'Param Name=VALUE'` pairs cleanly."""
+    """
+    Applies `--set-param PID=VALUE` or `--set-param 'Param Name=VALUE'` pairs cleanly.
+    Automatically settles and refreshes `list_parameters()` if an earlier parameter change
+    triggers a dynamic CLAP/AU parameter rescan (e.g., Surge XT Effects `FX Type` switch).
+    """
     if not set_params:
         return
     params = backend.list_parameters()
@@ -638,6 +665,10 @@ def _apply_cli_set_params(backend, set_params: list[str] | None) -> None:
             pid = int(key_s)
         except ValueError:
             pid = _resolve_pid(params, None, key_s)
+            if pid is None:
+                backend.settle(full=False)
+                params = backend.list_parameters()
+                pid = _resolve_pid(params, None, key_s)
             if pid is None:
                 raise ValueError(f"Parameter {key_s!r} not found on hosted plugin.")
         backend.set_param(pid, val_f)
@@ -699,9 +730,9 @@ def _resolve_clap_target(path: str | None, plugin_id: str | None, plugin_index: 
     if path:
         return str(Path(path).expanduser()), plugin_id, int(plugin_index)
     if plugin_id:
-        for item in list_installed_claps():
-            if item.get("id") == plugin_id:
-                return str(item["path"]), plugin_id, int(item.get("index", 0))
+        item = find_clap_by_id(plugin_id)
+        if item is not None:
+            return str(item["path"]), plugin_id, int(item.get("index", 0))
         raise ValueError(f"CLAP plugin ID {plugin_id!r} not found in standard CLAP directories; pass --path.")
     raise ValueError("Provide --path /path/to/Plugin.clap or --plugin-id <clap-id>.")
 
@@ -854,7 +885,15 @@ def cmd_profile_studio_fx_clap(args: argparse.Namespace) -> int:
         _apply_cli_set_params(clap, args.set_param)
         clap.settle(full=True)
 
-        onset = clap.probe_onset_latency()[0] if args.auto_onset else int(args.onset)
+        if args.auto_onset:
+            probed_onset, _ = clap.probe_onset_latency()
+            # Guard 100%-wet time/modulation FX against mistaking an effect delay line for PDC latency
+            if args.fx_type in ("chorus_flanger", "fdn_reverb") and clap.latency_samples == 0 and probed_onset > 64:
+                onset = 0
+            else:
+                onset = probed_onset
+        else:
+            onset = int(args.onset)
         cap = dispatch[args.fx_type](clap, sr=args.sr, onset=onset)
         m = cap["held_out_metrics"]
         if args.name:
@@ -883,6 +922,42 @@ def cmd_profile_studio_fx_clap(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_profile_amp_clap(args: argparse.Namespace) -> int:
+    """
+    Profiles any cross-platform `.clap` guitar amp, overdrive, or distortion plugin
+    (Windows, Linux, macOS) using the 15-second zero-leakage composite stimulus and
+    Wiener-Hammerstein 180-ch Bloom + Sag + 96 kHz KONE engine.
+    """
+    cpath, pid, pidx = _resolve_clap_target(args.path, args.plugin_id, args.plugin_index)
+    sr = int(args.sr)
+    custom_di = load_wav_mono(args.di_wav, target_peak=args.di_peak)[0] if args.di_wav else None
+    x_all, _ = build_15s_composite_stimulus(di_audio=custom_di, sr=sr, di_peak=float(args.di_peak))
+
+    with ClapHostBackend(cpath, plugin_id=pid, plugin_index=pidx, sr=sr) as clap:
+        _apply_cli_set_params(clap, args.set_param)
+        clap.settle(full=True)
+        onset = clap.probe_onset_latency()[0] if args.auto_onset else int(args.onset)
+        clap.settle(full=True)
+        # Pad tail by onset samples so the aligned wet buffer covers the full 15s
+        x_pad = np.concatenate([x_all, np.zeros(max(onset, 0), dtype=np.float32)]) if onset > 0 else x_all
+        y_raw = clap.render_mono(x_pad)
+        y_al = y_raw[onset : onset + len(x_all)] if onset > 0 else y_raw[: len(x_all)]
+        label = args.name or clap.plugin_name or "Captured CLAP Amp"
+        print(f"Captured {label} via CLAP @ {sr} Hz (onset = {onset} samples, reported PDC = {clap.latency_samples})")
+
+    _run_15s_amp_capture_pipeline(
+        x_all,
+        y_al,
+        sr=sr,
+        name=label,
+        out_dir=Path(args.out_dir),
+        spectral_polish=bool(args.spectral_polish),
+        export_nam=bool(args.export_nam),
+        nam_preset=str(args.nam_preset),
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cleanroom-profiler",
@@ -906,6 +981,26 @@ def main(argv: list[str] | None = None) -> int:
     p_dclap.add_argument("--probe-impulse", action="store_true")
     p_dclap.add_argument("--probe-midi-note", type=int, default=None)
     p_dclap.set_defaults(func=cmd_discover_clap)
+
+    p_aclap = sub.add_parser(
+        "profile-amp-clap",
+        help="Profile any CLAP 1.2 guitar amp / overdrive / distortion plugin cross-platform into Pure-Rust + NAM",
+    )
+    p_aclap.add_argument("--path", default=None, help="Path to .clap bundle or shared library")
+    p_aclap.add_argument("--plugin-id", default=None, help="CLAP plugin ID")
+    p_aclap.add_argument("--plugin-index", type=int, default=0)
+    p_aclap.add_argument("--name", default=None)
+    p_aclap.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE or 'Param Name=VALUE' pairs before capture")
+    p_aclap.add_argument("--di-wav", default=None, help="Optional user 48 kHz dry guitar DI WAV")
+    p_aclap.add_argument("--di-peak", type=float, default=0.22)
+    p_aclap.add_argument("--onset", type=int, default=0)
+    p_aclap.add_argument("--auto-onset", action="store_true")
+    p_aclap.add_argument("--out-dir", default="captures/amp_clap")
+    p_aclap.add_argument("--spectral-polish", action="store_true", help="Enable coupled Pareto MR-STFT spectral polish")
+    p_aclap.add_argument("--export-nam", action="store_true", help="Also distill a clean-room NAM v0.5.4 model")
+    p_aclap.add_argument("--nam-preset", default="feather", choices=["nano", "feather", "lite", "standard"])
+    p_aclap.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_aclap.set_defaults(func=cmd_profile_amp_clap)
 
     p_sclap = sub.add_parser("profile-synth-clap", help="Profile a CLAP 1.2 synthesizer cross-platform (Windows / macOS / Linux)")
     p_sclap.add_argument("--path", default=None, help="Path to .clap bundle or shared library")
