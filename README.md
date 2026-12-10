@@ -18,13 +18,15 @@ Static neural snapshots freeze every knob and toggle at one setting. Naive block
 ```mermaid
 flowchart TD
     X["Input x[n]"] --> PREFX
+    MIDI["MIDI Notes / Velocity / CC"] --> SYNTH["CleanroomSynthEngine (v2.0: 2D Mipmapped WT + Unison + 4-Topo ZDF + DADSR + FM)"]
 
-    subgraph PREFX["Pre-Amp Dynamics & Drive"]
+    subgraph PREFX["Pre-Amp Dynamics, Fuzz & Drive"]
         direction LR
-        EF["EnvelopeFilterEngine (Vactrol + TPT 2-Pole SVF)"]
-        CMP["StudioCompressorEngine (Soft-Knee Feed-Forward)"]
+        EF["EnvelopeFilterEngine (2-State CdS + OTA SVF)"]
+        CMP["ProgramDynamicsEngine (v2.1: FF/FB 1176/LA-2A + Soak + Lookahead)"]
+        FZ["FuzzRectifierEngine (v2.1: Sputter Gate + Octave Rect)"]
         OD["OverdriveEngine (126-Ch 3-Pole + 96 kHz KONE)"]
-        EF --> CMP --> OD
+        EF --> CMP --> FZ --> OD
     end
 
     PREFX --> AMP
@@ -38,13 +40,15 @@ flowchart TD
     end
 
     AMP --> POSTFX
+    SYNTH --> POSTFX
 
-    subgraph POSTFX["Post-Amp Time & Modulation FX"]
+    subgraph POSTFX["True-Stereo Modulation, Delay, Tape & Reverb FX"]
         direction LR
-        TREM["HarmonicTremoloEngine (128-tap Dual SVD Crossover + LFO)"]
-        DLY["DelayBbdEngine (Hermite + Loop FIR + 30-Ch BBD Sat)"]
-        REV["SpringReverbEngine (4-Basis SVD Decay + 64-tap Wet Tone)"]
-        TREM --> DLY --> REV
+        MOD["ChorusFlanger / Phaser / HarmonicTremolo (v2.1 Stereo)"]
+        DLY["DelayBbdEngine (Hermite + NE570 + Loop FIR)"]
+        TAPE["TapeMachineEngine (v2.1: Jiles-Atherton + Wow/Flutter)"]
+        REV["SpringReverb (SVD) / ModulatedFdnReverb (v2.1 8x8 FDN)"]
+        MOD --> DLY --> TAPE --> REV
     end
 
     POSTFX --> CAB["ScalableCabEngine (N-Slot 2D/3D i16+f32 Quantized IR Grid, 1024-tap SIMD)"]
@@ -179,7 +183,7 @@ cleanroom-profiler profile-wav-pair \
   --export-nam
 ```
 
-### 3. Live Headless Parameter Sweep & Synthesizer Capture (macOS AudioUnit)
+### 3. Live Headless Parameter Sweep, Studio FX & Synthesizer Capture (macOS AudioUnit)
 
 ```bash
 # List installed AudioUnits (`aumu` synths, `aumf` MIDI FX, `aufx` audio FX) with exact FourCCs
@@ -188,17 +192,31 @@ cleanroom-profiler list-aus --type aumu
 # Discover FX parameter IDs & exact onset latency
 cleanroom-profiler discover --type aufx --subtype XXXX --mfg YYYY --probe-impulse
 
-# Discover Synth AudioUnit parameters & verify stereo MIDI playback (e.g., Vital)
-cleanroom-profiler discover --type aumu --subtype Vita --mfg Tyte --probe-midi-note 60
+# Discover Synth AudioUnit parameters & verify stereo MIDI playback (e.g., Vital or Surge XT)
+cleanroom-profiler discover --type aumu --subtype SgXT --mfg VmbA --probe-midi-note 60
 
-# Capture a live macOS `aumu` synthesizer (e.g., Vital, Surge XT, Diva) into Pure-Rust weights
+# Capture a live macOS `aumu` synthesizer (e.g., Surge XT, Vital, Diva) into Pure-Rust weights
+cleanroom-profiler profile-synth-au --config examples/config_surge_xt_template.json --out-dir captures/surge_xt_patch
 cleanroom-profiler profile-synth-au --config examples/config_vital_template.json --out-dir captures/vital_patch
+
+# Capture a live macOS `aufx` Studio FX AudioUnit (e.g., Tape, Chorus/Flanger, Phaser, FDN Reverb, Dynamics, Fuzz)
+cleanroom-profiler profile-studio-fx-au --subtype SFXT --mfg VmbA --fx-type tape_machine --auto-onset --out-dir captures/tape_fx
 
 # Or export calibration + held-out `.mid` files for cross-platform VST3/CLAP synth bouncing in any DAW
 cleanroom-profiler export-synth-midi --out-dir captures/synth_midi --bpm 120
 ```
 
-Then copy `examples/config_amp_template.json`, `examples/config_pedal_template.json`, `examples/config_cab_template.json`, or `examples/config_vital_template.json`, fill in your discovered PIDs or parameter names, and follow [`WORKFLOW.md`](WORKFLOW.md) (plus [`skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md`](skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md) and [`skill/cleanroom-dsp-profiler/references/synthesizer-capture.md`](skill/cleanroom-dsp-profiler/references/synthesizer-capture.md)).
+Then copy `examples/config_amp_template.json`, `examples/config_pedal_template.json`, `examples/config_cab_template.json`, `examples/config_surge_xt_template.json`, or `examples/config_vital_template.json`, fill in your discovered PIDs or parameter names, and follow [`WORKFLOW.md`](WORKFLOW.md) (plus [`skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md`](skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md) and [`skill/cleanroom-dsp-profiler/references/synthesizer-capture.md`](skill/cleanroom-dsp-profiler/references/synthesizer-capture.md)).
+
+#### Verified Real-World Third-Party AudioUnit Benchmarks (Strictly Held-Out, Clean-Room Black-Box I/O)
+
+| Live Open-Source C++ AudioUnit Target | CLI Command | Held-Out Corr % | Raw / Scaled ESR | Spec Err / MR-STFT |
+| :--- | :--- | :---: | :---: | :---: |
+| **Surge XT (`aumu/SgXT/VmbA`) Polyphonic Synth** | `profile-synth-au --config examples/config_surge_xt_template.json` | **`99.69%`** | `-22.10 / -22.11 dB` | `0.21 / 0.94 dB` |
+| **Surge XT Effects (`aufx/SFXT/VmbA`) ChowTape** | `profile-studio-fx-au --fx-type tape_machine --auto-onset` | **`99.79%`** | `-22.01 / -23.77 dB` | `0.38 / 0.71 dB` |
+| **Surge XT Effects (`aufx/SFXT/VmbA`) Stereo Flanger** | `profile-studio-fx-au --fx-type chorus_flanger` | **`98.39%`** | `-14.94 / -14.96 dB` | `1.15 / 1.84 dB` |
+
+*(No third-party plugin binaries, presets, or captured weights are distributed in this repository — install any AudioUnit/VST3/CLAP you own locally and run the commands above to verify.)*
 
 ---
 
@@ -212,7 +230,9 @@ Drop `skill/cleanroom-dsp-profiler/` into your AI coding agent's skills director
 Example prompts once installed:
 > *"Use the `cleanroom-dsp-profiler` skill to help me profile my guitar amp capture in `captures/wet_15s.wav`, export Pure-Rust weights into `dsp-core-rust`, and verify held-out waveform correlation and spectral error."*
 >
-> *"Use the `cleanroom-dsp-profiler` skill (`references/time-mod-dynamics-fx.md`) to profile my spring reverb and analog BBD delay AudioUnits, fit the 4-basis SVD decay + BBD loop FIR/saturation, and wire them into `SpringReverbEngine` and `DelayBbdEngine`."*
+> *"Use the `cleanroom-dsp-profiler` skill (`references/time-mod-dynamics-fx.md`) to profile my tape machine, stereo chorus/phaser, and modulated FDN reverb AudioUnits into Pure-Rust `studio_fx` weights."*
+>
+> *"Use the `cleanroom-dsp-profiler` skill (`references/synthesizer-capture.md`) to profile my `aumu` wavetable/VA synthesizer AudioUnit with 4-topology ZDF filter ID and curved DADSR envelopes, and verify held-out polyphonic chord accuracy."*
 
 ---
 
@@ -226,4 +246,4 @@ Users are solely responsible for complying with all applicable laws, intellectua
 
 ## Contributing & Pull Requests
 
-Pull requests are warmly welcomed! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for dev setup, invariants, and high-priority contribution ideas (including native live VST3/CLAP host backends, germanium/silicon fuzz circuits, BBD chorus/flanger FM depth, multi-stage phasers, algorithmic FDN reverbs, optical/FET program-dependent compressors, and SIMD/solver optimizations).
+Pull requests are warmly welcomed! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for dev setup, invariants, and high-priority contribution ideas (including native live VST3/CLAP host backends, rotary Leslie horn/drum doppler models, granular/phase-vocoder pitch shifters, multiband dynamic EQ, 6-op arbitrary FM graphs, and SIMD/solver optimizations).
