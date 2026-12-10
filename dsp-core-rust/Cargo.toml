@@ -1,6 +1,6 @@
 [package]
 name = "cleanroom-dsp"
-version = "2.2.0"
+version = "2.5.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room, zero-allocation Pure-Rust DSP core & cross-platform CLAP 1.2 headless host (macOS/Windows/Linux) for amps, pedals, cabs, studio FX, and polyphonic synthesizers."
@@ -9,6 +9,13 @@ repository = "https://github.com/colganr/cleanroom-dsp-profiler"
 [lib]
 name = "cleanroom_dsp"
 crate-type = ["rlib", "cdylib"]
+
+[features]
+# Enabled by default for the Python profiler `cdylib` and CI self-tests.
+# Downstream VST3/CLAP plugins should depend with `default-features = false`
+# so the built-in CI test `clap_entry` symbol never collides with `nih_export_clap!`.
+default = ["clap-host"]
+clap-host = []
 
 [profile.release]
 opt-level = 3

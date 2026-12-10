@@ -176,16 +176,17 @@ def eval_zdf_filter_py(
 
     if topo == 0:  # Ladder24
         s0 = s1 = s2 = s3 = 0.0
-        k = res * 4.20
+        k = (res * 4.20) if use_sat else min(res * 4.20, 3.92)
         bass_boost = 1.0 + bass_comp * k * 0.25
         for i in range(n):
             g = math.tan(math.pi * fc_arr[i] / sr_safe)
             g1 = g / (1.0 + g)
+            inv_1pg = 1.0 - g1
             g2 = g1 * g1
             g3 = g2 * g1
             g4 = g2 * g2
             xd = x[i] * drive
-            s_fb = g3 * s0 + g2 * s1 + g1 * s2 + s3
+            s_fb = inv_1pg * (g3 * s0 + g2 * s1 + g1 * s2 + s3)
             u = (xd * bass_boost - k * s_fb) / (1.0 + k * g4)
             u_nl = rail * math.tanh(u * inv_rail) if use_sat else u
 
@@ -884,7 +885,7 @@ def profile_synth_wavetable(
     saved_frame = backend.get_param(pid_frame) if pid_frame is not None else None
     for idx, fv in enumerate(frame_vals):
         if pid_frame is not None and len(frame_vals) > 1:
-            backend.set_param(pid_frame, float(fv))
+            backend.set_param_norm(pid_frame, float(fv))
         backend.settle(full=False)
         yl, _ = backend.render_midi_stereo(ev, total)
 
@@ -1325,6 +1326,8 @@ def profile_synth_filter(
     pid_filter_env_depth: int | None = None,
     filter_env_neutral: float = 0.0,
     candidate_topologies: tuple[int, ...] = (0, 1),  # 0=Ladder24, 1=Svf12
+    cutoff_steps: int = 9,
+    phase_retrigger: bool = True,
     sr: int | None = None,
 ) -> dict:
     """
@@ -1366,6 +1369,42 @@ def profile_synth_filter(
     a_seg = a_env[w0:w1] * float(master_gain)
     x_win = x_c2[:w1]
 
+    # Phase-aware window comparison: exact time-domain ESR when oscillator phase retriggers
+    # deterministically; phase-invariant log-magnitude FFT spectrum MSE when free-running
+    # (prevents random-phase saw/VA synths like Surge XT from collapsing cutoff to ~100 Hz!).
+    _win_seg = np.hanning(len(y_seg))
+
+    def _log_mag_spec(sig: np.ndarray) -> np.ndarray:
+        n_s = len(sig)
+        w_s = _win_seg if n_s == len(_win_seg) else np.hanning(n_s)
+        mag = np.abs(np.fft.rfft(sig * w_s)) / max(float(n_s), 1.0)
+        return np.log(mag + 1e-4)
+
+    _y_seg_lms = _log_mag_spec(y_seg) if not phase_retrigger else None
+    _y_seg_rms = math.sqrt(float(np.mean(y_seg * y_seg)) + 1e-18)
+
+    def _window_loss(ref: np.ndarray, pred: np.ndarray, ref_lms: np.ndarray | None = None) -> float:
+        if phase_retrigger:
+            err = ref - pred
+            return float(np.mean(err * err)) / (float(np.mean(ref * ref)) + 1e-12)
+        rl = ref_lms if ref_lms is not None else _log_mag_spec(ref)
+        pl = _log_mag_spec(pred)
+        # Weight musical bins (<= 16 kHz)
+        max_b = min(len(rl), max(32, int(len(rl) * (16_000.0 / (0.5 * float(fs))))))
+        spec_mse = float(np.mean((rl[:max_b] - pl[:max_b]) ** 2))
+        rms_r = math.sqrt(float(np.mean(ref * ref)) + 1e-18)
+        rms_p = math.sqrt(float(np.mean(pred * pred)) + 1e-18)
+        rms_err = (math.log(rms_p + 1e-6) - math.log(rms_r + 1e-6)) ** 2
+        return spec_mse + 0.5 * rms_err
+
+    def _opt_trim(ref: np.ndarray, pred: np.ndarray, lo_t: float, hi_t: float) -> float:
+        if phase_retrigger:
+            denom = float(np.dot(pred, pred)) + 1e-12
+            return float(np.clip(float(np.dot(ref, pred)) / denom, lo_t, hi_t))
+        rms_r = math.sqrt(float(np.mean(ref * ref)) + 1e-18)
+        rms_p = math.sqrt(float(np.mean(pred * pred)) + 1e-18)
+        return float(np.clip(rms_r / max(rms_p, 1e-9), lo_t, hi_t))
+
     # Coarse frequency-domain initialization of cutoff Hz from harmonic attenuation ratio
     f_c2 = 440.0 * (2.0 ** ((36 + tune_cents * 0.01 - 69.0) / 12.0))
     c_x, s_x, _, _ = extract_harmonics_lsq(x_win[w0:w1], f_c2, fs, t0_offset_samples=w0, n_harmonics=64)
@@ -1405,17 +1444,24 @@ def profile_synth_filter(
             p6 = np.array([float(_topo), v[2], v[3], v[4], 0.0, v[5]], dtype=np.float32)
             yf = _eval_zdf_filter(x_win, fc_arr, float(fs), float(v[1]), p6)[w0:w1].astype(np.float64)
             pred = yf * a_seg
-            err = y_seg - pred
-            return float(np.mean(err * err)) / (float(np.mean(y_seg * y_seg)) + 1e-12)
+            return _window_loss(y_seg, pred, _y_seg_lms)
 
         bl = _static_loss(vec)
-        # Coarse grid warm-start on (log2(fc), res) to avoid local minima
-        for df in (-0.6, -0.3, 0.0, 0.3, 0.6):
+        # Coarse grid warm-start on (log2(fc), res) with analytic optimal output trim so
+        # amplitude mismatches never bias resonance/cutoff into a false local valley.
+        for df in (-0.8, -0.4, 0.0, 0.4, 0.8):
             for r_c in (0.05, 0.25, 0.45, 0.68, 0.85):
                 cand = vec.copy()
                 cand[0] = float(np.clip(math.log2(fc_init) + df, bnds[0][0], bnds[0][1]))
                 cand[1] = r_c
-                lc = _static_loss(cand)
+                fc_val = 2.0 ** float(cand[0])
+                fc_arr = np.full(w1, fc_val, dtype=np.float32)
+                p6 = np.array([float(topo), cand[2], cand[3], cand[4], 0.0, 1.0], dtype=np.float32)
+                yf = _eval_zdf_filter(x_win, fc_arr, float(fs), float(cand[1]), p6)[w0:w1].astype(np.float64)
+                pred1 = yf * a_seg
+                opt_trim = _opt_trim(y_seg, pred1, bnds[5][0], bnds[5][1])
+                cand[5] = opt_trim
+                lc = _window_loss(y_seg, pred1 * opt_trim, _y_seg_lms)
                 if lc < bl:
                     bl = lc
                     vec = cand
@@ -1439,6 +1485,15 @@ def profile_synth_filter(
                             vec = cand
                             improved = True
                             break
+            # Coupled diagonal (log2(fc), res) moves break the classic cutoff-vs-Q valley cleanly
+            for df_s, dr_s in ((-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (1.0, 1.0)):
+                cand = vec.copy()
+                cand[0] = float(np.clip(vec[0] + df_s * steps[0], bnds[0][0], bnds[0][1]))
+                cand[1] = float(np.clip(vec[1] + dr_s * steps[1], bnds[1][0], bnds[1][1]))
+                lc = _static_loss(cand)
+                if lc < bl - 1e-8:
+                    bl = lc
+                    vec = cand
             steps *= 0.42
 
         if best_overall is None or bl < best_overall[0]:
@@ -1450,12 +1505,10 @@ def profile_synth_filter(
     # Compare against transparent open-filter bypass baseline (prevents hallucinating a 20 kHz
     # resonant filter when the target patch's filter is actually bypassed or completely open!)
     pred_bypass = x_win[w0:w1].astype(np.float64) * a_seg
-    bypass_trim = float(np.dot(y_seg, pred_bypass) / (np.dot(pred_bypass, pred_bypass) + 1e-12))
-    bypass_trim = float(np.clip(bypass_trim, 0.5, 2.0))
-    bypass_esr = float(np.mean((y_seg - pred_bypass * bypass_trim) ** 2)) / (
-        float(np.mean(y_seg * y_seg)) + 1e-12
-    )
-    if bypass_esr < 0.015 and bypass_esr <= static_esr * 1.25:
+    bypass_trim = _opt_trim(y_seg, pred_bypass, 0.5, 2.0)
+    bypass_esr = _window_loss(y_seg, pred_bypass * bypass_trim, _y_seg_lms)
+    bypass_thresh = 0.015 if phase_retrigger else 0.12
+    if bypass_esr < bypass_thresh and bypass_esr <= static_esr * 1.25:
         static_esr = bypass_esr
         best_topo = 0
         fc_c2 = 22_000.0
@@ -1481,6 +1534,7 @@ def profile_synth_filter(
 
     best_kt = 0.0
     if not filter_is_bypassed:
+        _y_c4_lms = _log_mag_spec(y_c4_seg) if not phase_retrigger else None
         best_kt_loss = 1e9
         for kt_try in np.linspace(0.0, 1.0, 21):
             fc_c4_try = fc_c2 * (2.0 ** (2.0 * kt_try))
@@ -1488,7 +1542,7 @@ def profile_synth_filter(
                 x_c4, np.full(w1, fc_c4_try, dtype=np.float32), float(fs), best_res, best_p6
             )[w0:w1].astype(np.float64)
             pred = yf * a_seg
-            lc = float(np.mean((y_c4_seg - pred) ** 2))
+            lc = _window_loss(y_c4_seg, pred, _y_c4_lms)
             if lc < best_kt_loss:
                 best_kt_loss = lc
                 best_kt = float(kt_try)
@@ -1501,7 +1555,7 @@ def profile_synth_filter(
                 yf = _eval_zdf_filter(
                     x_c4, np.full(w1, fc_c4_try, dtype=np.float32), float(fs), best_res, best_p6
                 )[w0:w1].astype(np.float64)
-                lc = float(np.mean((y_c4_seg - yf * a_seg) ** 2))
+                lc = _window_loss(y_c4_seg, yf * a_seg, _y_c4_lms)
                 if lc < best_kt_loss - 1e-10:
                     best_kt_loss = lc
                     best_kt = kt_c
@@ -1522,11 +1576,14 @@ def profile_synth_filter(
     y_dyn_energy = float(np.mean(y_dyn * y_dyn)) + 1e-12
 
     # Check if filter envelope is active at all (compare y_dyn vs static y_c2)
-    dyn_diff = float(np.mean((y_dyn - y_c2) ** 2)) / y_dyn_energy
+    if phase_retrigger:
+        dyn_diff = float(np.mean((y_dyn - y_c2) ** 2)) / y_dyn_energy
+    else:
+        dyn_diff = _window_loss(y_dyn[:gate_n], y_c2[:gate_n])
     f_dadsr = np.array([0.0, 0.006, 0.0, 0.20, 0.20, 0.16, -1.5, -3.5, -3.5], dtype=np.float64)
     f_depth_oct = 0.0
 
-    if not filter_is_bypassed and (dyn_diff > 1e-3 or pid_filter_env_depth is None):
+    if not filter_is_bypassed and (dyn_diff > (1e-3 if phase_retrigger else 0.03) or pid_filter_env_depth is None):
         # Jointly optimize [depth_oct, f_atk, f_dec, f_sus, f_rel, f_dec_curve]
         fv = np.array([2.0, 0.008, 0.20, 0.20, 0.16, -3.5], dtype=np.float64)
         fbnds = [
@@ -1538,13 +1595,23 @@ def profile_synth_filter(
             (-8.0, 2.0),
         ]
 
+        _dyn_slices = [
+            slice(0, min(gate_n, int(0.06 * fs))),
+            slice(int(0.06 * fs), min(gate_n, int(0.18 * fs))),
+            slice(int(0.18 * fs), min(gate_n, int(0.45 * fs))),
+            slice(gate_n, min(n_eval, gate_n + int(0.18 * fs))),
+        ]
+        _dyn_lms = [_log_mag_spec(y_dyn[sl]) for sl in _dyn_slices] if not phase_retrigger else []
+
         def _fenv_loss(v: np.ndarray) -> float:
             ep9 = np.array([0.0, v[1], 0.0, v[2], v[3], v[4], -1.5, v[5], -3.5], dtype=np.float32)
             fe = _eval_dadsr(n_eval, float(fs), 0, gate_n, ep9).astype(np.float64)
             fc_t = (fc_c2 * (2.0 ** (float(v[0]) * fe))).astype(np.float32)
             yf = _eval_zdf_filter(x_c2, fc_t, float(fs), best_res, best_p6).astype(np.float64)
             pred = yf * a_full
-            return float(np.mean((y_dyn - pred) ** 2)) / y_dyn_energy
+            if phase_retrigger:
+                return float(np.mean((y_dyn - pred) ** 2)) / y_dyn_energy
+            return float(np.mean([_window_loss(y_dyn[sl], pred[sl], lms) for sl, lms in zip(_dyn_slices, _dyn_lms)]))
 
         fl_best = _fenv_loss(fv)
         for d_try in (-3.0, -1.5, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0):
@@ -1587,20 +1654,21 @@ def profile_synth_filter(
         np.dot(y_dyn, y_pred_fin) / (np.linalg.norm(y_dyn) * np.linalg.norm(y_pred_fin) + 1e-12)
     ) * 100.0
 
-    # 4. Optional 9-point Cutoff Knob -> Hz Taper LUT
+    # 4. Optional N-point Cutoff Knob -> Hz Taper LUT (normalized 0..1 across plugin native range)
     cutoff_lut = None
     if pid_cutoff is not None and not filter_is_bypassed:
         saved_co = backend.get_param(pid_cutoff)
         if pid_filter_env_depth is not None:
             backend.set_param(pid_filter_env_depth, float(filter_env_neutral))
-        knobs = np.linspace(0.0, 1.0, 9)
+        knobs = np.linspace(0.0, 1.0, max(3, int(cutoff_steps)))
         hz_vals = []
         for kv in knobs:
-            backend.set_param(pid_cutoff, float(kv))
+            backend.set_param_norm(pid_cutoff, float(kv))
             backend.settle(full=False)
             yk_raw, _ = backend.render_midi_stereo(ev_c2, total)
             yk = yk_raw[note_on + onset + w0 : note_on + onset + w1].astype(np.float64)
             # 1D log2(fc) search at C2 -> shift to C4 anchor
+            _yk_lms = _log_mag_spec(yk) if not phase_retrigger else None
             log_grid = np.linspace(math.log2(25.0), math.log2(18_500.0), 25)
             b_lf = log_grid[0]
             b_err = 1e9
@@ -1608,7 +1676,7 @@ def profile_synth_filter(
                 yf = _eval_zdf_filter(
                     x_win, np.full(w1, 2.0 ** lf, dtype=np.float32), float(fs), best_res, best_p6
                 )[w0:w1].astype(np.float64)
-                err = float(np.mean((yk - yf * a_seg) ** 2))
+                err = _window_loss(yk, yf * a_seg, _yk_lms)
                 if err < b_err:
                     b_err = err
                     b_lf = float(lf)
@@ -1863,6 +1931,7 @@ def profile_synth_patch(
     pid_unison_voices: int | None = None,
     n_frames: int = 5,
     n_harmonics: int = 64,
+    cutoff_steps: int = 9,
     sr: int | None = None,
 ) -> SynthPatchModel:
     """
@@ -1871,18 +1940,21 @@ def profile_synth_patch(
     and returns a complete `SynthPatchModel` ready for Rust playback & weight export.
     """
     fs = int(sr or backend.sr)
+    params_by_pid = {p.pid: p for p in backend.list_parameters()}
 
-    # Auto-detect bipolar filter-envelope neutral value (0.5 in Surge XT FEG / Vital Mod Matrix vs 0.0 unipolar)
+    # Auto-detect bipolar filter-envelope neutral value in native parameter units
     fenv_zero = 0.0
     if filter_env_neutral is not None:
         fenv_zero = float(filter_env_neutral)
-    elif pid_filter_env_depth is not None:
-        for p_info in backend.list_parameters():
-            if p_info.pid == pid_filter_env_depth:
-                pname = p_info.name.lower()
-                if any(k in pname for k in ("feg", "bipolar", "modulation")):
-                    fenv_zero = 0.5 * (p_info.min_value + p_info.max_value)
-                break
+    elif pid_filter_env_depth is not None and pid_filter_env_depth in params_by_pid:
+        p_info = params_by_pid[pid_filter_env_depth]
+        pname = p_info.name.lower()
+        if p_info.min_value < 0.0 < p_info.max_value:
+            fenv_zero = 0.0
+        elif any(k in pname for k in ("feg", "bipolar", "modulation")):
+            fenv_zero = 0.5 * (p_info.min_value + p_info.max_value)
+        else:
+            fenv_zero = float(p_info.min_value)
 
     # Save target's active patch state before opening/bypassing filter for dry osc/envelope capture
     saved: dict[int, float] = {}
@@ -1898,19 +1970,20 @@ def profile_synth_patch(
         if pid is not None:
             saved[pid] = backend.get_param(pid)
 
-    # Bypass or fully open filter & disable unison temporarily for clean dry Stage S1/S4/S2 extraction
+    # Bypass or fully open filter & disable unison temporarily using normalized [0..1] bounds
+    # so native-unit CLAP synths (e.g. Surge XT cutoff [-60..+70] st) actually open fully!
     if pid_filter_on is not None:
-        backend.set_param(pid_filter_on, 0.0)
+        backend.set_param_norm(pid_filter_on, 0.0)
     if pid_cutoff is not None:
-        backend.set_param(pid_cutoff, 1.0)
+        backend.set_param_norm(pid_cutoff, 1.0)
     if pid_resonance is not None:
-        backend.set_param(pid_resonance, 0.0)
+        backend.set_param_norm(pid_resonance, 0.0)
     if pid_filter_drive is not None:
-        backend.set_param(pid_filter_drive, 0.0)
+        backend.set_param_norm(pid_filter_drive, 0.0)
     if pid_filter_env_depth is not None:
         backend.set_param(pid_filter_env_depth, fenv_zero)
     if pid_unison_voices is not None:
-        backend.set_param(pid_unison_voices, 0.0)
+        backend.set_param_norm(pid_unison_voices, 0.0)
 
     # Stage S1: Onset, pitch tuning, retrigger & velocity curve
     s1 = profile_synth_onset_and_velocity(backend, probe_note=60, sr=fs)
@@ -1933,7 +2006,13 @@ def profile_synth_patch(
         sr=fs,
     )
 
-    active_frame = float(saved[pid_frame]) if pid_frame is not None else 0.0
+    active_frame = 0.0
+    if pid_frame is not None:
+        p_fr = params_by_pid.get(pid_frame)
+        if p_fr is not None and (p_fr.max_value - p_fr.min_value) > 1e-12:
+            active_frame = float(np.clip((saved[pid_frame] - p_fr.min_value) / (p_fr.max_value - p_fr.min_value), 0.0, 1.0))
+        else:
+            active_frame = float(np.clip(saved[pid_frame], 0.0, 1.0))
 
     # Restore unison & active frame (keeping filter bypassed/open) for Stage S3 Unison & Drift
     if pid_frame is not None:
@@ -1964,7 +2043,7 @@ def profile_synth_patch(
     if pid_filter_env_depth is not None:
         backend.set_param(pid_filter_env_depth, saved[pid_filter_env_depth])
     if pid_unison_voices is not None:
-        backend.set_param(pid_unison_voices, 0.0)
+        backend.set_param_norm(pid_unison_voices, 0.0)
 
     # Stage S5: Nonlinear ZDF Filter + Keytrack + Filter Envelope
     s5 = profile_synth_filter(
@@ -1980,6 +2059,8 @@ def profile_synth_patch(
         pid_cutoff=pid_cutoff,
         pid_filter_env_depth=pid_filter_env_depth,
         filter_env_neutral=fenv_zero,
+        cutoff_steps=cutoff_steps,
+        phase_retrigger=bool(s1["phase_retrigger"]),
         sr=fs,
     )
 

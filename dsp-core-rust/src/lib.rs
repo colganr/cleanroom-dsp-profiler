@@ -29,6 +29,7 @@
 pub mod amp_core;
 pub mod cab_grid;
 pub mod cepstral_fir;
+#[cfg(feature = "clap-host")]
 pub mod clap_host;
 pub mod delay_bbd;
 pub mod envelope_filter;
@@ -47,7 +48,7 @@ use amp_core::{
 use cab_grid::ScalableCabEngine;
 use cepstral_fir::{log_freqs_64, synthesize_min_phase_ir, NUM_FREQS};
 use pedal_core::{eval_pedal_features_sample, OverdriveEngine, PedalFeatureState, PEDAL_CHANNELS};
-use simd_ops::{dot_f32, DenormalGuard};
+use simd_ops::{dot_f32, interpolate_bracketed, DenormalGuard};
 use std::slice;
 
 pub const HEAD_IR_LEN: usize = 1024;
@@ -57,6 +58,7 @@ pub const POST_IR_LEN: usize = 64;
 pub struct WienerHammersteinAmp {
     pub sr: f32,
     pub enabled: bool,
+    pub output_gain: f32,
     pub cfg: AmpCoreConfig,
     pub active_pre_ir: [f32; HEAD_IR_LEN],
     pub active_post_ir: [f32; POST_IR_LEN],
@@ -83,6 +85,7 @@ impl WienerHammersteinAmp {
         Self {
             sr,
             enabled: true,
+            output_gain: 1.0,
             cfg: AmpCoreConfig::default(),
             active_pre_ir: pre,
             active_post_ir: post,
@@ -101,6 +104,22 @@ impl WienerHammersteinAmp {
         self.post_hist = [0.0; POST_IR_LEN * 2];
         self.post_wp = 0;
         self.core.reset();
+    }
+
+    /// Interpolates 180-channel nonlinear weights smoothly across arbitrary gain brackets (`zero-alloc`).
+    #[inline]
+    pub fn set_weights_bracketed(
+        &mut self,
+        brackets: &[f32],
+        weights_by_bracket: &[[f32; AMP_CHANNELS]],
+        gain_norm: f32,
+    ) {
+        interpolate_bracketed(
+            brackets,
+            weights_by_bracket,
+            gain_norm,
+            &mut self.active_weights,
+        );
     }
 
     /// Re-synthesizes `active_pre_ir` and `active_post_ir` via zero-alloc cepstral folding.
@@ -155,12 +174,12 @@ impl WienerHammersteinAmp {
             &self.active_weights,
         );
 
-        // 3. Post-clipping H_post convolution (64 taps, SIMD accelerated)
+        // 3. Post-clipping H_post convolution (64 taps, SIMD accelerated) + output trim
         let qw = (self.post_wp + POST_IR_LEN - 1) & (POST_IR_LEN - 1);
         self.post_wp = qw;
         self.post_hist[qw] = y_nl;
         self.post_hist[qw + POST_IR_LEN] = y_nl;
-        dot_f32(&self.post_hist[qw..qw + POST_IR_LEN], &self.active_post_ir)
+        dot_f32(&self.post_hist[qw..qw + POST_IR_LEN], &self.active_post_ir) * self.output_gain
     }
 
     /// Processes a contiguous block under hardware `DenormalGuard` (FTZ/DAZ).
@@ -1034,6 +1053,46 @@ pub unsafe extern "C" fn cleanroom_eval_fuzz_rectifier(
     0
 }
 
+/// Evaluates [`studio_fx::ModulatedFdnReverbEngine`] with v2.4 12-float params (including Send & ADAA Send Rail).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_12` to `12` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_fdn_reverb_v2(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_12: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_12.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_12, studio_fx::FDN_PARAMS_V2_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::ModulatedFdnReverbEngine::new(sr);
+    eng.params = studio_fx::FdnReverbParams::from_slice_12(p);
+    for i in 0..n {
+        let (yl, yr) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = yl;
+        or_[i] = yr;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1570,6 +1629,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "clap-host")]
     #[test]
     fn test_clap_host_entry_descriptor_and_struct_layouts() {
         use crate::clap_host::{
@@ -1602,5 +1662,124 @@ mod tests {
             );
             (clap_entry.deinit.unwrap())();
         }
+    }
+
+    #[test]
+    fn test_eval_lut_and_reverb_send_return_tail_spillover() {
+        use crate::simd_ops::eval_lut;
+        use crate::spring_reverb::SpringReverbEngine;
+        use crate::studio_fx::ModulatedFdnReverbEngine;
+
+        let lut = [0.0_f32, 0.25, 1.0];
+        assert!((eval_lut(&lut, 0.0) - 0.0).abs() < 1e-6);
+        assert!((eval_lut(&lut, 0.25) - 0.125).abs() < 1e-6);
+        assert!((eval_lut(&lut, 0.5) - 0.25).abs() < 1e-6);
+        assert!((eval_lut(&lut, 0.75) - 0.625).abs() < 1e-6);
+        assert!((eval_lut(&lut, 1.0) - 1.0).abs() < 1e-6);
+
+        // 1. ModulatedFdnReverbEngine: Send = 0 lets existing tail spill over; Return = 0 mutes wet
+        let mut fdn = ModulatedFdnReverbEngine::new(48_000.0);
+        fdn.params.dry_gain = 0.0;
+        fdn.params.wet_gain = 0.8;
+        fdn.params.send_gain = 1.0;
+        fdn.params.send_sat_rail = 0.6;
+        fdn.params.pre_delay_samples = 64.0;
+        fdn.params.t60_low_s = 2.0;
+        fdn.params.t60_high_s = 1.4;
+
+        for n in 0..2048 {
+            let x = if n < 128 { 0.5 } else { 0.0 };
+            let _ = fdn.process_sample(x, x);
+        }
+        // Cut Send to 0 -> tail must KEEP ringing out!
+        fdn.params.send_gain = 0.0;
+        let mut spillover_e = 0.0_f64;
+        for _ in 0..4096 {
+            let (yl, yr) = fdn.process_sample(0.5, 0.5);
+            spillover_e += (yl as f64) * (yl as f64) + (yr as f64) * (yr as f64);
+        }
+        assert!(
+            spillover_e > 1e-3,
+            "FDN Send=0 must preserve active reverb tail spillover, got {spillover_e}"
+        );
+        // Cut Return (`wet_gain`) to 0 -> wet output must mute immediately!
+        fdn.params.wet_gain = 0.0;
+        let (ml, mr) = fdn.process_sample(0.5, 0.5);
+        assert_eq!(ml, 0.0);
+        assert_eq!(mr, 0.0);
+
+        // 2. SpringReverbEngine: identical Send vs Return spillover contract
+        let mut spr = SpringReverbEngine::new(512, false);
+        spr.dry_gain = 0.0;
+        spr.wet_gain = 1.0;
+        spr.send_gain = 1.0;
+        spr.return_gain = 0.75;
+        for (i, tap) in spr.active_ir.iter_mut().enumerate().take(512) {
+            *tap = 0.25 * (-0.008 * (i as f32)).exp();
+        }
+        for n in 0..64 {
+            let _ = spr.process_sample(if n == 0 { 0.8 } else { 0.0 });
+        }
+        spr.send_gain = 0.0;
+        let mut spr_spill = 0.0_f64;
+        for _ in 0..256 {
+            let y = spr.process_sample(0.5);
+            spr_spill += (y as f64) * (y as f64);
+        }
+        assert!(
+            spr_spill > 1e-4,
+            "Spring Send=0 must preserve decaying tail spillover, got {spr_spill}"
+        );
+        spr.return_gain = 0.0;
+        assert_eq!(spr.process_sample(0.5), 0.0);
+    }
+
+    #[test]
+    fn test_interp_3d_cube_parity_and_grid_sizes() {
+        use crate::cepstral_fir::{interp_3d_5x5x5, interp_3d_cube, NUM_FREQS};
+
+        // 5x5x5 cube: `interp_3d_cube` MUST match `interp_3d_5x5x5(..., false)` bit-exact
+        let mut cube5 = vec![0.0_f32; 5 * 5 * 5 * NUM_FREQS];
+        for b in 0..5 {
+            for m in 0..5 {
+                for t in 0..5 {
+                    for f in 0..NUM_FREQS {
+                        cube5[((b * 5 + m) * 5 + t) * NUM_FREQS + f] = (b as f32) * 1.5
+                            - (m as f32) * 0.75
+                            + (t as f32) * 2.25
+                            + (f as f32) * 0.01;
+                    }
+                }
+            }
+        }
+        for &(b, m, t) in &[(0.0, 0.0, 0.0), (0.37, 0.62, 0.81), (1.0, 0.5, 0.25)] {
+            for f in [0, 17, 63] {
+                let a = interp_3d_5x5x5(&cube5, b, m, t, f, false);
+                let c = interp_3d_cube(&cube5, 5, b, m, t, f);
+                assert!((a - c).abs() < 1e-5, "5x5x5 mismatch: {a} vs {c}");
+            }
+        }
+
+        // 3x3x3 linear function must interpolate exactly to machine precision
+        let mut cube3 = vec![0.0_f32; 3 * 3 * 3 * NUM_FREQS];
+        for b in 0..3 {
+            for m in 0..3 {
+                for t in 0..3 {
+                    let bv = (b as f32) * 0.5;
+                    let mv = (m as f32) * 0.5;
+                    let tv = (t as f32) * 0.5;
+                    for f in 0..NUM_FREQS {
+                        cube3[((b * 3 + m) * 3 + t) * NUM_FREQS + f] =
+                            2.0 * bv + 3.0 * mv - 4.0 * tv + 1.0;
+                    }
+                }
+            }
+        }
+        let v = interp_3d_cube(&cube3, 3, 0.35, 0.72, 0.18, 12);
+        let expected = 2.0 * 0.35 + 3.0 * 0.72 - 4.0 * 0.18 + 1.0;
+        assert!(
+            (v - expected).abs() < 1e-5,
+            "3x3x3 mismatch: {v} vs {expected}"
+        );
     }
 }

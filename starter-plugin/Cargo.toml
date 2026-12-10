@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [".", "xtask"]
+
+[package]
+name = "cleanroom-starter-reverb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room VST3/CLAP audio plugin generated from a cleanroom-dsp-profiler capture manifest."
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["gui"]
+gui = ["dep:nih_plug_egui"]
+
+[dependencies]
+cleanroom-dsp = { path = "../dsp-core-rust", default-features = false }
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", default-features = false, features = ["vst3"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

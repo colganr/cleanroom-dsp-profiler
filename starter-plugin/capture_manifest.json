@@ -1,0 +1,367 @@
+{
+  "schema_version": "1.0",
+  "plugin_name": "Cleanroom Starter Reverb",
+  "plugin_slug": "cleanroom_starter_reverb",
+  "vendor": "Clean-Room DSP User",
+  "engine": "fdn_reverb",
+  "sample_rate": 48000,
+  "latency_samples": 0,
+  "tail_seconds": 5.05,
+  "io_channels": {
+    "in": 2,
+    "out": 2,
+    "supports_mono_to_stereo": true,
+    "midi_in": false
+  },
+  "weights_file": "captured_fdn_reverb_weights.rs",
+  "weights_prefix": "CAPTURED_PLUGIN",
+  "base_params": {
+    "named": {
+      "pre_delay_samples": 574.63,
+      "room_size": 0.9601,
+      "t60_low_s": 2.085,
+      "t60_high_s": 1.381,
+      "crossover_hz": 2042.0,
+      "diffusion": 0.6535,
+      "mod_rate_hz": 0.7214,
+      "mod_depth_samples": 5.501,
+      "dry_gain": 0.8,
+      "wet_gain": 0.5296,
+      "send_gain": 1.0,
+      "send_sat_rail": 0.6017
+    },
+    "array": [
+      574.634705,
+      0.960136,
+      2.084793,
+      1.380838,
+      2042.0,
+      0.65354,
+      0.721374,
+      5.501187,
+      0.8,
+      0.529624,
+      1.0,
+      0.601729
+    ]
+  },
+  "controls": [
+    {
+      "id": "send",
+      "label": "Send",
+      "role": "send_gain",
+      "unit": "%",
+      "display_min": 0.0,
+      "display_max": 100.0,
+      "default_norm": 0.65,
+      "source_param": {
+        "pid": 0,
+        "name": "Send",
+        "min": 0.0,
+        "max": 100.0,
+        "default": 65.0,
+        "captured_at": 65.0
+      },
+      "targets": [
+        {
+          "field": "send_gain",
+          "mode": "set",
+          "values": [
+            0.0,
+            0.109004,
+            0.277678,
+            0.479266,
+            0.704751,
+            0.948482,
+            1.206072,
+            1.47372,
+            1.747953
+          ],
+          "lut_const": "CAPTURED_PLUGIN_KNOB_SEND_SEND_GAIN_LUT"
+        }
+      ],
+      "kind": "knob",
+      "calibrated": true
+    },
+    {
+      "id": "return",
+      "label": "Return",
+      "role": "return_gain",
+      "unit": "%",
+      "display_min": 0.0,
+      "display_max": 100.0,
+      "default_norm": 0.6,
+      "source_param": {
+        "pid": 1,
+        "name": "Return",
+        "min": 0.0,
+        "max": 100.0,
+        "default": 60.0,
+        "captured_at": 60.0
+      },
+      "targets": [
+        {
+          "field": "wet_gain",
+          "mode": "set",
+          "values": [
+            0.0,
+            0.080557,
+            0.185071,
+            0.301057,
+            0.425182,
+            0.555734,
+            0.691647,
+            0.832187,
+            0.976812
+          ],
+          "lut_const": "CAPTURED_PLUGIN_KNOB_RETURN_WET_GAIN_LUT"
+        }
+      ],
+      "kind": "knob",
+      "calibrated": true
+    },
+    {
+      "id": "dry",
+      "label": "Dry",
+      "role": "dry_gain",
+      "unit": "%",
+      "display_min": 0.0,
+      "display_max": 100.0,
+      "default_norm": 0.8,
+      "source_param": {
+        "pid": 2,
+        "name": "Dry Level",
+        "min": 0.0,
+        "max": 100.0,
+        "default": 80.0,
+        "captured_at": 80.0
+      },
+      "targets": [
+        {
+          "field": "dry_gain",
+          "mode": "set",
+          "values": [
+            0.0,
+            0.125,
+            0.25,
+            0.375,
+            0.5,
+            0.625,
+            0.75,
+            0.875,
+            1.0
+          ],
+          "lut_const": "CAPTURED_PLUGIN_KNOB_DRY_DRY_GAIN_LUT"
+        }
+      ],
+      "kind": "knob",
+      "calibrated": true
+    },
+    {
+      "id": "decay",
+      "label": "Decay",
+      "role": "decay",
+      "unit": "s",
+      "display_min": 0.2,
+      "display_max": 6.0,
+      "default_norm": 0.34483,
+      "source_param": {
+        "pid": 3,
+        "name": "Decay",
+        "min": 0.2,
+        "max": 6.0,
+        "default": 2.2,
+        "captured_at": 2.2
+      },
+      "targets": [
+        {
+          "field": "t60_low_s",
+          "mode": "set",
+          "values": [
+            0.2266,
+            0.87801,
+            1.55315,
+            2.25395,
+            2.94444,
+            3.58663,
+            4.18504,
+            4.68114,
+            5.04727
+          ],
+          "lut_const": "CAPTURED_PLUGIN_KNOB_DECAY_T60_LOW_S_LUT"
+        },
+        {
+          "field": "t60_high_s",
+          "mode": "set",
+          "values": [
+            0.16094,
+            0.60069,
+            1.05112,
+            1.48575,
+            1.92607,
+            2.38084,
+            2.83345,
+            3.27409,
+            3.71151
+          ],
+          "lut_const": "CAPTURED_PLUGIN_KNOB_DECAY_T60_HIGH_S_LUT"
+        }
+      ],
+      "kind": "knob",
+      "calibrated": true
+    },
+    {
+      "id": "dampen",
+      "label": "Dampen",
+      "role": "dampen",
+      "unit": "Hz",
+      "display_min": 600.0,
+      "display_max": 6500.0,
+      "default_norm": 0.33898,
+      "source_param": {
+        "pid": 4,
+        "name": "Dampen",
+        "min": 600.0,
+        "max": 6500.0,
+        "default": 2600.0,
+        "captured_at": 2600.0
+      },
+      "targets": [
+        {
+          "field": "t60_high_s",
+          "mode": "mul",
+          "values": [
+            0.48021,
+            0.68573,
+            0.88135,
+            1.04802,
+            1.18071,
+            1.28626,
+            1.36662,
+            1.42597,
+            1.46938
+          ],
+          "lut_const": "CAPTURED_PLUGIN_KNOB_DAMPEN_T60_HIGH_S_LUT"
+        },
+        {
+          "field": "crossover_hz",
+          "mode": "set",
+          "values": [
+            1812.06,
+            1837.08,
+            1955.29,
+            2077.1,
+            2183.34,
+            2269.76,
+            2309.52,
+            2309.52,
+            2309.52
+          ],
+          "lut_const": "CAPTURED_PLUGIN_KNOB_DAMPEN_CROSSOVER_HZ_LUT"
+        }
+      ],
+      "kind": "knob",
+      "calibrated": true
+    },
+    {
+      "id": "pre_delay",
+      "label": "Pre-Delay",
+      "role": "pre_delay",
+      "unit": "ms",
+      "display_min": 0.0,
+      "display_max": 60.0,
+      "default_norm": 0.2,
+      "source_param": {
+        "pid": 5,
+        "name": "Pre-Delay",
+        "min": 0.0,
+        "max": 60.0,
+        "default": 12.0,
+        "captured_at": 12.0
+      },
+      "targets": [
+        {
+          "field": "pre_delay_samples",
+          "mode": "set",
+          "values": [
+            0.0,
+            358.63,
+            718.63,
+            1079.63,
+            1439.63,
+            1800.63,
+            2160.63,
+            2519.63,
+            2879.63
+          ],
+          "lut_const": "CAPTURED_PLUGIN_KNOB_PRE_DELAY_PRE_DELAY_SAMPLES_LUT"
+        }
+      ],
+      "kind": "knob",
+      "calibrated": true
+    }
+  ],
+  "verification": {
+    "held_out_corr_pct": 99.871,
+    "esr_raw_db": -25.826,
+    "esr_scaled_db": -25.879,
+    "rms_delta_db": -0.06,
+    "spec_err_db": 0.323,
+    "mr_stft_db": 1.562,
+    "sweep_checks": [
+      {
+        "control_id": "send",
+        "role": "send_gain",
+        "test_norm": 0.37,
+        "measured": 0.4707,
+        "predicted": 0.4712,
+        "abs_err": 0.0005,
+        "detected_send_sat_rail": 0.6017
+      },
+      {
+        "control_id": "return",
+        "role": "return_gain",
+        "test_norm": 0.37,
+        "measured": 0.29625,
+        "predicted": 0.29642,
+        "abs_err": 0.00017
+      },
+      {
+        "control_id": "dry",
+        "role": "dry_gain",
+        "test_norm": 0.37,
+        "measured": 0.37,
+        "predicted": 0.37,
+        "abs_err": 0.0
+      },
+      {
+        "control_id": "decay",
+        "role": "decay",
+        "test_norm": 0.62,
+        "measured_t60_low_s": 3.5612,
+        "predicted_t60_low_s": 3.5609,
+        "rel_err_pct": 0.01
+      },
+      {
+        "control_id": "dampen",
+        "role": "dampen",
+        "test_norm": 0.37,
+        "measured_t60_high_s": 1.4391,
+        "predicted_t60_high_s": 1.4379,
+        "rel_err_pct": 0.08
+      },
+      {
+        "control_id": "pre_delay",
+        "role": "pre_delay",
+        "test_norm": 0.62,
+        "measured_samples": 1785.63,
+        "predicted_samples": 1786.19,
+        "abs_err_samples": 0.56
+      }
+    ]
+  },
+  "ai_agent_guide": {
+    "how_to_build_custom_ui": "Run `cleanroom-profiler scaffold-plugin --manifest capture_manifest.json --out-dir <my-plugin> --theme vintage-rack`, then edit ONLY `src/ui_theme.rs` to redesign the faceplate, colors, typography, meters, switches, and rotary knobs in any style without breaking DSP or parameter automation.",
+    "dsp_contract": "Each entry in `controls[]` maps a normalized 0.0..=1.0 knob or boolean toggle onto measured DSP lookup tables exported in `src/captured_weights.rs::CapturedDspEngine`."
+  }
+}

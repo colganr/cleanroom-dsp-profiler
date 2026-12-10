@@ -375,11 +375,12 @@ class SyntheticWavetableVaSynthBackend(TargetBackend):
                     for i in range(span_n):
                         g = math.tan(math.pi * fc_vec[i] / sr)
                         g1 = g / (1.0 + g)
+                        inv_1pg = 1.0 - g1
                         g2 = g1 * g1
                         g3 = g2 * g1
                         g4 = g2 * g2
                         xd = x_arr[i] * drive
-                        s_fb = g3 * s0 + g2 * s1 + g1 * s2 + s3
+                        s_fb = inv_1pg * (g3 * s0 + g2 * s1 + g1 * s2 + s3)
                         u = (xd * bass_b - k_fb * s_fb) / (1.0 + k_fb * g4)
                         u_nl = rail * math.tanh(u / rail)
                         v0 = (u_nl - s0) * g1

@@ -17,7 +17,9 @@ Subcommands:
   - `demo-fx`          : Run all 5 clean-room synthetic Time-Based, Modulation & Dynamics FX profilers.
   - `demo-synth`       : Run clean-room Wavetable/VA + Ladder Filter + Unison + 2-Op FM synth capture demos.
   - `demo-studio-fx`   : Run all 6 v2.1 clean-room Studio FX profilers (Chorus, Phaser, FDN Reverb, Program Dynamics, Tape, Fuzz).
-  - `profile-studio-fx-au`: Profile an installed macOS `aufx` stereo/mono Studio FX AudioUnit into Pure-Rust v2.1 weights.
+  - `demo-interactive-reverb`: Run end-to-end interactive Send/Return/Dry/Decay/Dampen/Pre-Delay reverb capture & manifest export.
+  - `scaffold-plugin`  : Generate a ready-to-compile cross-platform VST3 + CLAP plugin with decoupled custom UI from `capture_manifest.json`.
+  - `profile-studio-fx-au`: Profile an installed macOS `aufx` stereo/mono Studio FX AudioUnit into Pure-Rust + manifest.
 """
 
 from __future__ import annotations
@@ -39,6 +41,15 @@ from .export_rust import (
     export_studio_fx_rust_weights,
     export_synth_rust_weights,
 )
+from .knob_sweep import (
+    SweepControlSpec,
+    SyntheticSendReturnReverbBackend,
+    parse_sweep_arg,
+    sweep_controls,
+)
+from .manifest import build_studio_fx_manifest, write_capture_bundle
+from .scaffold import AVAILABLE_THEMES, scaffold_plugin_project
+from .universal_profiler import QUALITY_PRESETS, auto_profile_backend
 from .linear_bode import (
     capture_bipolar_ir,
     deconvolve_pre_from_total,
@@ -701,29 +712,51 @@ def cmd_profile_studio_fx_au(args: argparse.Namespace) -> int:
     onset = au.probe_onset_latency()[0] if args.auto_onset else int(args.onset)
     cap = dispatch[args.fx_type](au, sr=args.sr, onset=onset)
     m = cap["held_out_metrics"]
+    display_name = args.name or m.label
     if args.name:
         m = dataclasses.replace(m, label=str(args.name))
     print(format_scorecard_markdown([m]) + "\n")
+
+    sweep_res = None
+    if getattr(args, "sweep", None):
+        specs = [parse_sweep_arg(s) for s in args.sweep]
+        sweep_res = sweep_controls(
+            au,
+            fx_type=args.fx_type,
+            base_capture=cap,
+            specs=specs,
+            sr=args.sr,
+            onset=onset,
+            n_steps=int(getattr(args, "sweep_steps", 9)),
+        )
+
+    manifest = build_studio_fx_manifest(
+        plugin_name=display_name,
+        fx_type=args.fx_type,
+        base_capture=cap,
+        controls=sweep_res["controls"] if sweep_res else None,
+        base_params_override=sweep_res["base_params_updated"] if sweep_res else None,
+        latency_samples=onset,
+        sweep_checks=sweep_res["sweep_checks"] if sweep_res else None,
+    )
+    out_dir = Path(args.out_dir)
+    manifest_path, rs_path = write_capture_bundle(out_dir, manifest)
+
     print(
         json.dumps(
             {
-                "name": args.name or m.label,
+                "name": display_name,
                 "fx_type": args.fx_type,
                 "onset_samples": onset,
-                "named_params": cap["named_params"],
+                "named_params": manifest["base_params"]["named"],
+                "controls_exported": [c["id"] for c in manifest["controls"]],
+                "sweep_checks": sweep_res["sweep_checks"] if sweep_res else [],
             },
             indent=2,
         )
     )
-
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rs_path = export_studio_fx_rust_weights(
-        out_dir / f"captured_{args.fx_type}_weights.rs",
-        [cap],
-        prefix="CAPTURED_AU",
-    )
-    print(f"Exported Pure-Rust v2.1 Studio FX weights -> {rs_path}")
+    print(f"Exported Pure-Rust weights -> {rs_path}")
+    print(f"Exported capture manifest  -> {manifest_path}")
     return 0
 
 
@@ -897,29 +930,51 @@ def cmd_profile_studio_fx_clap(args: argparse.Namespace) -> int:
             onset = int(args.onset)
         cap = dispatch[args.fx_type](clap, sr=args.sr, onset=onset)
         m = cap["held_out_metrics"]
+        display_name = args.name or clap.plugin_name or m.label
         if args.name:
             m = dataclasses.replace(m, label=str(args.name))
         print(format_scorecard_markdown([m]) + "\n")
+
+        sweep_res = None
+        if getattr(args, "sweep", None):
+            specs = [parse_sweep_arg(s) for s in args.sweep]
+            sweep_res = sweep_controls(
+                clap,
+                fx_type=args.fx_type,
+                base_capture=cap,
+                specs=specs,
+                sr=args.sr,
+                onset=onset,
+                n_steps=int(getattr(args, "sweep_steps", 9)),
+            )
+
+        manifest = build_studio_fx_manifest(
+            plugin_name=display_name,
+            fx_type=args.fx_type,
+            base_capture=cap,
+            controls=sweep_res["controls"] if sweep_res else None,
+            base_params_override=sweep_res["base_params_updated"] if sweep_res else None,
+            latency_samples=max(onset, int(clap.latency_samples)),
+            sweep_checks=sweep_res["sweep_checks"] if sweep_res else None,
+        )
+        out_dir = Path(args.out_dir)
+        manifest_path, rs_path = write_capture_bundle(out_dir, manifest)
+
         print(
             json.dumps(
                 {
-                    "name": args.name or m.label,
+                    "name": display_name,
                     "fx_type": args.fx_type,
                     "onset_samples": onset,
-                    "named_params": cap["named_params"],
+                    "named_params": manifest["base_params"]["named"],
+                    "controls_exported": [c["id"] for c in manifest["controls"]],
+                    "sweep_checks": sweep_res["sweep_checks"] if sweep_res else [],
                 },
                 indent=2,
             )
         )
-
-        out_dir = Path(args.out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        rs_path = export_studio_fx_rust_weights(
-            out_dir / f"captured_{args.fx_type}_weights.rs",
-            [cap],
-            prefix="CAPTURED_CLAP",
-        )
-        print(f"Exported Pure-Rust v2.1 Studio FX weights -> {rs_path}")
+        print(f"Exported Pure-Rust weights -> {rs_path}")
+        print(f"Exported capture manifest  -> {manifest_path}")
     return 0
 
 
@@ -956,6 +1011,216 @@ def cmd_profile_amp_clap(args: argparse.Namespace) -> int:
         export_nam=bool(args.export_nam),
         nam_preset=str(args.nam_preset),
     )
+    return 0
+
+
+def cmd_demo_interactive_reverb(args: argparse.Namespace) -> int:
+    """
+    Runs a complete clean-room interactive Send/Return/Dry/Decay/Dampen/Pre-Delay reverb
+    profiling run, writes `capture_manifest.json` + interactive Pure-Rust LUT weights,
+    and optionally scaffolds a ready-to-compile VST3 + CLAP plugin project.
+    """
+    from .studio_fx_profiler import profile_fdn_reverb
+
+    sr = int(args.sr)
+    be = SyntheticSendReturnReverbBackend(sr=sr)
+    cap = profile_fdn_reverb(be, sr=sr, onset=0)
+    m = dataclasses.replace(cap["held_out_metrics"], label="Synthetic Send/Return Plate Reverb")
+    print("\n" + format_scorecard_markdown([m]) + "\n")
+
+    specs = [
+        SweepControlSpec("send", "Send", "send_gain", "Send", "%", 0.0, 100.0),
+        SweepControlSpec("return", "Return", "return_gain", "Return", "%", 0.0, 100.0),
+        SweepControlSpec("dry", "Dry", "dry_gain", "Dry Level", "%", 0.0, 100.0),
+        SweepControlSpec("decay", "Decay", "decay", "Decay", "s", 0.2, 6.0),
+        SweepControlSpec("dampen", "Dampen", "dampen", "Dampen", "Hz", 600.0, 6500.0),
+        SweepControlSpec("pre_delay", "Pre-Delay", "pre_delay", "Pre-Delay", "ms", 0.0, 60.0),
+    ]
+    sweep_res = sweep_controls(
+        be,
+        fx_type="fdn_reverb",
+        base_capture=cap,
+        specs=specs,
+        sr=sr,
+        onset=0,
+        n_steps=int(args.sweep_steps),
+    )
+    manifest = build_studio_fx_manifest(
+        plugin_name=args.name,
+        fx_type="fdn_reverb",
+        base_capture=cap,
+        controls=sweep_res["controls"],
+        base_params_override=sweep_res["base_params_updated"],
+        latency_samples=0,
+        sweep_checks=sweep_res["sweep_checks"],
+    )
+    out_dir = Path(args.out_dir)
+    manifest_path, rs_path = write_capture_bundle(out_dir, manifest)
+    print(json.dumps({"sweep_checks": sweep_res["sweep_checks"]}, indent=2))
+    print(f"Exported interactive Pure-Rust weights -> {rs_path}")
+    print(f"Exported capture manifest              -> {manifest_path}")
+
+    if args.scaffold_dir:
+        res = scaffold_plugin_project(
+            manifest_path,
+            args.scaffold_dir,
+            theme=args.theme,
+            dsp_crate_path=args.dsp_crate_path,
+            crate_name=args.crate_name,
+        )
+        print(f"Scaffolded VST3/CLAP plugin crate ({args.theme}) -> {res['out_dir']}")
+    return 0
+
+
+def cmd_scaffold_plugin(args: argparse.Namespace) -> int:
+    """Generates a compilable VST3 + CLAP plugin crate with decoupled UI from `capture_manifest.json`."""
+    res = scaffold_plugin_project(
+        args.manifest,
+        args.out_dir,
+        theme=args.theme,
+        dsp_crate_path=args.dsp_crate_path,
+        crate_name=args.crate_name,
+    )
+    print(f"Scaffolded clean-room VST3/CLAP plugin ({args.theme}) -> {res['out_dir']}")
+    print(f"  Weights & LUTs : {res['weights_rs']}")
+    print(f"  Audio Wrapper  : {res['lib_rs']}")
+    print(f"  Custom UI Skin : {res['ui_theme_rs']}  <-- Edit ONLY this file to restyle!")
+    print(f"  Manifest Copy  : {res['manifest']}")
+    return 0
+
+
+def cmd_auto_profile(args: argparse.Namespace) -> int:
+    """
+    Zero-config automatic device classification, active control discovery, multi-step knob/switch
+    sweeping, manifest export, and optional VST3+CLAP plugin scaffolding for ANY CLAP or AU plugin.
+    """
+    sr = int(args.sr)
+    coupled_override = True if getattr(args, "coupled_tonestack", False) else None
+    common_kw = dict(
+        out_dir=args.out_dir,
+        engine_override=args.engine,
+        sr=sr,
+        quality=str(getattr(args, "quality", "standard")),
+        sweep_steps=args.sweep_steps,
+        gain_brackets=args.gain_brackets,
+        coupled_tonestack=coupled_override,
+        tonestack_grid=args.tonestack_grid,
+        max_controls=int(args.max_controls),
+    )
+    if args.au_subtype and args.au_mfg:
+        be = MacOSAudioUnitBackend(args.au_type, args.au_subtype, args.au_mfg, sr=sr)
+        _apply_cli_set_params(be, args.set_param)
+        be.settle(full=True)
+        meta = {
+            "name": args.name or f"{args.au_type}/{args.au_subtype}/{args.au_mfg}",
+            "audio_in_ports": 0 if args.au_type == "aumu" else 1,
+        }
+        res = auto_profile_backend(be, plugin_name=args.name, metadata=meta, **common_kw)
+    else:
+        cpath, pid, pidx = _resolve_clap_target(args.path, args.plugin_id, args.plugin_index)
+        with ClapHostBackend(cpath, plugin_id=pid, plugin_index=pidx, sr=sr) as clap:
+            _apply_cli_set_params(clap, args.set_param)
+            clap.settle(full=True)
+            meta = clap.get_info()
+            res = auto_profile_backend(
+                clap,
+                plugin_name=args.name or clap.plugin_name,
+                metadata=meta,
+                **common_kw,
+            )
+
+    det = res["detection"]
+    manifest = res["manifest"]
+    print(
+        json.dumps(
+            {
+                "plugin_name": manifest["plugin_name"],
+                "detected_engine": det.engine,
+                "device_family": det.device_family,
+                "confidence": det.confidence,
+                "onset_samples": det.onset_samples,
+                "capture_resolution": manifest.get("capture_resolution", {}),
+                "reasons": det.reasons,
+                "controls": [
+                    {
+                        "id": c["id"],
+                        "label": c["label"],
+                        "kind": c.get("kind", "knob"),
+                        "role": c.get("role"),
+                        "unit": c.get("unit", ""),
+                    }
+                    for c in manifest["controls"]
+                ],
+                "verification": manifest.get("verification", {}),
+                "manifest_path": str(res["manifest_path"]),
+                "weights_path": str(res["weights_path"]),
+            },
+            indent=2,
+        )
+    )
+
+    if args.scaffold_dir:
+        sc = scaffold_plugin_project(
+            res["manifest_path"],
+            args.scaffold_dir,
+            theme=args.theme,
+            dsp_crate_path=args.dsp_crate_path,
+            crate_name=args.crate_name,
+        )
+        print(f"\nScaffolded VST3/CLAP plugin crate ({args.theme}) -> {sc['out_dir']}")
+        print(f"  Custom UI Skin : {sc['ui_theme_rs']}  <-- Edit ONLY this file to restyle!")
+    return 0
+
+
+def cmd_demo_auto_profile(args: argparse.Namespace) -> int:
+    """Zero-config auto-detect + multi-knob sweep demo across built-in Amp, Pedal, Delay, Reverb & Synth."""
+    from .backends.synthetic_fx import SyntheticBbdDelayBackend
+    from .backends.synthetic_synth import SyntheticWavetableVaSynthBackend
+
+    sr = int(args.sr)
+    coupled_override = True if getattr(args, "coupled_tonestack", False) else None
+    targets = {
+        "amp": ("Cleanroom Tube Amp", SyntheticAmpBackend(sr=sr)),
+        "pedal": ("Cleanroom Overdrive Pedal", SyntheticOverdriveBackend(sr=sr)),
+        "delay": ("Cleanroom Analog BBD Delay", SyntheticBbdDelayBackend(sr=sr)),
+        "reverb": ("Cleanroom Send/Return Reverb", SyntheticSendReturnReverbBackend(sr=sr)),
+        "synth": ("Cleanroom Wavetable Synth", SyntheticWavetableVaSynthBackend(sr=sr)),
+    }
+    chosen = list(targets.keys()) if args.target == "all" else [args.target]
+    root = Path(args.out_dir)
+    summary = []
+    for key in chosen:
+        title, be = targets[key]
+        sub_out = root / key
+        res = auto_profile_backend(
+            be,
+            out_dir=sub_out,
+            plugin_name=title,
+            sr=sr,
+            quality=str(getattr(args, "quality", "standard")),
+            sweep_steps=args.sweep_steps,
+            gain_brackets=args.gain_brackets,
+            coupled_tonestack=coupled_override,
+            tonestack_grid=args.tonestack_grid,
+            max_controls=8,
+        )
+        det = res["detection"]
+        m = res["manifest"]
+        summary.append(
+            {
+                "target": key,
+                "detected_engine": det.engine,
+                "confidence": det.confidence,
+                "capture_resolution": m.get("capture_resolution", {}),
+                "controls": [f"{c['label']} ({c.get('kind', 'knob')})" for c in m["controls"]],
+                "verification": m.get("verification", {}),
+                "manifest": str(res["manifest_path"]),
+            }
+        )
+        if args.scaffold_dir:
+            theme = {"amp": "tweed-combo", "pedal": "neon-pedal", "synth": "neon-pedal"}.get(key, "vintage-rack")
+            scaffold_plugin_project(res["manifest_path"], Path(args.scaffold_dir) / key, theme=theme)
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -1034,6 +1299,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_fclap.add_argument("--name", default=None, help="Optional display label for scorecard output")
     p_fclap.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE or 'Param Name=VALUE' pairs before capture")
+    p_fclap.add_argument(
+        "--sweep",
+        action="append",
+        default=[],
+        help="Interactive knob sweep: 'id=SourceParam:role[:Label[:unit[:min..max]]]' (repeatable)",
+    )
+    p_fclap.add_argument("--sweep-steps", type=int, default=9, help="Number of knots per swept knob LUT (default 9)")
     p_fclap.add_argument("--onset", type=int, default=0)
     p_fclap.add_argument("--auto-onset", action="store_true")
     p_fclap.add_argument("--out-dir", default="captures/studio_fx_clap")
@@ -1106,6 +1378,82 @@ def main(argv: list[str] | None = None) -> int:
     p_dsfx.add_argument("--out-dir", default=None, help="Optional directory to write exported Pure-Rust v2.1 studio FX weights")
     p_dsfx.set_defaults(func=cmd_demo_studio_fx)
 
+    p_direv = sub.add_parser(
+        "demo-interactive-reverb",
+        help="Run built-in interactive Send/Return/Dry/Decay/Dampen/Pre-Delay reverb sweep + manifest export",
+    )
+    p_direv.add_argument("--name", default="Cleanroom Plate Reverb")
+    p_direv.add_argument("--out-dir", default="captures/demo_interactive_reverb")
+    p_direv.add_argument("--sweep-steps", type=int, default=9)
+    p_direv.add_argument("--scaffold-dir", default=None, help="Optional directory to immediately scaffold a VST3/CLAP crate")
+    p_direv.add_argument("--theme", default="vintage-rack", choices=list(AVAILABLE_THEMES))
+    p_direv.add_argument("--crate-name", default=None)
+    p_direv.add_argument("--dsp-crate-path", default=None)
+    p_direv.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_direv.set_defaults(func=cmd_demo_interactive_reverb)
+
+    p_scaf = sub.add_parser(
+        "scaffold-plugin",
+        help="Generate a compilable cross-platform VST3 + CLAP plugin with custom themeable UI from capture_manifest.json",
+    )
+    p_scaf.add_argument("--manifest", required=True, help="Path to capture_manifest.json")
+    p_scaf.add_argument("--out-dir", required=True, help="Output directory for generated Cargo plugin crate")
+    p_scaf.add_argument("--theme", default="vintage-rack", choices=list(AVAILABLE_THEMES))
+    p_scaf.add_argument("--crate-name", default=None, help="Optional Cargo package/bundle name override")
+    p_scaf.add_argument("--dsp-crate-path", default=None, help="Optional relative path to dsp-core-rust")
+    p_scaf.set_defaults(func=cmd_scaffold_plugin)
+
+    p_auto = sub.add_parser(
+        "auto-profile",
+        help="Zero-config automatic device classification, active knob/switch discovery, multi-step sweep & manifest export",
+    )
+    p_auto.add_argument("--path", default=None, help="Path to .clap bundle or shared library")
+    p_auto.add_argument("--plugin-id", default=None, help="CLAP plugin ID (searches standard CLAP paths if --path omitted)")
+    p_auto.add_argument("--plugin-index", type=int, default=0)
+    p_auto.add_argument("--au-type", default="aufx", help="macOS AudioUnit type (aufx / aumu / aumf) if profiling an AU")
+    p_auto.add_argument("--au-subtype", default=None, help="macOS AudioUnit 4-char SubType")
+    p_auto.add_argument("--au-mfg", default=None, help="macOS AudioUnit 4-char Manufacturer")
+    p_auto.add_argument("--engine", default=None, help="Optional engine override (skip auto-classification)")
+    p_auto.add_argument("--name", default=None, help="Display name for the captured plugin")
+    p_auto.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE or 'Param Name=VALUE' pairs before capture")
+    p_auto.add_argument(
+        "--quality",
+        default="standard",
+        choices=list(QUALITY_PRESETS.keys()),
+        help="Capture resolution preset: fast (5 steps/3 brackets), standard (9/5), ultra (21/9 + coupled 5x5x5 3D TMB)",
+    )
+    p_auto.add_argument("--sweep-steps", type=int, default=None, help="Override knots per swept knob LUT (e.g. 5, 9, 21)")
+    p_auto.add_argument("--gain-brackets", type=int, default=None, help="Override nonlinear Gain/Drive brackets (e.g. 3, 5, 9)")
+    p_auto.add_argument(
+        "--coupled-tonestack",
+        action="store_true",
+        help="Capture full coupled N x N x N 3D (Bass x Mid x Treble) passive tone-stack cube on amps",
+    )
+    p_auto.add_argument("--tonestack-grid", type=int, default=None, help="3D tone-stack grid points per axis (default 3 or 5 in ultra)")
+    p_auto.add_argument("--max-controls", type=int, default=8, help="Maximum active controls to sweep & expose (default 8)")
+    p_auto.add_argument("--out-dir", default="captures/auto_profile")
+    p_auto.add_argument("--scaffold-dir", default=None, help="Optional directory to immediately scaffold a VST3/CLAP crate")
+    p_auto.add_argument("--theme", default="vintage-rack", choices=list(AVAILABLE_THEMES))
+    p_auto.add_argument("--crate-name", default=None)
+    p_auto.add_argument("--dsp-crate-path", default=None)
+    p_auto.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_auto.set_defaults(func=cmd_auto_profile)
+
+    p_dauto = sub.add_parser(
+        "demo-auto-profile",
+        help="Run zero-config auto-profile demo across built-in Tube Amp, Overdrive Pedal, Delay, Reverb & Synth",
+    )
+    p_dauto.add_argument("--target", default="all", choices=["all", "amp", "pedal", "delay", "reverb", "synth"])
+    p_dauto.add_argument("--out-dir", default="captures/demo_auto_profile")
+    p_dauto.add_argument("--scaffold-dir", default=None, help="Optional root dir to scaffold VST3/CLAP plugins for each target")
+    p_dauto.add_argument("--quality", default="standard", choices=list(QUALITY_PRESETS.keys()))
+    p_dauto.add_argument("--sweep-steps", type=int, default=None)
+    p_dauto.add_argument("--gain-brackets", type=int, default=None)
+    p_dauto.add_argument("--coupled-tonestack", action="store_true")
+    p_dauto.add_argument("--tonestack-grid", type=int, default=None)
+    p_dauto.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_dauto.set_defaults(func=cmd_demo_auto_profile)
+
     p_psfx = sub.add_parser(
         "profile-studio-fx-au",
         help="Profile an installed macOS aufx AudioUnit with one of the v2.1 Studio FX engines",
@@ -1120,6 +1468,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_psfx.add_argument("--name", default=None, help="Optional display label for scorecard output")
     p_psfx.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE or 'Param Name=VALUE' pairs before capture")
+    p_psfx.add_argument(
+        "--sweep",
+        action="append",
+        default=[],
+        help="Interactive knob sweep: 'id=SourceParam:role[:Label[:unit[:min..max]]]' (repeatable)",
+    )
+    p_psfx.add_argument("--sweep-steps", type=int, default=9, help="Number of knots per swept knob LUT (default 9)")
     p_psfx.add_argument("--onset", type=int, default=0)
     p_psfx.add_argument("--auto-onset", action="store_true")
     p_psfx.add_argument("--out-dir", default="captures/studio_fx_au")

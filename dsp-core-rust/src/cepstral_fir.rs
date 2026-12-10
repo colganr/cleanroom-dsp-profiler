@@ -173,6 +173,49 @@ pub fn interp_3d_5x5x5(
     c0 * (1.0 - wt) + c1 * wt
 }
 
+/// Generic zero-allocation trilinear interpolation on an `N x N x N` coupled
+/// `(Bass x Middle x Treble)` tone-stack Bode cube (`cube.len() == grid_n^3 * NUM_FREQS`).
+#[inline(always)]
+pub fn interp_3d_cube(
+    cube: &[f32],
+    grid_n: usize,
+    bass: f32,
+    middle: f32,
+    treble: f32,
+    f_idx: usize,
+) -> f32 {
+    if grid_n < 2 || cube.len() < grid_n * grid_n * grid_n * NUM_FREQS {
+        return cube.get(f_idx).copied().unwrap_or(0.0);
+    }
+    let max_i = grid_n - 2;
+    let span = (grid_n - 1) as f32;
+
+    let pb = bass.clamp(0.0, 1.0) * span;
+    let ib = (pb as usize).min(max_i);
+    let wb = pb - (ib as f32);
+
+    let pm = middle.clamp(0.0, 1.0) * span;
+    let im = (pm as usize).min(max_i);
+    let wm = pm - (im as f32);
+
+    let pt = treble.clamp(0.0, 1.0) * span;
+    let it = (pt as usize).min(max_i);
+    let wt = pt - (it as f32);
+
+    let at = |b: usize, m: usize, t: usize| -> f32 {
+        cube[((b * grid_n + m) * grid_n + t) * NUM_FREQS + f_idx]
+    };
+
+    let c00 = at(ib, im, it) * (1.0 - wb) + at(ib + 1, im, it) * wb;
+    let c01 = at(ib, im, it + 1) * (1.0 - wb) + at(ib + 1, im, it + 1) * wb;
+    let c10 = at(ib, im + 1, it) * (1.0 - wb) + at(ib + 1, im + 1, it) * wb;
+    let c11 = at(ib, im + 1, it + 1) * (1.0 - wb) + at(ib + 1, im + 1, it + 1) * wb;
+
+    let c0 = c00 * (1.0 - wm) + c10 * wm;
+    let c1 = c01 * (1.0 - wm) + c11 * wm;
+    c0 * (1.0 - wt) + c1 * wt
+}
+
 /// Synthesizes a causal minimum-phase FIR of length `out_ir.len()` (`<= FFT_N / 2`) by
 /// applying a 64-point log-frequency dB delta (`delta_db_64`) to `base_ir` via the real cepstrum.
 ///

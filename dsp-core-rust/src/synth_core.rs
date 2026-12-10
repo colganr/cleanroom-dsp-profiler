@@ -626,15 +626,23 @@ impl SynthZdfFilter {
 
         let raw_out = match params.topology {
             SynthFilterTopology::Ladder24 => {
-                // 4-pole nonlinear ZDF transistor ladder with bass-loss resonance comp
+                // 4-pole nonlinear ZDF transistor ladder (exact Zavalishin TPT feedback + bass comp)
                 let g = fast_tan_svf(PI * fc / sr_safe);
                 let g1 = g / (1.0_f32 + g);
+                let inv_1pg = 1.0_f32 - g1;
                 let g2 = g1 * g1;
                 let g3 = g2 * g1;
                 let g4 = g2 * g2;
 
-                let k = res * 4.20_f32;
-                let s_fb = g3 * self.s0 + g2 * self.s1 + g1 * self.s2 + self.s3;
+                // Keep linear mode (`rail >= 20`) strictly below Nyquist instability while preserving
+                // nonlinear self-oscillation (`k = 4.2`) when stage saturation rails are active.
+                let k_raw = res * 4.20_f32;
+                let k = if rail >= 20.0_f32 || rail <= 1e-4_f32 {
+                    k_raw.min(3.92_f32)
+                } else {
+                    k_raw
+                };
+                let s_fb = inv_1pg * (g3 * self.s0 + g2 * self.s1 + g1 * self.s2 + self.s3);
                 let bass_boost = 1.0_f32 + params.bass_comp.clamp(0.0, 1.0) * k * 0.25_f32;
                 let u = (x_drv * bass_boost - k * s_fb) / (1.0_f32 + k * g4);
                 let u_nl = Self::sat_stage(u, rail);

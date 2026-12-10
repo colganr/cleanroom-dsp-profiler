@@ -14,7 +14,7 @@
 //! (`subtract_dry = true`, e.g., TS-style / Klon) and pure series clippers (`subtract_dry = false`).
 
 use crate::reservoir::{PedalReservoirSpec, PEDAL_RESERVOIR_DEFAULT};
-use crate::simd_ops::{dot_f32, fast_tanh};
+use crate::simd_ops::{dot_f32, eval_lut, fast_tanh, interpolate_bracketed, interpolate_slice};
 
 pub const PEDAL_FIR_LEN: usize = 256;
 pub const PEDAL_CHANNELS: usize = 126; // 7 scales x 18 features
@@ -346,6 +346,25 @@ impl OverdriveEngine {
         {
             *dst = (1.0 - a) * w0 + a * w1;
         }
+    }
+
+    /// Generic zero-allocation table update supporting any number of swept Drive/Tone/Level knots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recompute_generic(
+        &mut self,
+        drive: f32,
+        tone: f32,
+        level: f32,
+        pre_irs: &[[f32; PEDAL_FIR_LEN]],
+        post_irs: &[[f32; PEDAL_FIR_LEN]],
+        level_lut: &[f32],
+        brackets: &[f32],
+        weights: &[[f32; PEDAL_CHANNELS]],
+    ) {
+        interpolate_slice(pre_irs, drive, &mut self.active_pre_ir);
+        interpolate_slice(post_irs, tone, &mut self.active_post_ir);
+        self.level_gain = eval_lut(level_lut, level);
+        interpolate_bracketed(brackets, weights, drive, &mut self.active_weights);
     }
 
     #[inline(always)]

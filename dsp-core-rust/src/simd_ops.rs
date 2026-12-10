@@ -362,6 +362,113 @@ pub fn read_hermite_4pt(buf: &[f32], wp: usize, delay: f32) -> f32 {
     ((c3 * t + c2) * t + c1) * t + c0
 }
 
+/// Zero-allocation piecewise-linear knob taper LUT evaluator for `norm` in `[0.0, 1.0]`.
+///
+/// Maps a normalized UI/DAW parameter (`0.0..=1.0`) smoothly across any captured `N`-point
+/// parameter law table exported by `cleanroom-dsp-profiler`.
+#[inline(always)]
+pub fn eval_lut(lut: &[f32], norm: f32) -> f32 {
+    let n = lut.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return lut[0];
+    }
+    let pos = norm.clamp(0.0, 1.0) * ((n - 1) as f32);
+    let idx = (pos as usize).min(n - 2);
+    let frac = pos - (idx as f32);
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+/// Zero-allocation linear interpolation over a uniform `K x N` table (`norm` in `[0.0, 1.0]`).
+#[inline]
+pub fn interpolate_slice<const N: usize>(table: &[[f32; N]], norm: f32, out: &mut [f32; N]) {
+    let k = table.len();
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    if k == 1 {
+        *out = table[0];
+        return;
+    }
+    let pos = norm.clamp(0.0, 1.0) * ((k - 1) as f32);
+    let idx = (pos as usize).min(k - 2);
+    let frac = pos - (idx as f32);
+    let inv = 1.0 - frac;
+    for (dst, (&a, &b)) in out
+        .iter_mut()
+        .zip(table[idx].iter().zip(table[idx + 1].iter()))
+    {
+        *dst = inv * a + frac * b;
+    }
+}
+
+/// Zero-allocation additive accumulation of an interpolated `K x N` curve (e.g., 64-band Bode dB deltas).
+#[inline]
+pub fn accumulate_slice<const N: usize>(table: &[[f32; N]], norm: f32, acc: &mut [f32; N]) {
+    let k = table.len();
+    if k == 0 {
+        return;
+    }
+    if k == 1 {
+        for (dst, &a) in acc.iter_mut().zip(table[0].iter()) {
+            *dst += a;
+        }
+        return;
+    }
+    let pos = norm.clamp(0.0, 1.0) * ((k - 1) as f32);
+    let idx = (pos as usize).min(k - 2);
+    let frac = pos - (idx as f32);
+    let inv = 1.0 - frac;
+    for (dst, (&a, &b)) in acc
+        .iter_mut()
+        .zip(table[idx].iter().zip(table[idx + 1].iter()))
+    {
+        *dst += inv * a + frac * b;
+    }
+}
+
+/// Zero-allocation interpolation across arbitrarily spaced gain brackets (`brackets.len() == table.len()`).
+#[inline]
+pub fn interpolate_bracketed<const N: usize>(
+    brackets: &[f32],
+    table: &[[f32; N]],
+    norm: f32,
+    out: &mut [f32; N],
+) {
+    let k = brackets.len().min(table.len());
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    if k == 1 || norm <= brackets[0] {
+        *out = table[0];
+        return;
+    }
+    if norm >= brackets[k - 1] {
+        *out = table[k - 1];
+        return;
+    }
+    let mut seg = 0usize;
+    for s in 0..(k - 1) {
+        if norm <= brackets[s + 1] {
+            seg = s;
+            break;
+        }
+    }
+    let span = (brackets[seg + 1] - brackets[seg]).max(1e-6);
+    let frac = ((norm - brackets[seg]) / span).clamp(0.0, 1.0);
+    let inv = 1.0 - frac;
+    for (dst, (&a, &b)) in out
+        .iter_mut()
+        .zip(table[seg].iter().zip(table[seg + 1].iter()))
+    {
+        *dst = inv * a + frac * b;
+    }
+}
+
 /// RAII guard enabling hardware Flush-To-Zero (`FTZ`) and Denormals-Are-Zero (`DAZ`) on `x86_64`.
 ///
 /// Marked `#[inline(never)]` so LLVM treats the `MXCSR` transition as an opaque optimization

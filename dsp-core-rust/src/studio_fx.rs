@@ -19,8 +19,8 @@
 //!    dead-zone gate), analog octave-up full-wave rectifier blend, pickup LPF, and asymmetric ADAA.
 
 use crate::simd_ops::{
-    adaa_soft_sat_sample, fast_exp, fast_log2_pos, fast_powf_pos, fast_sin_2pi, fast_tan_svf,
-    fast_tanh, read_hermite_4pt, DenormalGuard,
+    adaa_soft_sat_sample, adaa_tanh_sample, fast_exp, fast_log2_pos, fast_powf_pos, fast_sin_2pi,
+    fast_tan_svf, fast_tanh, read_hermite_4pt, DenormalGuard,
 };
 use std::f32::consts::PI;
 
@@ -416,13 +416,14 @@ impl PhaserEngine {
 
 const FDN_LINES: usize = 8;
 const FDN_BUF_LEN: usize = 4096;
-const FDN_PRE_BUF_LEN: usize = 4096;
+const FDN_PRE_BUF_LEN: usize = 8192;
 const FDN_BASE_DELAYS: [f32; FDN_LINES] = [
     1117.0, 1361.0, 1607.0, 1879.0, 2143.0, 2411.0, 2699.0, 2999.0,
 ];
 const DIFF_LEN_L: [usize; 2] = [149, 307];
 const DIFF_LEN_R: [usize; 2] = [211, 419];
 pub const FDN_PARAMS_LEN: usize = 10;
+pub const FDN_PARAMS_V2_LEN: usize = 12;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FdnReverbParams {
@@ -434,8 +435,10 @@ pub struct FdnReverbParams {
     pub diffusion: f32,         // [5]: 0.0 .. 0.80
     pub mod_rate_hz: f32,       // [6]: 0.0 .. 5.0
     pub mod_depth_samples: f32, // [7]: 0.0 .. 32.0
-    pub dry_gain: f32,          // [8]
-    pub wet_gain: f32,          // [9]
+    pub dry_gain: f32,          // [8]: direct dry pass-through level
+    pub wet_gain: f32,          // [9]: post-tank Return level
+    pub send_gain: f32,         // [10]: pre-tank Send level (pulling to 0 lets tails ring out!)
+    pub send_sat_rail: f32,     // [11]: >= 20.0 = linear send, < 20.0 = 1st-order ADAA tank drive
 }
 
 impl Default for FdnReverbParams {
@@ -451,6 +454,8 @@ impl Default for FdnReverbParams {
             mod_depth_samples: 6.0,
             dry_gain: 0.85,
             wet_gain: 0.35,
+            send_gain: 1.0,
+            send_sat_rail: 100.0,
         }
     }
 }
@@ -471,6 +476,28 @@ impl FdnReverbParams {
             mod_depth_samples: p[7],
             dry_gain: p[8],
             wet_gain: p[9],
+            send_gain: 1.0,
+            send_sat_rail: 100.0,
+        }
+    }
+
+    pub fn from_slice_12(p: &[f32]) -> Self {
+        if p.len() < FDN_PARAMS_V2_LEN {
+            return Self::from_slice_10(p);
+        }
+        Self {
+            pre_delay_samples: p[0],
+            room_size: p[1],
+            t60_low_s: p[2],
+            t60_high_s: p[3],
+            crossover_hz: p[4],
+            diffusion: p[5],
+            mod_rate_hz: p[6],
+            mod_depth_samples: p[7],
+            dry_gain: p[8],
+            wet_gain: p[9],
+            send_gain: p[10],
+            send_sat_rail: p[11],
         }
     }
 }
@@ -490,6 +517,8 @@ pub struct ModulatedFdnReverbEngine {
     fdn_wp: usize,
     damp_lp: [f32; FDN_LINES],
     mod_phase: f32,
+    send_adaa_prev_l: f32,
+    send_adaa_prev_r: f32,
 }
 
 impl ModulatedFdnReverbEngine {
@@ -509,6 +538,8 @@ impl ModulatedFdnReverbEngine {
             fdn_wp: 0,
             damp_lp: [0.0; FDN_LINES],
             mod_phase: 0.0,
+            send_adaa_prev_l: 0.0,
+            send_adaa_prev_r: 0.0,
         }
     }
 
@@ -525,6 +556,8 @@ impl ModulatedFdnReverbEngine {
         self.fdn_wp = 0;
         self.damp_lp = [0.0; FDN_LINES];
         self.mod_phase = 0.0;
+        self.send_adaa_prev_l = 0.0;
+        self.send_adaa_prev_r = 0.0;
     }
 
     #[inline(always)]
@@ -544,10 +577,18 @@ impl ModulatedFdnReverbEngine {
         let sr_safe = self.sr.max(8_000.0);
         let p = self.params;
 
-        // 1. Pre-delay
+        // 1. Pre-tank Send drive (+ optional 1st-order ADAA send saturation) -> Pre-delay
+        let mut send_l = in_l * p.send_gain;
+        let mut send_r = in_r * p.send_gain;
+        if p.send_sat_rail > 1.0e-4 && p.send_sat_rail < 20.0 {
+            let r = p.send_sat_rail;
+            let inv_r = 1.0 / r;
+            send_l = r * adaa_tanh_sample(send_l * inv_r, &mut self.send_adaa_prev_l);
+            send_r = r * adaa_tanh_sample(send_r * inv_r, &mut self.send_adaa_prev_r);
+        }
         self.pre_wp = (self.pre_wp + 1) & (FDN_PRE_BUF_LEN - 1);
-        self.pre_l[self.pre_wp] = in_l;
-        self.pre_r[self.pre_wp] = in_r;
+        self.pre_l[self.pre_wp] = send_l;
+        self.pre_r[self.pre_wp] = send_r;
         let pd = p.pre_delay_samples.clamp(0.0, (FDN_PRE_BUF_LEN - 8) as f32);
         let pl = read_hermite_4pt(&self.pre_l, self.pre_wp, pd);
         let pr = read_hermite_4pt(&self.pre_r, self.pre_wp, pd);
