@@ -1714,8 +1714,8 @@ mod tests {
         spr.wet_gain = 1.0;
         spr.send_gain = 1.0;
         spr.return_gain = 0.75;
-        for i in 0..512 {
-            spr.active_ir[i] = 0.25 * (-0.008 * (i as f32)).exp();
+        for (i, tap) in spr.active_ir.iter_mut().enumerate().take(512) {
+            *tap = 0.25 * (-0.008 * (i as f32)).exp();
         }
         for n in 0..64 {
             let _ = spr.process_sample(if n == 0 { 0.8 } else { 0.0 });
