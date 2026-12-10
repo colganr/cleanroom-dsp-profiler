@@ -38,6 +38,7 @@ from .studio_fx_profiler import (
     eval_phaser,
     eval_program_dynamics,
     eval_tape_machine,
+    fit_fdn_wet_lpf_hz,
     synthesize_heldout_musical_stereo,
 )
 
@@ -87,6 +88,8 @@ _STUDIO_FX_FIELD_MAP: dict[str, dict[str, tuple[int, float, float, float]]] = {
         "wet_gain": (9, 0.0, 2.0, 0.15),
         "send_gain": (10, 0.0, 4.0, 0.20),
         "send_sat_rail": (11, 0.08, 100.0, 0.50),
+        "wet_lpf_hz": (12, 250.0, 20000.0, 800.0),
+        "wet_hpf_hz": (13, 20.0, 1500.0, 60.0),
     },
     "chorus_flanger": {
         "base_delay_samples": (0, 4.0, 2400.0, 40.0),
@@ -302,9 +305,11 @@ def _eval_studio_fx_dispatch(
 ) -> tuple[np.ndarray, np.ndarray]:
     if fx_type == "fdn_reverb":
         bridge = get_rust_bridge(allow_missing=True)
+        if bridge is not None and len(params) >= 14 and getattr(bridge, "_has_fdn_v3", False):
+            return bridge.eval_fdn_reverb(in_l, in_r, params[:14], sr=sr)
         if bridge is not None and len(params) >= 12 and getattr(bridge, "_has_fdn_v2", False):
             return bridge.eval_fdn_reverb(in_l, in_r, params[:12], sr=sr)
-        return eval_fdn_reverb(in_l, in_r, params[:10], sr=sr)
+        return eval_fdn_reverb(in_l, in_r, params, sr=sr)
     if fx_type == "chorus_flanger":
         return eval_chorus_flanger(in_l, in_r, params, sr=sr)
     if fx_type == "phaser":
@@ -348,11 +353,14 @@ def sweep_controls(
         saved_plain[info.pid] = float(backend.get_param(info.pid))
         resolved.append((sp, info))
 
-    # Extract base parameter vector (upgrade FDN to 12-float `[.., send_gain, send_sat_rail]`)
+    # Extract base parameter vector (upgrade FDN to 14-float `[.., send_gain, send_sat_rail, wet_lpf_hz, wet_hpf_hz]`)
     base_vec: np.ndarray
     if fx_type == "fdn_reverb":
-        p10 = np.asarray(base_capture["params_10"], dtype=np.float32)
-        base_vec = np.concatenate([p10, np.array([1.0, 100.0], dtype=np.float32)])
+        if "params_14" in base_capture:
+            base_vec = np.asarray(base_capture["params_14"], dtype=np.float32).copy()
+        else:
+            p10 = np.asarray(base_capture["params_10"], dtype=np.float32)
+            base_vec = np.concatenate([p10, np.array([1.0, 100.0, 20000.0, 20.0], dtype=np.float32)])
     elif fx_type == "tape_machine" and "params_13" in base_capture:
         base_vec = np.asarray(base_capture["params_13"], dtype=np.float32).copy()
     else:
@@ -514,12 +522,17 @@ def sweep_controls(
         elif role == "decay":
             t60_lo_lut = np.zeros(n_steps, dtype=np.float32)
             t60_hi_lut = np.zeros(n_steps, dtype=np.float32)
+            targ_wet_rms = np.zeros(n_steps, dtype=np.float64)
+            # Measure exact target wet RMS at the restored base operating point with matching 2.4s window
+            il_b0, ir_b0, _ = _render_stereo_impulse(backend, sr=sr, onset=onset, duration_s=2.4, amp=0.25)
+            targ_base_rms = math.sqrt(float(np.mean(il_b0[32:] ** 2 + ir_b0[32:] ** 2)) + 1e-16)
             for k, t in enumerate(knots):
                 backend.set_param_norm(info.pid, float(t))
                 il, ir, fl = _render_stereo_impulse(backend, sr=sr, onset=onset, duration_s=2.4, amp=0.25)
                 feat = _measure_reverb_impulse_features(il, ir, sr=sr, pre_floor=fl)
                 t60_lo_lut[k] = feat["t60_low_s"]
                 t60_hi_lut[k] = feat["t60_high_s"]
+                targ_wet_rms[k] = math.sqrt(float(np.mean(il[32:] ** 2 + ir[32:] ** 2)) + 1e-16)
             # Anchor ratio to base_capture's calibrated T60 at `base_norm`
             s_lo = float(base_vec[2]) / max(eval_lut_py(t60_lo_lut, base_norm), 0.05)
             s_hi = float(base_vec[3]) / max(eval_lut_py(t60_hi_lut, base_norm), 0.05)
@@ -527,6 +540,45 @@ def sweep_controls(
             t60_hi_lut = np.clip(t60_hi_lut * s_hi, 0.08, 20.0).astype(np.float32)
             targets.append({"field": "t60_low_s", "mode": "set", "values": [round(float(v), 5) for v in t60_lo_lut]})
             targets.append({"field": "t60_high_s", "mode": "set", "values": [round(float(v), 5) for v in t60_hi_lut]})
+
+            # Calibrate decay-coupled wet loudness compensation (`wet_gain` multiplier LUT) on a
+            # fine 65-point grid so steep 1/sqrt(T60) curvature near short decays has <0.02 dB
+            # linear-interpolation error at any `base_norm` (even between coarse sweep knots).
+            if fx_type == "fdn_reverb" and float(np.max(targ_wet_rms)) > 1e-7:
+                imp_len = int(sr * 2.4)
+                imp_u = np.zeros(imp_len, dtype=np.float32)
+                imp_u[0] = 1.0
+                # Build exact sorted knot set including `base_norm` for log-RMS interpolation
+                if targ_base_rms > 1e-9 and not np.any(np.abs(knots - base_norm) < 1e-4):
+                    rms_x = np.append(knots, base_norm)
+                    rms_y = np.append(targ_wet_rms, targ_base_rms)
+                    order = np.argsort(rms_x)
+                    rms_x = rms_x[order]
+                    rms_y = rms_y[order]
+                else:
+                    rms_x = knots
+                    rms_y = targ_wet_rms
+                log_rms_y = np.log(np.maximum(rms_y, 1e-12))
+
+                n_fine = max(65, n_steps)
+                knots_fine = np.linspace(0.0, 1.0, n_fine, dtype=np.float64)
+                targ_rms_fine = np.exp(np.interp(knots_fine, rms_x, log_rms_y))
+                raw_mul_fine = np.ones(n_fine, dtype=np.float64)
+                for k, tk in enumerate(knots_fine):
+                    pk = base_vec.copy()
+                    pk[8] = 0.0
+                    pk[2] = np.float32(eval_lut_py(t60_lo_lut, float(tk)))
+                    pk[3] = np.float32(eval_lut_py(t60_hi_lut, float(tk)))
+                    ml_k, mr_k = _eval_studio_fx_dispatch("fdn_reverb", imp_u, imp_u, pk, float(sr))
+                    fdn_rms_k = math.sqrt(float(np.mean(ml_k[32:].astype(np.float64) ** 2 + mr_k[32:].astype(np.float64) ** 2)) + 1e-16)
+                    if fdn_rms_k > 1e-9 and targ_rms_fine[k] > 1e-9:
+                        raw_mul_fine[k] = targ_rms_fine[k] / fdn_rms_k
+                base_mul = max(eval_lut_py(raw_mul_fine.astype(np.float32), base_norm), 1e-6)
+                wet_mul_lut = np.clip(raw_mul_fine / base_mul, 0.15, 6.0).astype(np.float32)
+                # Only emit if target's loudness-vs-decay law diverges meaningfully (>6%) from raw FDN
+                if float(np.max(np.abs(wet_mul_lut - 1.0))) > 0.06:
+                    targets.append({"field": "wet_gain", "mode": "mul", "values": [round(float(v), 5) for v in wet_mul_lut]})
+
             backend.set_param_norm(info.pid, 0.62)
             il_c, ir_c, fl_c = _render_stereo_impulse(backend, sr=sr, onset=onset, duration_s=2.4, amp=0.25)
             feat_c = _measure_reverb_impulse_features(il_c, ir_c, sr=sr, pre_floor=fl_c)
@@ -546,12 +598,29 @@ def sweep_controls(
         elif role == "dampen":
             t60_hi_lut = np.zeros(n_steps, dtype=np.float32)
             xover_lut = np.zeros(n_steps, dtype=np.float32)
+            wet_lpf_lut = np.full(n_steps, 20_000.0, dtype=np.float32)
+
+            # Render one open-LPF FDN reference impulse so wet-path High Cut LPF can be fit
+            # directly from each knot's wet-tail FFT spectrum (even at short default decay!).
+            fdn_open_l = fdn_open_r = None
+            if fx_type == "fdn_reverb":
+                imp_d = np.zeros(int(sr * 1.8), dtype=np.float32)
+                imp_d[0] = 1.0
+                p_open = base_vec.copy()
+                p_open[8] = 0.0
+                if len(p_open) >= 14:
+                    p_open[12] = 20_000.0
+                fdn_open_l, fdn_open_r = _eval_studio_fx_dispatch("fdn_reverb", imp_d, imp_d, p_open, float(sr))
+
             for k, t in enumerate(knots):
                 backend.set_param_norm(info.pid, float(t))
                 il, ir, fl = _render_stereo_impulse(backend, sr=sr, onset=onset, duration_s=1.8, amp=0.25)
                 feat = _measure_reverb_impulse_features(il, ir, sr=sr, pre_floor=fl)
                 t60_hi_lut[k] = feat["t60_high_s"]
                 xover_lut[k] = feat["crossover_hz"]
+                if fdn_open_l is not None and fdn_open_r is not None:
+                    wet_lpf_lut[k] = fit_fdn_wet_lpf_hz(il, ir, fdn_open_l, fdn_open_r, sr=float(sr))
+
             base_hi_meas = max(eval_lut_py(t60_hi_lut, base_norm), 0.05)
             t60_hi_mult = np.clip(t60_hi_lut / base_hi_meas, 0.10, 4.0).astype(np.float32)
             s_hi = float(base_vec[3]) / base_hi_meas
@@ -559,21 +628,31 @@ def sweep_controls(
             xover_lut = np.clip(xover_lut * s_xo, 350.0, 8000.0).astype(np.float32)
             targets.append({"field": "t60_high_s", "mode": "mul", "values": [round(float(v), 5) for v in t60_hi_mult]})
             targets.append({"field": "crossover_hz", "mode": "set", "values": [round(float(v), 2) for v in xover_lut]})
+            if fx_type == "fdn_reverb" and (
+                float(np.max(wet_lpf_lut)) / max(float(np.min(wet_lpf_lut)), 100.0) > 1.25
+                or float(np.min(wet_lpf_lut)) < 16_000.0
+            ):
+                targets.append({"field": "wet_lpf_hz", "mode": "set", "values": [round(float(v), 1) for v in wet_lpf_lut]})
+
             backend.set_param_norm(info.pid, 0.37)
             il_c, ir_c, fl_c = _render_stereo_impulse(backend, sr=sr, onset=onset, duration_s=1.8, amp=0.25)
             feat_c = _measure_reverb_impulse_features(il_c, ir_c, sr=sr, pre_floor=fl_c)
             meas_hi = float(np.clip(feat_c["t60_high_s"] * s_hi, 0.08, 20.0))
             pred_hi = float(base_vec[3]) * eval_lut_py(t60_hi_mult, 0.37)
-            sweep_checks.append(
-                {
-                    "control_id": sp.control_id,
-                    "role": role,
-                    "test_norm": 0.37,
-                    "measured_t60_high_s": round(meas_hi, 4),
-                    "predicted_t60_high_s": round(pred_hi, 4),
-                    "rel_err_pct": round(abs(meas_hi - pred_hi) / max(meas_hi, 0.05) * 100.0, 2),
-                }
-            )
+            chk_entry: dict[str, Any] = {
+                "control_id": sp.control_id,
+                "role": role,
+                "test_norm": 0.37,
+                "measured_t60_high_s": round(meas_hi, 4),
+                "predicted_t60_high_s": round(pred_hi, 4),
+                "rel_err_pct": round(abs(meas_hi - pred_hi) / max(meas_hi, 0.05) * 100.0, 2),
+            }
+            if fdn_open_l is not None and fdn_open_r is not None:
+                meas_lpf = fit_fdn_wet_lpf_hz(il_c, ir_c, fdn_open_l, fdn_open_r, sr=float(sr))
+                pred_lpf = eval_lut_py(wet_lpf_lut, 0.37)
+                chk_entry["measured_wet_lpf_hz"] = round(meas_lpf, 1)
+                chk_entry["predicted_wet_lpf_hz"] = round(pred_lpf, 1)
+            sweep_checks.append(chk_entry)
 
         elif role == "pre_delay":
             pd_lut = np.zeros(n_steps, dtype=np.float32)

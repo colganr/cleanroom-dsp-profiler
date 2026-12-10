@@ -143,3 +143,57 @@ def test_export_reverb_svd_and_default_manifest_controls(tmp_path: Path) -> None
     assert all(c["calibrated"] is False for c in m["controls"])
     rs = export_interactive_studio_fx_rust_weights(tmp_path / "tape_weights.rs", m)
     assert "TapeMachineParams::from_slice_13" in rs.read_text(encoding="utf-8")
+
+
+def test_apply_controls_emits_set_before_mul_and_fdn_v3(tmp_path: Path) -> None:
+    # Legacy 12-float FDN manifest with a `mul` control placed BEFORE a `set` control
+    # sharing `wet_gain` must auto-pad to 14 floats and emit `set` strictly before `mul`.
+    fake_fdn = {
+        "fx_type": "fdn_reverb",
+        "sr": 48_000,
+        "params_12": np.array(
+            [480.0, 0.95, 1.2, 0.9, 3500.0, 0.6, 0.4, 4.0, 0.8, 0.5, 1.0, 100.0],
+            dtype=np.float32,
+        ),
+        "named_params": {"t60_low_s": 1.2},
+    }
+    controls = [
+        {
+            "id": "decay",
+            "label": "Decay",
+            "kind": "knob",
+            "role": "decay",
+            "unit": "s",
+            "display_min": 0.1,
+            "display_max": 10.0,
+            "default_norm": 0.2,
+            "calibrated": True,
+            "targets": [
+                {"field": "t60_low_s", "mode": "set", "values": [0.2, 1.2, 5.0]},
+                {"field": "wet_gain", "mode": "mul", "values": [1.5, 1.0, 0.6]},
+            ],
+        },
+        {
+            "id": "wet_level",
+            "label": "Wet Level",
+            "kind": "knob",
+            "role": "return_gain",
+            "unit": "%",
+            "display_min": 0.0,
+            "display_max": 100.0,
+            "default_norm": 0.5,
+            "calibrated": True,
+            "targets": [
+                {"field": "wet_gain", "mode": "set", "values": [0.0, 0.5, 1.0]},
+            ],
+        },
+    ]
+    m = build_studio_fx_manifest("Order Test Plate", "fdn_reverb", fake_fdn, controls=controls)
+    assert validate_capture_manifest(m) == []
+    rs = export_interactive_studio_fx_rust_weights(tmp_path / "fdn_order.rs", m)
+    src = rs.read_text(encoding="utf-8")
+    assert "FdnReverbParams::from_slice_14" in src
+    assert "CAPTURED_PLUGIN_BASE_PARAMS: [f32; 14]" in src
+    set_pos = src.index("p.wet_gain = eval_lut(&CAPTURED_PLUGIN_KNOB_WET_LEVEL_WET_GAIN_LUT")
+    mul_pos = src.index("p.wet_gain *= eval_lut(&CAPTURED_PLUGIN_KNOB_DECAY_WET_GAIN_LUT")
+    assert set_pos < mul_pos, "Expected `set wet_gain` to execute strictly before `mul wet_gain`"
