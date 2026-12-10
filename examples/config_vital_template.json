@@ -3,12 +3,13 @@
   "category": "synthesizer",
   "sample_rate": 48000,
   "backend": {
-    "type": "macos_au",
+    "type": "clap_or_macos_au",
+    "clap_plugin_id": "audio.vital.synth",
     "component_type": "aumu",
     "component_subtype": "Vita",
     "component_manufacturer": "Tyte"
   },
-  "notes": "Run `cleanroom-profiler list-aus --type aumu` to confirm exact FourCC codes on your machine, and `cleanroom-profiler discover --type aumu --subtype Vita --mfg Tyte --probe-midi-note 60` to verify exposed parameter names.",
+  "notes": "Cross-platform CLAP 1.2: run `cleanroom-profiler list-claps` and `profile-synth-clap --config examples/config_vital_template.json` (Windows/Linux/macOS). macOS AU: run `cleanroom-profiler list-aus --type aumu` and `profile-synth-au --config examples/config_vital_template.json`.",
   "synth_controls": {
     "pid_frame": null,
     "frame_name": "Osc 1 Wave Frame",

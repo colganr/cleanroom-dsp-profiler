@@ -883,7 +883,7 @@ def profile_synth_wavetable(
 
     saved_frame = backend.get_param(pid_frame) if pid_frame is not None else None
     for idx, fv in enumerate(frame_vals):
-        if pid_frame is not None:
+        if pid_frame is not None and len(frame_vals) > 1:
             backend.set_param(pid_frame, float(fv))
         backend.settle(full=False)
         yl, _ = backend.render_midi_stereo(ev, total)

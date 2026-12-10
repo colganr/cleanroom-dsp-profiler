@@ -150,6 +150,51 @@ class RustDspBridge:
             ]
             self.lib.cleanroom_eval_fuzz_rectifier.restype = ctypes.c_int
 
+        self._has_clap_host = hasattr(self.lib, "cleanroom_clap_open")
+        if self._has_clap_host:
+            self.lib.cleanroom_clap_inspect_bundle.argtypes = [
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
+            ]
+            self.lib.cleanroom_clap_inspect_bundle.restype = ctypes.c_int
+
+            self.lib.cleanroom_clap_open.argtypes = [
+                ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_double, ctypes.c_uint32,
+            ]
+            self.lib.cleanroom_clap_open.restype = ctypes.c_void_p
+
+            self.lib.cleanroom_clap_close.argtypes = [ctypes.c_void_p]
+            self.lib.cleanroom_clap_close.restype = None
+
+            self.lib.cleanroom_clap_get_info_json.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+            ]
+            self.lib.cleanroom_clap_get_info_json.restype = ctypes.c_int
+
+            self.lib.cleanroom_clap_set_param.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_double,
+            ]
+            self.lib.cleanroom_clap_set_param.restype = ctypes.c_int
+
+            self.lib.cleanroom_clap_get_param.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_double),
+            ]
+            self.lib.cleanroom_clap_get_param.restype = ctypes.c_int
+
+            self.lib.cleanroom_clap_set_bpm.argtypes = [ctypes.c_void_p, ctypes.c_double]
+            self.lib.cleanroom_clap_set_bpm.restype = ctypes.c_int
+
+            self.lib.cleanroom_clap_settle.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int,
+            ]
+            self.lib.cleanroom_clap_settle.restype = ctypes.c_int
+
+            self.lib.cleanroom_clap_render.argtypes = [
+                ctypes.c_void_p, _FP, _FP, ctypes.c_size_t,
+                _U32P, _U8P, _U8P, _U8P, ctypes.c_size_t,
+                _FP, _FP,
+            ]
+            self.lib.cleanroom_clap_render.restype = ctypes.c_int
+
     def eval_amp_features(
         self,
         u_in: np.ndarray,

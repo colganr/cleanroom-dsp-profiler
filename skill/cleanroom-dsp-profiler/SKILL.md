@@ -1,6 +1,6 @@
 ---
 name: cleanroom-dsp-profiler
-version: 2.1.0
+version: 2.2.0
 description: >-
   Clean-room black-box audio DSP profiling and zero-allocation Pure-Rust plugin starter skill
   (macOS/Windows/Linux). Use to profile guitar amps, overdrive/boost & bias-starve fuzz/octave
@@ -15,7 +15,7 @@ description: >-
   curved DADSR envelopes, Bessel FM sideband ID, and optional NAM v0.5.4 + 24-bit WAV Cab IR export.
 ---
 
-# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.1.0)
+# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.2.0)
 
 Act as a **Lead Audio DSP Architect and System-Identification Engineer**. Your mission is to guide or execute clean-room **black-box audio I/O profiling** of a user's locally owned guitar amplifier plugin, overdrive/boost pedal, speaker cabinet, reverb/delay/modulation/dynamics FX, or physical hardware rig, and synthesize a **zero-allocation Pure-Rust DSP engine** (`dsp-core-rust`) achieving **`>99%` strictly held-out waveform correlation** across interactive controls — with optional **NAM (`v0.5.4` WaveNet) + `24-bit PCM` `.wav` IR** export.
 
@@ -38,8 +38,9 @@ Before starting a profiling run, confirm these four items if not already specifi
    - **Category I — Studio Modulation, Algorithmic FDN Reverb, Program Dynamics, Magnetic Tape & Sputter Fuzz/Octave (`v2.1`)**: `studio_fx.rs` + `studio_fx_profiler.py` — `ChorusFlangerEngine` (dual-tone quadrature phase-unwrap + free-running LFO sync), `PhaserEngine` (`2..12`-stage staggered TPT allpass + Uni-Vibe lamp skew), `ModulatedFdnReverbEngine` (`8×8` Householder FDN + 2-band Schroeder `T60`), `ProgramDynamicsEngine` (FF/Feedback `1176`/`LA-2A` + 2-stage soak release + true-peak lookahead), `TapeMachineEngine` (RK2 Jiles–Atherton hysteresis + HF self-erasure + IPS head-bump + wow/flutter FM), and `FuzzRectifierEngine` (dead-zone Velcro sputter gate + bias starve + analog octave-up rectifier) via `cleanroom-profiler demo-studio-fx` / `profile-studio-fx-au`.
    - *(Note: When exporting static `.nam` WaveNet profiles in Guardrail 7, still auto-bypass Categories D–I because static `.nam` files are mono, time-invariant, `< 64 ms` models.)*
 2. **Profiling Backend (Cross-Platform):**
-   - **Backend 1 — Offline WAV-Pair / Hardware Re-Amp (`Windows / macOS / Linux`)**: Export the 15-second composite stimulus (`cleanroom-profiler export-stimulus`), render through any VST3/CLAP/AAX plugin in a DAW or re-amp through hardware, and calibrate via `cleanroom-profiler profile-wav-pair`.
-   - **Backend 2 — Live Headless macOS AudioUnit (`AudioToolbox` + `CFRunLoop`)**: Automated multi-knob, $2^K$ switch, 3D tone-stack, and cabinet grid sweeps via `MacOSAudioUnitBackend`.
+   - **Backend 1 — Universal Live Headless CLAP 1.2 Host (`Windows / Linux / macOS`, `v2.2`)**: Zero-dependency Pure-Rust CLAP host (`ClapHostBackend`, `list-claps`, `discover-clap`, `profile-synth-clap`, `profile-studio-fx-clap`) supporting unattended multi-knob sweeps, true stereo, multi-port sidechain, and sample-accurate MIDI / CLAP note events on all three OSes.
+   - **Backend 2 — Offline WAV-Pair / `.mid` / Hardware Re-Amp (`Windows / macOS / Linux`)**: Export the 15-second composite stimulus (`export-stimulus`) or `.mid` files (`export-synth-midi`), render through any VST3/AAX plugin in a DAW or re-amp through hardware, and calibrate via `profile-wav-pair`.
+   - **Backend 3 — Live Headless macOS AudioUnit (`AudioToolbox` + `CFRunLoop`)**: Automated multi-knob, $2^K$ switch, 3D tone-stack, and cabinet grid sweeps via `MacOSAudioUnitBackend`.
 3. **Reference DI Source:**
    - User-supplied `48 kHz` dry guitar DI `.wav` (normalized to `0.160` peak for passive single-coils or `0.280` for vintage humbuckers) OR built-in procedural clean-room guitar DI generator.
 4. **Target Deliverable:**

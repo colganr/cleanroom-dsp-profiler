@@ -20,8 +20,8 @@ Pull requests **must** stay 100% clean-room. Any PR containing the following wil
 
 We especially welcome PRs in these areas:
 
-1. **Cross-Platform Live Plugin Host Backends (`profiler/amp_profiler/backends/`):**
-   - Native VST3 / CLAP headless host driver (e.g., via `pedalboard`, `clap-host`, or a small C++/Rust bridge) for Windows, Linux, and macOS
+1. **Cross-Platform Live Plugin & Hardware Host Backends (`profiler/amp_profiler/backends/`):**
+   - Native VST3 headless host driver (complementing the built-in cross-platform CLAP 1.2 host `ClapHostBackend` and macOS `MacOSAudioUnitBackend`)
    - Live Hardware Re-Amping driver (automatic loopback latency measurement + level calibration over ASIO / CoreAudio / PipeWire)
 2. **New Nonlinear & Time-Variant DSP Topologies:**
    - Rotary Leslie horn/drum doppler crossovers, granular/phase-vocoder pitch & formant shifters, and multiband dynamic EQ

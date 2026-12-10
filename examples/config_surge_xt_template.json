@@ -3,12 +3,16 @@
   "category": "synthesizer",
   "sample_rate": 48000,
   "backend": {
-    "type": "macos_au",
+    "type": "clap_or_macos_au",
+    "clap_plugin_id": "org.surge-synth-team.surge-xt",
     "component_type": "aumu",
     "component_subtype": "SgXT",
     "component_manufacturer": "VmbA"
   },
-  "notes": "Surge XT uses bipolar modulation (`0.5` = neutral `0%` on `A Filter 1 FEG Mod Amount`) and a fixed 2-stage output DC-blocker HPF (~21 Hz), both automatically detected and factored by `cleanroom-profiler profile-synth-au`.",
+  "notes": "Works cross-platform via `cleanroom-profiler profile-synth-clap --config examples/config_surge_xt_template.json` (Windows/Linux/macOS CLAP 1.2) OR on macOS via `profile-synth-au`. Surge XT uses bipolar modulation (`0.5` = neutral `0%` on `A Filter 1 FEG Mod Amount`) and a fixed 2-stage output DC-blocker HPF (~21 Hz), both automatically detected and factored. `init_params` enables deterministic oscillator phase retrigger (`A Osc 1 Retrigger = 1.0`) for phase-locked waveform verification.",
+  "init_params": {
+    "A Osc 1 Retrigger": 1.0
+  },
   "synth_controls": {
     "pid_frame": null,
     "frame_name": "A Osc 1 Shape",
