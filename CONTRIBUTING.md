@@ -24,9 +24,8 @@ We especially welcome PRs in these areas:
    - Native VST3 / CLAP headless host driver (e.g., via `pedalboard`, `clap-host`, or a small C++/Rust bridge) for Windows, Linux, and macOS
    - Live Hardware Re-Amping driver (automatic loopback latency measurement + level calibration over ASIO / CoreAudio / PipeWire)
 2. **New Nonlinear & Time-Variant DSP Topologies:**
-   - Germanium / silicon fuzz circuits (input impedance loading + gating/starve sag)
-   - Optical / FET program-dependent compressor profiling (photocell memory & multi-stage release)
-   - BBD chorus / flanger FM depth profiling, multi-stage analog phasers, and algorithmic FDN reverbs
+   - Rotary Leslie horn/drum doppler crossovers, granular/phase-vocoder pitch & formant shifters, and multiband dynamic EQ
+   - Additional synthesizer paradigms (6-op DX7 arbitrary FM graphs, tonewheel organs, modal/Karplus-Strong physical modeling)
 3. **Solver & Performance Enhancements:**
    - Accelerated multi-threaded / GPU / Apple Accelerate ridge Cholesky solvers
    - Automated hyper-parameter sweeps for bloom knee / sag time-constant adaptation
@@ -43,7 +42,7 @@ Every PR touching DSP or profiling math must preserve these invariants:
 1. **Zero Heap Allocations & Zero Hot-Loop `libm` Calls (`dsp-core-rust`):** `process_sample()` and `process_block()` must perform zero heap allocations, zero locks, zero syscalls, and zero scalar `libm` calls (`tanhf`/`powf`/`expf`/`tanf`/`log10f`). Keep `DenormalGuard::new()` / `Drop::drop()` marked `#[inline(never)]`.
 2. **Exact Small-Signal Unit Slope:** Any nonlinear base saturator $\text{sat}_0(u)$ and zero-slope residual basis $\psi_k(u)$ must satisfy $\text{sat}_0'(0) = 1.0$ and $\psi_k'(0) = 0.0$ so small-signal linear frequency response ($H_{\text{pre}} \cdot H_{\text{post}}$) is never corrupted.
 3. **Zero Test-Set Leakage:** Calibration and verification audio segments must be strictly disjoint. Never report training-set correlation as a benchmark.
-4. **Bit-Exact Python ↔ Rust Parity:** Any change to feature generation (`amp_core`, `pedal_core`, `reservoir`, `cepstral_fir`) must update both Python and Rust implementations and pass `test_python_rust_parity.py` (`max abs diff < 1e-5`).
+4. **Bit-Exact Python ↔ Rust Parity:** Any change to feature generation or synth/FX evaluators (`amp_core`, `pedal_core`, `reservoir`, `cepstral_fir`, `envelope_filter`, `studio_fx`, `synth_core`) must update both Python and Rust implementations and pass `test_python_rust_parity.py`.
 
 ---
 

@@ -1,0 +1,32 @@
+{
+  "target_name": "Surge XT Classic VA / Wavetable Synth Template (Clean-Room Black-Box)",
+  "category": "synthesizer",
+  "sample_rate": 48000,
+  "backend": {
+    "type": "macos_au",
+    "component_type": "aumu",
+    "component_subtype": "SgXT",
+    "component_manufacturer": "VmbA"
+  },
+  "notes": "Surge XT uses bipolar modulation (`0.5` = neutral `0%` on `A Filter 1 FEG Mod Amount`) and a fixed 2-stage output DC-blocker HPF (~21 Hz), both automatically detected and factored by `cleanroom-profiler profile-synth-au`.",
+  "synth_controls": {
+    "pid_frame": null,
+    "frame_name": "A Osc 1 Shape",
+    "pid_cutoff": null,
+    "cutoff_name": "A Filter 1 Cutoff",
+    "pid_resonance": null,
+    "resonance_name": "A Filter 1 Resonance",
+    "pid_filter_drive": null,
+    "filter_drive_name": null,
+    "pid_filter_on": null,
+    "filter_on_name": "A Filter 1 Type",
+    "pid_filter_env_depth": null,
+    "filter_env_depth_name": "A Filter 1 FEG Mod Amount",
+    "pid_unison_voices": null,
+    "unison_voices_name": "A Osc 1 Unison Voices"
+  },
+  "capture": {
+    "n_frames": 5,
+    "n_harmonics": 64
+  }
+}

@@ -98,3 +98,27 @@ In many real analog BBD and digital delay plugins, the spacing between the first
 
 ### Parametric / Console EQ Profiling Protocol
 - Sweep each EQ band's `Gain` (`21` steps) and `Freq` (`11–21` steps) using settled **bipolar `±1e-4` impulses** (`capture_bipolar_ir`), convert to `FREQS_64` dB deltas (`ir_to_bode64`), and either fit analytic RBJ biquad `(fc, Q, gain_db)` parameters or fold directly via `synthesize_min_phase_ir`.
+
+---
+
+## 6. `v2.1` Studio Modulation, Algorithmic FDN Reverb, Program Dynamics, Magnetic Tape & Fuzz/Octave (`studio_fx.rs` + `studio_fx_profiler.py`)
+
+All six `v2.1` engines execute with zero allocations and zero scalar `libm` calls inside `process_sample()` / `process_block()`, expose bit-exact C ABI evaluators in `libcleanroom_dsp`, and export ready-to-compile Rust arrays via `export_studio_fx_rust_weights`.
+
+1. **True-Stereo Multi-Voice BBD Chorus, Ensemble & Flanger (`ChorusFlangerEngine` + `profile_chorus_flanger`):**
+   - Separate tap-`0` dry feedthrough via unit impulse, then send a dual-tone (`1000 Hz + 1020 Hz`, `Δf = 20 Hz` → `2400`-sample unambiguous range) stereo probe.
+   - Boxcar-notch `Δf` (`2400`-sample window), unwrap `φ_1(t)` to recover instantaneous delay modulation `δτ(t)` (giving `lfo_rate_hz`, `depth_samples`, `lfo_harm2`, and L-vs-R `stereo_phase_offset`), and use beat phase `angle(z_1 · conj(z_2))` for `base_delay_samples`.
+   - Automatically detects **free-running LFO plugins** (whose LFO phase is not reset by `AudioUnitReset`) and synchronizes initial LFO start phase `init_phase ∈ [0, 1)` during calibration and held-out verification (`cleanroom_eval_chorus_flanger_phased`).
+2. **Multi-Stage (`2..12`) Staggered Analog Phaser & Uni-Vibe (`PhaserEngine` + `profile_phaser`):**
+   - Probe with a 32-tone log-spaced comb (`110 Hz .. 6.2 kHz`), compute the sliding STFT transfer matrix `|H(t, f)|`, extract the first principal temporal component via SVD to lock `lfo_rate_hz` and `stereo_phase_offset`, then run fast C-ABI multi-stage (`2, 4, 6, 8, 12`) + octave-anchor search (remembering an $N$-stage allpass places notches away from $f_c$, e.g. $0.414 f_c$ and $2.414 f_c$ for `4`-stage!) and coordinate polish across `stage_stagger` and incandescent `bulb_skew`.
+3. **Modulated `8×8` Lossless Householder FDN Reverb (`ModulatedFdnReverbEngine` + `profile_fdn_reverb`):**
+   - Measure dry tap and early wet arrival geometry, compute 2-band (`< 650 Hz` / `> 3.2 kHz`) **Schroeder backward-integrated Energy Decay Curves** (`-4 .. -26 dB` linear regression) for `t60_low_s` and `t60_high_s`, demodulate complex I/Q tail deviation on a `1.2 kHz` steady carrier (avoiding `|z|` envelope rectification, which doubles `f_mod → 2 f_mod`!), scan `room_size` globally on the early-reflection window to avoid comb-filter local minima, and polish against hybrid waveform + log-EDC loss.
+4. **Program-Dependent Feed-Forward / Feedback Compressor & Lookahead Limiter (`ProgramDynamicsEngine` + `profile_program_dynamics`):**
+   - Measure `lookahead_samples` (`0..250`) and linear `makeup_db` with a `-60 dBFS` sub-threshold impulse.
+   - Concatenate a `3.2s` stereo suite probing the static `1 kHz` staircase, a **`45 ms` short burst** (`attack_ms`, `rel_fast_ms`), a **`1.0 s` sustained soak** (`rel_slow_ms`, `program_mem_weight` on the `350 ms` T4B/dual-cap memory), a `55 Hz` sidechain HPF tone (`sc_hpf_hz`), and an `L`-loud / `R`-quiet bleed tone (`stereo_link`), selecting between Feed-Forward and classic Feedback (`1176`/`LA-2A`) topologies via C-ABI residual comparison.
+5. **Analog Magnetic Tape Machine (`TapeMachineEngine` + `profile_tape_machine`):**
+   - Demodulate a `-28 dBFS` `2 kHz` carrier via unwrapped phase FFT to separate `wow_rate_hz` / `wow_depth_samples` (`0.15..3.8 Hz`) from `flutter_rate_hz` / `flutter_depth_samples` (`4..23 Hz`).
+   - Measure IPS `head_bump_hz` and `head_bump_db` using tones spaced `≥ 18 Hz` apart integrated over `±7.5 Hz` Bessel sideband windows (100% invariant to wow/flutter FM!).
+   - Exploit the Jiles–Atherton small-signal susceptibility identity (`small_signal_gain = hysteresis_c * output_gain`) when initializing RK2 hysteresis (`drive`, `hysteresis_c`, `hysteresis_k`, `alpha_fb`) and complementary `2.4 kHz` `hf_erasure_db`.
+6. **Bias-Starve Velcro Sputter Fuzz & Analog Octave-Up Rectifier (`FuzzRectifierEngine` + `profile_fuzz_rectifier`):**
+   - Probe with a steady-to-exponentially-decaying `220 Hz` sine to classify `octave_rect_mix` from the `440 Hz / 220 Hz` harmonic ratio, then fit pickup loading `input_lpf_hz`, zero-slope dead-zone `gate_threshold` (`u - thr * tanh(u / thr)`), collector `bias_shift` / `bias_tau_ms`, asymmetric ADAA rails (`rail_cp`, `rail_cn`), and `tone_lpf_hz` on calibration guitar DI containing long decay tails down to `-65 dBFS`.

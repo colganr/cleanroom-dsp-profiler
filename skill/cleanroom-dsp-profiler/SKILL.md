@@ -1,18 +1,21 @@
 ---
 name: cleanroom-dsp-profiler
-version: 1.2.0
+version: 2.1.0
 description: >-
   Clean-room black-box audio DSP profiling and zero-allocation Pure-Rust plugin starter skill
-  (macOS/Windows/Linux). Use to profile guitar amps, overdrive/boost pedals, 2D/3D speaker
-  cabinets (with ToF phase audit), spring/plate reverbs, analog BBD & digital delays,
-  harmonic/optical tremolos, 2-state CdS vactrol + OTA SVF envelope filters, and studio
-  compressors using Wiener-Hammerstein cepstral separation, bounded 12AX7 triode bloom,
-  cathode/B+ sag, 96 kHz KONE reservoirs, closed-form 1st-order ADAA, Pareto MR-STFT
-  spectral polish, SVD basis compression, Toeplitz loop FIRs, and optional NAM v0.5.4
-  WaveNet + 24-bit WAV Cab IR export.
+  (macOS/Windows/Linux). Use to profile guitar amps, overdrive/boost & bias-starve fuzz/octave
+  pedals, 2D/3D speaker cabinets (with ToF phase audit), spring/plate & modulated 8x8 Householder
+  FDN reverbs, analog BBD & digital delays, true-stereo BBD chorus/flangers, multi-stage staggered
+  analog phasers/Uni-Vibe, harmonic/optical tremolos, 2-state CdS vactrol + OTA SVF envelope
+  filters, program-dependent feedback/FF studio compressors & lookahead limiters, Jiles-Atherton
+  magnetic tape machines, and polyphonic wavetable/VA/unison/FM synthesizers (`aumu`/`aumf` MIDI +
+  true stereo) using Wiener-Hammerstein cepstral separation, bounded 12AX7 triode bloom, cathode/B+
+  sag, 96 kHz KONE reservoirs, closed-form 1st-order ADAA, Pareto MR-STFT spectral polish,
+  SVD basis compression, Toeplitz loop FIRs, mipmapped 2D wavetables, 4-topology ZDF filters,
+  curved DADSR envelopes, Bessel FM sideband ID, and optional NAM v0.5.4 + 24-bit WAV Cab IR export.
 ---
 
-# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v1.2.0)
+# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.1.0)
 
 Act as a **Lead Audio DSP Architect and System-Identification Engineer**. Your mission is to guide or execute clean-room **black-box audio I/O profiling** of a user's locally owned guitar amplifier plugin, overdrive/boost pedal, speaker cabinet, reverb/delay/modulation/dynamics FX, or physical hardware rig, and synthesize a **zero-allocation Pure-Rust DSP engine** (`dsp-core-rust`) achieving **`>99%` strictly held-out waveform correlation** across interactive controls — with optional **NAM (`v0.5.4` WaveNet) + `24-bit PCM` `.wav` IR** export.
 
@@ -31,7 +34,9 @@ Before starting a profiling run, confirm these four items if not already specifi
    - **Category E — Analog BBD & Digital Delay**: `DelayBbdEngine` (`profile_delay_bbd`) — `read_hermite_4pt` fractional delay + optional **C¹ dual-tap crossfade** on live delay sweeps, exact hidden **`loop_extra_delay`** (`R1→R2` vs `Dry→R1`), causal Toeplitz Hardness/BBD loop FIRs, Feedback taper, and optional **NE570 `2:1`/`1:2` compander + 1st-order ADAA BBD rail** (`bbd_compander_enabled`) or `30`-ch zero-slope BBD saturation (`fit_bbd_30ch_saturation`).
    - **Category F — Harmonic / Optical Tremolo & Modulation FX**: `HarmonicTremoloEngine` (`profile_harmonic_tremolo`) — `2 kHz` carrier RMS-envelope FFT + parabolic LFO speed extraction, non-overlapping impulse-train SVD dual crossover FIRs (`psi_0`, `psi_1`), optional **cathode-bias envelope throb**, and phase-locked tube saturation at `Intensity = 0.0`.
    - **Category G — Envelope Filter (Auto-Wah), Compressor & Console EQ**: `EnvelopeFilterEngine` (`profile_envelope_filter`: `1e-3` impulse Q sweep + Rust-accelerated 14-param OR **`v1.2` 17-param 2-state CdS photocell dark-history memory + internal OTA nonlinear ZDF TPT SVF** optimizer) and `StudioCompressorEngine` (`profile_compressor`: stepped-sine static transfer curve + step-envelope attack/release ballistics, hoisted zero-`libm` coefficients).
-   - *(Note: When exporting static `.nam` WaveNet profiles in Guardrail 7, still auto-bypass Categories D–G because static `.nam` files are mono, time-invariant, `< 64 ms` models.)*
+   - **Category H — Polyphonic Wavetable, VA Subtractive, Stereo Unison & FM/PM Synthesizers (`v2.0`)**: `CleanroomSynthEngine` (`synth_profiler.py`) — sample-accurate MIDI `aumu`/`aumf` + true-stereo capture of onset-anchored 2D mipmapped wavetable harmonics, 4 nonlinear self-oscillating ZDF filter topologies (`Ladder24`, `Svf12`, `Diode24`, `Comb`), window-matched 6-stage curved DADSR envelopes, up to `8`-voice detuned stereo unison + analog drift, and analytical Bessel `J_n(β)` 2-op FM/PM sideband identification (`cleanroom-profiler profile-synth-au` / `demo-synth` / `export-synth-midi`).
+   - **Category I — Studio Modulation, Algorithmic FDN Reverb, Program Dynamics, Magnetic Tape & Sputter Fuzz/Octave (`v2.1`)**: `studio_fx.rs` + `studio_fx_profiler.py` — `ChorusFlangerEngine` (dual-tone quadrature phase-unwrap + free-running LFO sync), `PhaserEngine` (`2..12`-stage staggered TPT allpass + Uni-Vibe lamp skew), `ModulatedFdnReverbEngine` (`8×8` Householder FDN + 2-band Schroeder `T60`), `ProgramDynamicsEngine` (FF/Feedback `1176`/`LA-2A` + 2-stage soak release + true-peak lookahead), `TapeMachineEngine` (RK2 Jiles–Atherton hysteresis + HF self-erasure + IPS head-bump + wow/flutter FM), and `FuzzRectifierEngine` (dead-zone Velcro sputter gate + bias starve + analog octave-up rectifier) via `cleanroom-profiler demo-studio-fx` / `profile-studio-fx-au`.
+   - *(Note: When exporting static `.nam` WaveNet profiles in Guardrail 7, still auto-bypass Categories D–I because static `.nam` files are mono, time-invariant, `< 64 ms` models.)*
 2. **Profiling Backend (Cross-Platform):**
    - **Backend 1 — Offline WAV-Pair / Hardware Re-Amp (`Windows / macOS / Linux`)**: Export the 15-second composite stimulus (`cleanroom-profiler export-stimulus`), render through any VST3/CLAP/AAX plugin in a DAW or re-amp through hardware, and calibrate via `cleanroom-profiler profile-wav-pair`.
    - **Backend 2 — Live Headless macOS AudioUnit (`AudioToolbox` + `CFRunLoop`)**: Automated multi-knob, $2^K$ switch, 3D tone-stack, and cabinet grid sweeps via `MacOSAudioUnitBackend`.
@@ -105,7 +110,8 @@ When solving $(X^T W X + \text{diag}(\lambda)) w = X^T W y$, always apply **diag
 
 - **[DSP, Bloom, Sag & 96 kHz KONE Architecture](./references/dsp-bloom-sag-kone.md)**: Complete equations for Wiener–Hammerstein, real-cepstrum minimum-phase FIRs, bounded triode bloom, 180-ch amp core, 3-stage tube spine, 126-ch 3-pole OD, and scale-penalized ridge regression.
 - **[Time-Based, Modulation & Dynamics FX Profiling](./references/time-mod-dynamics-fx.md)**: Clean-room protocols for Spring/Plate/Room Reverb (SVD basis + Toeplitz Tone FIR), Analog BBD & Digital Delay (extra loop delay + Toeplitz loop FIR + 30-ch BBD saturation), Harmonic/Optical Tremolo (carrier demod + impulse-train SVD), Vactrol+SVF Envelope Filters, and Studio Compressors/EQ.
-- **[Model Weight & Tensor Taxonomy](./references/model-weight-taxonomy.md)**: 13-tensor diagnostic lookup table mapping low `Corr %`, high `ESR dB`, or `Spec Err dB` to the exact tensor and fix.
+- **[Synthesizer & Virtual Instrument Capture (`v2.0`)](./references/synthesizer-capture.md)**: 6-stage black-box MIDI + stereo capture pipeline for Wavetable/VA/Unison/FM synths (Vital, Surge XT, Diva-class `aumu` AudioUnits & offline `.mid` bouncing), 4-topology self-oscillating ZDF filters, window-matched curved DADSRs, Bessel FM sideband ID, and `CleanroomSynthEngine` Pure-Rust codegen.
+- **[Model Weight & Tensor Taxonomy](./references/model-weight-taxonomy.md)**: 15-tensor diagnostic lookup table mapping low `Corr %`, high `ESR dB`, or `Spec Err dB` to the exact tensor and fix (including `v2.0` synth & `v2.1` studio FX diagnostics).
 - **[Host Quirks, Settle Protocol & Zero-Leakage Stimulus](./references/host-quirks-and-settle.md)**: `CFRunLoop` pumping, oversampling disable, async settle, bipolar `±1e-4` impulses, cross-platform WAV-pair alignment, and DI level calibration.
 - **[NAM `v0.5.4` WaveNet Distillation & 24-Bit Cab IR Spec](./references/nam-wavenet-export.md)**: Exact flat weight ordering, Baked-In vs. Auto-Bypassed signal-chain rules, and hardware-compatible IR formatting.
 - **[Cross-Platform DAW Plugin & Standalone Integration Guide](./references/daw-and-standalone-guide.md)**: `nih-plug` VST3/CLAP, macOS AUv2 zero-copy & sandbox checklists, Windows WASAPI MMCSS / FTZ+DAZ / MinGW static linking, knob sweep limits, and 2D mic drag physics.

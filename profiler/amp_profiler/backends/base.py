@@ -1,9 +1,10 @@
-"""Pluggable TargetBackend abstract base class for live plugins, offline WAV pairs, and hardware."""
+"""Pluggable TargetBackend abstract base class for live plugins, offline WAV pairs, MIDI synths, and hardware."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import math
 import numpy as np
 
 
@@ -16,10 +17,63 @@ class ParamInfo:
     default_value: float
 
 
+@dataclass(frozen=True)
+class MidiEvent:
+    """Sample-accurate MIDI 1.0 channel message scheduled relative to render start."""
+
+    sample_offset: int
+    status: int
+    data1: int
+    data2: int
+
+    @classmethod
+    def note_on(cls, sample_offset: int, note: int, velocity: int = 100, channel: int = 0) -> "MidiEvent":
+        return cls(
+            sample_offset=max(0, int(sample_offset)),
+            status=0x90 | (int(channel) & 0x0F),
+            data1=int(note) & 0x7F,
+            data2=max(1, min(127, int(velocity))),
+        )
+
+    @classmethod
+    def note_off(cls, sample_offset: int, note: int, velocity: int = 0, channel: int = 0) -> "MidiEvent":
+        return cls(
+            sample_offset=max(0, int(sample_offset)),
+            status=0x80 | (int(channel) & 0x0F),
+            data1=int(note) & 0x7F,
+            data2=int(velocity) & 0x7F,
+        )
+
+    @classmethod
+    def cc(cls, sample_offset: int, controller: int, value: int, channel: int = 0) -> "MidiEvent":
+        return cls(
+            sample_offset=max(0, int(sample_offset)),
+            status=0xB0 | (int(channel) & 0x0F),
+            data1=int(controller) & 0x7F,
+            data2=max(0, min(127, int(value))),
+        )
+
+    @classmethod
+    def pitch_bend(cls, sample_offset: int, value_14bit: int = 8192, channel: int = 0) -> "MidiEvent":
+        v = max(0, min(16383, int(value_14bit)))
+        return cls(
+            sample_offset=max(0, int(sample_offset)),
+            status=0xE0 | (int(channel) & 0x0F),
+            data1=v & 0x7F,
+            data2=(v >> 7) & 0x7F,
+        )
+
+    @classmethod
+    def all_notes_off(cls, sample_offset: int = 0, channel: int = 0) -> "MidiEvent":
+        return cls.cc(sample_offset, 123, 0, channel=channel)
+
+
 class TargetBackend(ABC):
-    """Abstract interface for any black-box audio target (AU, VST3, CLAP, WAV pair, hardware)."""
+    """Abstract interface for any black-box audio or MIDI target (AU, VST3, CLAP, WAV pair, hardware)."""
 
     sr: int = 48_000
+    bpm: float = 120.0
+    supports_midi: bool = False
 
     @abstractmethod
     def list_parameters(self) -> list[ParamInfo]:
@@ -33,12 +87,53 @@ class TargetBackend(ABC):
     def get_param(self, pid: int) -> float:
         """Reads current value of parameter `pid`."""
 
+    def set_tempo_bpm(self, bpm: float) -> None:
+        """Sets deterministic host transport tempo for tempo-synced LFOs, delays, and arpeggiators."""
+        self.bpm = float(max(20.0, min(300.0, bpm)))
+
     def settle(self, full: bool = False) -> None:
         """Flushes internal state and allows async background loaders/smoothers to settle."""
 
     @abstractmethod
     def render_mono(self, x_in: np.ndarray) -> np.ndarray:
         """Processes a mono float32 array and returns the mono float32 output of equal length."""
+
+    def render_stereo(
+        self,
+        x_l: np.ndarray,
+        x_r: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Processes independent stereo `(x_l, x_r)` float32 buffers and returns `(y_l, y_r)`.
+
+        Mono-only subclasses inherit a safe dual-mono fallback; stereo-capable backends
+        (macOS AudioUnit, stereo WAV pairs, synthetic stereo FX/synths) override this directly.
+        """
+        xl = np.ascontiguousarray(x_l, dtype=np.float32)
+        yl = self.render_mono(xl)
+        if x_r is None:
+            return yl, yl.copy()
+        xr = np.ascontiguousarray(x_r, dtype=np.float32)
+        if np.array_equal(xl, xr):
+            return yl, yl.copy()
+        yr = self.render_mono(xr)
+        return yl, yr
+
+    def render_midi_stereo(
+        self,
+        events: list[MidiEvent],
+        n_samples: int,
+        x_l: np.ndarray | None = None,
+        x_r: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Renders `n_samples` of stereo audio while injecting sample-accurate `MidiEvent`s.
+
+        Optional `(x_l, x_r)` supports MIDI-controlled FX (`aumf`) or synth audio inputs.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support MIDI instrument/effect rendering."
+        )
 
     def probe_onset_latency(self, impulse_amp: float = 1e-3) -> tuple[int, float]:
         """
@@ -68,3 +163,52 @@ class TargetBackend(ABC):
         causal_onset = int(np.argmax(np.abs(tail) > pk * 1e-3))
         peak_val = float(tail[int(np.argmax(np.abs(tail)))])
         return causal_onset, peak_val
+
+    def probe_stereo_matrix(
+        self,
+        impulse_amp: float = 1e-3,
+        ir_len: int = 1024,
+        onset: int = 0,
+    ) -> dict[str, np.ndarray | float | bool]:
+        """
+        Captures the exact 2x2 linear stereo transfer matrix `(h_ll, h_lr, h_rl, h_rr)` via
+        settled bipolar impulses injected independently on Left and Right channels.
+        """
+        pre_pad = 128
+        total = pre_pad + onset + ir_len + 128
+        zeros = np.zeros(total, dtype=np.float32)
+        imp_p = np.zeros(total, dtype=np.float32)
+        imp_n = np.zeros(total, dtype=np.float32)
+        imp_p[pre_pad] = impulse_amp
+        imp_n[pre_pad] = -impulse_amp
+        s0 = pre_pad + onset
+        s1 = s0 + ir_len
+
+        # Left-only excitation -> (h_ll, h_rl)
+        self.settle(full=False)
+        yll_p, yrl_p = self.render_stereo(imp_p, zeros)
+        self.settle(full=False)
+        yll_n, yrl_n = self.render_stereo(imp_n, zeros)
+        h_ll = (0.5 * (yll_p.astype(np.float64) - yll_n.astype(np.float64)) / impulse_amp)[s0:s1].astype(np.float32)
+        h_rl = (0.5 * (yrl_p.astype(np.float64) - yrl_n.astype(np.float64)) / impulse_amp)[s0:s1].astype(np.float32)
+
+        # Right-only excitation -> (h_lr, h_rr)
+        self.settle(full=False)
+        ylr_p, yrr_p = self.render_stereo(zeros, imp_p)
+        self.settle(full=False)
+        ylr_n, yrr_n = self.render_stereo(zeros, imp_n)
+        h_lr = (0.5 * (ylr_p.astype(np.float64) - ylr_n.astype(np.float64)) / impulse_amp)[s0:s1].astype(np.float32)
+        h_rr = (0.5 * (yrr_p.astype(np.float64) - yrr_n.astype(np.float64)) / impulse_amp)[s0:s1].astype(np.float32)
+
+        direct_rms = math.sqrt(0.5 * (float(np.mean(h_ll.astype(np.float64) ** 2)) + float(np.mean(h_rr.astype(np.float64) ** 2))) + 1e-18)
+        cross_rms = math.sqrt(0.5 * (float(np.mean(h_lr.astype(np.float64) ** 2)) + float(np.mean(h_rl.astype(np.float64) ** 2))) + 1e-18)
+        cross_talk_db = 20.0 * math.log10(cross_rms / direct_rms)
+
+        return {
+            "h_ll": h_ll,
+            "h_lr": h_lr,
+            "h_rl": h_rl,
+            "h_rr": h_rr,
+            "cross_talk_db": round(cross_talk_db, 2),
+            "is_stereo_coupled": bool(cross_talk_db > -50.0),
+        }

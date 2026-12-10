@@ -3,9 +3,9 @@
 [![CI](https://github.com/colganr/cleanroom-dsp-profiler/actions/workflows/ci.yml/badge.svg)](https://github.com/colganr/cleanroom-dsp-profiler/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A **clean-room, black-box audio DSP profiling toolkit, Pure-Rust starter engine, and portable AI coding-agent skill** for capturing **guitar amplifiers, overdrive/boost pedals, multi-microphone speaker cabinets, spring/plate reverbs, analog BBD & digital delays, harmonic/optical tremolos, Vactrol+SVF envelope filters, and soft-knee studio compressors** with **>99% held-out waveform correlation** across interactive knobs and switches.
+A **clean-room, black-box audio DSP profiling toolkit, Pure-Rust starter engine, and portable AI coding-agent skill** for capturing **guitar amplifiers, overdrive/boost & bias-starve fuzz/octave pedals, multi-microphone speaker cabinets, spring/plate & modulated `8×8` Householder FDN reverbs, analog BBD & digital delays, true-stereo BBD chorus/flangers, multi-stage staggered analog phasers/Uni-Vibe, harmonic/optical tremolos, Vactrol+SVF envelope filters, program-dependent feedback/FF studio compressors & lookahead limiters, Jiles–Atherton magnetic tape machines, and polyphonic wavetable/VA/FM synthesizers** with **>99% held-out waveform correlation** across interactive knobs, switches, and MIDI performance.
 
-Built to help audio DSP engineers and fellow AI-agent users skip months of trial and error on Wiener–Hammerstein separation, 12AX7 triode **bloom**, B+ power-supply **sag**, cathode-bypass dynamics, coupled `V1 → V2` interstage saturation, 96 kHz recurrent **KONE** reservoirs, closed-form **1st-order ADAA**, **coupled Pareto MR-STFT** spectral polish, **Speaker Cab Time-of-Flight (ToF)** phase alignment, low-rank SVD reverb/tremolo factorization, NE570 BBD delay companding & loop deconvolution, 2-state CdS Vactrol+OTA SVF optimization, scale-penalized ridge regression, and hardened zero-allocation, zero-`libm` Pure-Rust SIMD code (`#[inline(never)]` `x86_64` FTZ/DAZ + AVX2/SSE2/NEON).
+Built to help audio DSP engineers and fellow AI-agent users skip months of trial and error on Wiener–Hammerstein separation, 12AX7 triode **bloom**, B+ power-supply **sag**, cathode-bypass dynamics, coupled `V1 → V2` interstage saturation, 96 kHz recurrent **KONE** reservoirs, closed-form **1st-order ADAA**, **coupled Pareto MR-STFT** spectral polish, **Speaker Cab Time-of-Flight (ToF)** phase alignment, low-rank SVD reverb/tremolo factorization, NE570 BBD delay companding & loop deconvolution, 2-state CdS Vactrol+OTA SVF optimization, **true-stereo + MIDI (`aumu`/`aumf`) synthesizer capture** (mipmapped 2D wavetables, 4-topology self-oscillating ZDF filters, curved DADSR envelopes, stereo unison detune, and Bessel `J_n(β)` FM sideband ID), scale-penalized ridge regression, and hardened zero-allocation, zero-`libm` Pure-Rust SIMD code (`#[inline(never)]` `x86_64` FTZ/DAZ + AVX2/SSE2/NEON).
 
 ---
 
@@ -18,13 +18,15 @@ Static neural snapshots freeze every knob and toggle at one setting. Naive block
 ```mermaid
 flowchart TD
     X["Input x[n]"] --> PREFX
+    MIDI["MIDI Notes / Velocity / CC"] --> SYNTH["CleanroomSynthEngine (v2.0: 2D Mipmapped WT + Unison + 4-Topo ZDF + DADSR + FM)"]
 
-    subgraph PREFX["Pre-Amp Dynamics & Drive"]
+    subgraph PREFX["Pre-Amp Dynamics, Fuzz & Drive"]
         direction LR
-        EF["EnvelopeFilterEngine (Vactrol + TPT 2-Pole SVF)"]
-        CMP["StudioCompressorEngine (Soft-Knee Feed-Forward)"]
+        EF["EnvelopeFilterEngine (2-State CdS + OTA SVF)"]
+        CMP["ProgramDynamicsEngine (v2.1: FF/FB 1176/LA-2A + Soak + Lookahead)"]
+        FZ["FuzzRectifierEngine (v2.1: Sputter Gate + Octave Rect)"]
         OD["OverdriveEngine (126-Ch 3-Pole + 96 kHz KONE)"]
-        EF --> CMP --> OD
+        EF --> CMP --> FZ --> OD
     end
 
     PREFX --> AMP
@@ -38,13 +40,15 @@ flowchart TD
     end
 
     AMP --> POSTFX
+    SYNTH --> POSTFX
 
-    subgraph POSTFX["Post-Amp Time & Modulation FX"]
+    subgraph POSTFX["True-Stereo Modulation, Delay, Tape & Reverb FX"]
         direction LR
-        TREM["HarmonicTremoloEngine (128-tap Dual SVD Crossover + LFO)"]
-        DLY["DelayBbdEngine (Hermite + Loop FIR + 30-Ch BBD Sat)"]
-        REV["SpringReverbEngine (4-Basis SVD Decay + 64-tap Wet Tone)"]
-        TREM --> DLY --> REV
+        MOD["ChorusFlanger / Phaser / HarmonicTremolo (v2.1 Stereo)"]
+        DLY["DelayBbdEngine (Hermite + NE570 + Loop FIR)"]
+        TAPE["TapeMachineEngine (v2.1: Jiles-Atherton + Wow/Flutter)"]
+        REV["SpringReverb (SVD) / ModulatedFdnReverb (v2.1 8x8 FDN)"]
+        MOD --> DLY --> TAPE --> REV
     end
 
     POSTFX --> CAB["ScalableCabEngine (N-Slot 2D/3D i16+f32 Quantized IR Grid, 1024-tap SIMD)"]
@@ -69,7 +73,18 @@ flowchart TD
 - **Analog BBD & Digital Delay with NE570 Compander, C¹ Crossfade & Exact Loop Compensation (`delay_bbd.rs`):** Uses shared branchless `read_hermite_4pt` fractional interpolation with optional **C¹ raised-cosine dual-tap crossfades** on live delay-time automation (`delay_xfade_enabled`), exact hidden `loop_extra_delay` compensation, `64`-tap causal loop-darkening FIRs, optional **NE570 `2:1` compressor → 1st-order ADAA BBD rail → `1:2` expander** (`bbd_compander_enabled`), and `30`-channel zero-slope BBD saturation.
 - **Carrier-Demodulated Harmonic/Optical Tremolo (`harmonic_trem.rs`):** Extracts true LFO rates & modulation depths via fixed-phase sine carrier lock-in + FFT analysis, compresses dual-band crossover impulse trains into a `2`-basis `128`-tap SIMD stereo FIR (`dot_stereo_f32`), and supports optional **cathode-bias envelope throb** (`bias_throb_depth`) plus phase-locked `Intensity=0` tube coloration (`15`-ch zero-slope saturation).
 - **2-State CdS Vactrol + OTA Nonlinear TPT SVF Envelope Filters & Zero-`libm` Studio Compressors (`envelope_filter.rs`):** Supports both classic `14`-param and **`v1.2` `17`-param 2-state CdS photocell dark-history memory + internal OTA nonlinear ZDF TPT SVF** optimization (`use_cds_vactrol_v2=True`, Rust FFI `cleanroom_eval_envelope_filter_v2`), plus hoisted zero-`libm` soft-knee compressor ballistics (`StudioCompressorEngine`).
+- **True-Stereo Modulation, Algorithmic FDN Reverb, Program-Dependent Optical/FET Dynamics, Magnetic Tape & Sputter Fuzz/Octave Suite (`studio_fx.rs`, `studio_fx_profiler.py`, `v2.1`):**
+  - **`ChorusFlangerEngine` (`profile_chorus_flanger`):** Multi-voice (`1..4`) true-stereo BBD/tape chorus, quadrature ensemble & bipolar flanger identified via tap-0 dry separation + dual-tone (`1000 / 1020 Hz`) quadrature phase-unwrap demodulation + automatic free-running LFO clock sync.
+  - **`PhaserEngine` (`profile_phaser`):** `2..12`-stage staggered TPT allpass analog phaser & asymmetric incandescent-lamp Uni-Vibe (`stage_stagger`, `bulb_skew`, internal OTA `fast_tanh`).
+  - **`ModulatedFdnReverbEngine` (`profile_fdn_reverb`):** Pre-delay + 4-stage stereo allpass input diffusion + lossless `8×8` Householder FDN with exact 2-band Schroeder `T60_low / T60_high` shelves and quadrature LFO tail modulation.
+  - **`ProgramDynamicsEngine` (`profile_program_dynamics`):** Feed-forward OR classic feedback (`1176` / `LA-2A` / Vari-Mu) compressor & true-peak lookahead limiter (`0..250` samples) with 2-stage program-dependent soak release memory (`45 ms` burst vs. `1.0 s` soak), sidechain HPF, stereo link, parallel mix, and ADAA transformer saturation.
+  - **`TapeMachineEngine` (`profile_tape_machine`):** RK2 dynamic Jiles–Atherton magnetic hysteresis core, complementary `2.4 kHz` high-frequency self-erasure, IPS head-bump ZDF resonator, and Hermite wow/flutter transport FM.
+  - **`FuzzRectifierEngine` (`profile_fuzz_rectifier`):** Guitar-pickup impedance LPF, smooth zero-slope dead-zone Velcro sputter gate (`u - thr * tanh(u / thr)`), dynamic collector bias starve, analog octave-up full-wave rectifier blend, and asymmetric 1st-order ADAA.
 - **Bit-Exact Python ↔ Rust Parity + 50–100× Rust FFI Acceleration:** The Python profiler automatically loads the compiled Pure-Rust `cdylib` (`libcleanroom_dsp`) when present, guaranteeing exact feature parity with runtime audio playback (and falling back to pure NumPy when `rustc` isn't installed).
+
+#### Polyphonic Synthesizers & Virtual Instruments (`v2.0`)
+- **True-Stereo ($2\times 2$) & Sample-Accurate MIDI (`aumu` / `aumf`) Backend (`base.py`, `macos_au.py`, `wav_pair.py`):** Supports live macOS `AudioUnit` instrument hosting (`MusicDeviceMIDIEvent`, deterministic `HostCallbackInfo` BPM/beat clock, `list-aus`), true independent L/R stereo WAV I/O, $2\times 2$ stereo impulse matrix probes (`probe_stereo_matrix`), and zero-dependency Standard MIDI File (`.mid`) export (`export-synth-midi`) for cross-platform DAW synth bouncing.
+- **Pitch-Synchronous 2D Mipmapped Wavetable, Stereo Unison & Nonlinear Self-Oscillating ZDF Filters (`synth_core.rs`, `synth_profiler.py`):** Captures onset-anchored complex Fourier harmonic tensors `(wt_cos, wt_sin)` with zero non-integer period leakage, classifies and solves **4 nonlinear self-oscillating ZDF filter topologies** (`Ladder24`, `Svf12`, `Diode24`, `Comb`) + keytracking + filter DADSR via Rust FFI (`cleanroom_eval_zdf_filter`), extracts window-matched **6-stage curved DADSR envelopes** (`cleanroom_eval_dadsr_curve`), resolves up to `8`-voice stereo detuned unison + analog drift, and identifies 2-operator FM/PM (`ratio`, `beta0`, `beta_env`, `feedback`) via analytical **Bessel `J_n(β)` sideband matching**.
 
 ---
 
@@ -77,13 +92,13 @@ flowchart TD
 
 | Component | Location | Description |
 | :--- | :--- | :--- |
-| **Portable AI Agent Skill** | `skill/cleanroom-dsp-profiler/` | Ready-to-load `SKILL.md` (`v1.2.0`) + **6 technical reference manuals** (including Time-Based/Mod/Dynamics FX and hardened Windows/CLAP/Linux DAW integration) compatible with **Antigravity, Claude Code, Codex, and Cursor** so your AI coding agent follows every guardrail automatically. |
-| **End-to-End Profiling Workflow** | `WORKFLOW.md` | Complete 7-stage engineering playbook from parameter discovery & host settling to Rust codegen, Pareto MR-STFT polish, Cab ToF audit, held-out null testing, DAW wrapping, and NAM export. |
-| **Cross-Platform Python Profiler** | `profiler/amp_profiler/` | Lightweight **NumPy-only** profiling engine (no PyTorch/SciPy required) covering **Amps, Overdrives, 2D/3D Cabs (with ToF phase audit), Spring/Plate Reverbs (SVD + Min-Phase/Causal Tone), Analog BBD & Digital Delays, Harmonic/Optical Tremolo, 2-State CdS Vactrol+OTA SVF Envelope Filters, and Studio Compressors** via the unified `cleanroom-profiler` CLI (`demo`, `demo-fx`, `discover`, `export-stimulus`, `profile-wav-pair`). |
-| **Dual Target Backends** | `profiler/amp_profiler/backends/` | (1) **Cross-Platform Offline WAV-Pair / Hardware Re-Amp** (`Windows / macOS / Linux` — profile any VST3/CLAP/AAX rendered in any DAW or any physical amp/pedal); (2) **Live Headless macOS AudioUnit** (`AudioToolbox` + `CFRunLoop`); plus a clean `TargetBackend` ABC for community PRs. |
-| **Clean-Room Pure-Rust DSP Crate** | `dsp-core-rust/` | Zero-allocation, zero-`libm` `rlib` + `cdylib` crate (`v1.2.0`): `#[inline(never)]` `DenormalGuard` (FTZ/DAZ), `fast_tanh` / `fast_powf_pos` / `fast_exp` / `fast_log2_pos` / `fast_tan_svf`, closed-form **1st-order ADAA**, `read_hermite_4pt`, runtime-dispatched `AVX2+FMA` / `SSE2` / `NEON` SIMD dot products, `cepstral_fir`, `amp_core`, `pedal_core`, `cab_grid`, `spring_reverb`, `delay_bbd`, `harmonic_trem`, `envelope_filter`, `nam_capture`, and C ABI FFI. |
+| **Portable AI Agent Skill** | `skill/cleanroom-dsp-profiler/` | Ready-to-load `SKILL.md` (`v2.1.0`) + **7 technical reference manuals** (including Time-Based/Mod/Dynamics/Tape/Fuzz FX, **Synthesizer Capture**, and hardened Windows/CLAP/Linux DAW integration) compatible with **Antigravity, Claude Code, Codex, and Cursor** so your AI coding agent follows every guardrail automatically. |
+| **End-to-End Profiling Workflow** | `WORKFLOW.md` | Complete 7-stage engineering playbook from parameter discovery & host settling to Rust codegen, Pareto MR-STFT polish, Cab ToF audit, studio FX & synth capture, held-out null testing, DAW wrapping, and NAM export. |
+| **Cross-Platform Python Profiler** | `profiler/amp_profiler/` | Lightweight **NumPy-only** profiling engine (no PyTorch/SciPy required) covering **Amps, Overdrives, Bias-Starve Fuzz/Octave, 2D/3D Cabs (with ToF phase audit), Spring/Plate & Modulated `8×8` FDN Reverbs, Analog BBD & Digital Delays, Stereo Chorus/Flanger, Multi-Stage Phasers/Uni-Vibe, Harmonic/Optical Tremolo, 2-State CdS Vactrol+OTA SVF Envelope Filters, Program-Dependent Feedback/FF Compressors & Lookahead Limiters, Jiles–Atherton Tape Machines, and Polyphonic Wavetable/VA/Unison/FM Synthesizers** via `cleanroom-profiler` (`list-aus`, `discover`, `demo`, `demo-fx`, `demo-studio-fx`, `demo-synth`, `export-stimulus`, `export-synth-midi`, `profile-wav-pair`, `profile-studio-fx-au`, `profile-synth-au`). |
+| **Dual Target Backends** | `profiler/amp_profiler/backends/` | (1) **Cross-Platform Offline Stereo WAV-Pair / `.mid` / Hardware Re-Amp** (`Windows / macOS / Linux`); (2) **Live Headless macOS AudioUnit (`aufx`, `aumf`, `aumu`)** with true stereo, `AudioUnitScheduleParameters` event flushing, & sample-accurate `MusicDeviceMIDIEvent` + BPM clock; plus a clean `TargetBackend` ABC for community PRs. |
+| **Clean-Room Pure-Rust DSP Crate** | `dsp-core-rust/` | Zero-allocation, zero-`libm` `rlib` + `cdylib` crate (`v2.1.0`): `#[inline(never)]` `DenormalGuard` (FTZ/DAZ), `fast_tanh` / `fast_powf_pos` / `fast_exp` / `fast_exp2` / `fast_log2_pos` / `fast_tan_svf` / `fast_sin_2pi` / `fast_cos_2pi`, closed-form **1st-order ADAA**, `read_hermite_4pt`, runtime-dispatched `AVX2+FMA` / `SSE2` / `NEON` SIMD dot products, `cepstral_fir`, `amp_core`, `pedal_core`, `cab_grid`, `spring_reverb`, `delay_bbd`, `harmonic_trem`, `envelope_filter`, **`studio_fx` (Chorus/Flanger, Phaser, Modulated FDN Reverb, Program Dynamics, Jiles–Atherton Tape, Fuzz/Octave)**, **`synth_core` (`CleanroomSynthEngine`)**, `nam_capture`, and C ABI FFI. |
 | **NAM `v0.5.4` & 24-Bit Cab IR Exporter** | `profiler/amp_profiler/nam_export.py` | Clean-room WaveNet distiller (`standard` / `feather` / `nano`) matching NeuralAmpModelerCore's exact flat weight layout, plus `2048`-sample `48 kHz` `24-bit PCM` `.wav` IR writer. |
-| **Synthetic Reference Demo & Test Suite** | `examples/` & `profiler/tests/` | Built-in copyright-free procedural guitar DI generator + **7 synthetic clean-room targets** (Tube Amp, Overdrive Pedal, Spring Reverb, Analog BBD Delay, Harmonic Tremolo, Classic & 2-State CdS Vactrol+OTA SVF Envelope Filter, and Soft-Knee Studio Compressor), verified by `12` Rust unit tests and `18` Python parity, MR-STFT, Cab ToF & accuracy tests in CI. |
+| **Synthetic Reference Demo & Test Suite** | `examples/` & `profiler/tests/` | Built-in copyright-free procedural guitar DI + MIDI suites + **16 synthetic clean-room targets** across Amps, Pedals, Fuzz/Octave, Reverbs, Delays, Chorus/Flanger, Phaser, Tremolo, Envelope Filter, Program Dynamics, Magnetic Tape, and Polyphonic Synthesizers, verified by `16` Rust unit tests and `32` Python parity, MR-STFT, Cab ToF & held-out accuracy tests in CI. |
 | **Privacy & Clean-Room Audit Gate** | `scripts/audit_public_release.py` | Automated scanner run locally and in GitHub Actions CI to prevent accidental PII, hardcoded OS paths, secrets, or proprietary assets from entering commits or PRs. |
 
 ---
@@ -98,7 +113,7 @@ To keep this project strictly clean-room, legally sound, and focused on core DSP
 - **No turnkey DAW plugin installers, GUI frameworks, DRM/licensing, encrypted weight vaults, or cloud update backends** — `dsp-core-rust` provides the compiled audio engine + C ABI + engineering guide (`skill/cleanroom-dsp-profiler/references/daw-and-standalone-guide.md`) for integrating into `nih-plug` (VST3/CLAP), AUv2, or `cpal` standalone apps.
 - **No copyrighted guitar DI audio stems** — includes a procedural multi-harmonic guitar DI generator for demos/CI; drop in your own `48 kHz` dry guitar `.wav` for musical profiling.
 - **No native live VST3/CLAP headless host driver yet** — use the **Cross-Platform Offline WAV-Pair backend** on Windows/Linux/macOS today, or the native macOS AudioUnit backend on macOS. *(Native VST3/CLAP host backends are our #1 welcome PR contribution!)*
-- **No pitch-shifters, algorithmic FDN reverbs, BBD chorus FM-depth profilers, or polyphonic synth profilers** — reverb profiling uses low-rank SVD convolution (`SpringReverbEngine`), delays use parametric Hermite + BBD loop FIR/saturation (`DelayBbdEngine`), and modulation covers dual-band LFO crossover tremolos (`HarmonicTremoloEngine`) + Vactrol/SVF envelope filters (`EnvelopeFilterEngine`). *(BBD chorus/flanger FM depth, multi-stage phasers, and algorithmic FDN reverbs are welcome PR additions!)*
+- **No pitch/formant shifters, multiband dynamic EQ, or 6-operator arbitrary FM routing graphs yet** — time, modulation, dynamics, tape, fuzz, and synthesizer capture now cover SVD + modulated `8×8` Householder FDN reverbs, Hermite/BBD delays, true-stereo BBD chorus/flanger, `2..12`-stage staggered phasers/Uni-Vibe, harmonic/optical tremolos, 2-state CdS Vactrol+SVF envelope filters, feed-forward & feedback program-dependent compressors/limiters, Jiles–Atherton tape machines, bias-starve sputter fuzz + octave rectifiers, and wavetable/VA/unison/2-op FM synthesizers. *(Granular/phase-vocoder pitch shifters, multiband dynamic EQ, rotary Leslie horn/drum doppler fields, and 6-op DX7 FM graphs are welcome PR additions!)*
 
 ---
 
@@ -108,14 +123,14 @@ To keep this project strictly clean-room, legally sound, and focused on core DSP
 - **Python `>= 3.10`** (`numpy` installed automatically; zero PyTorch/SciPy dependency)
 - **Rust stable toolchain** *(optional but recommended for 50–100× faster feature extraction and compiling your own plugins)*
 
-### 1. Run the Built-In Clean-Room Synthetic Demos (All 7 Targets)
+### 1. Run the Built-In Clean-Room Synthetic Demos (All 16 Targets)
 
 ```bash
 git clone https://github.com/colganr/cleanroom-dsp-profiler.git
 cd cleanroom-dsp-profiler
 
 # Option A: One-command build & full demo suite (macOS / Linux)
-# Builds libcleanroom_dsp, creates .venv, runs Amp+OD demo + all 5 FX demos
+# Builds libcleanroom_dsp, creates .venv, runs Amp+OD + 5 FX + 3 Synth + 6 v2.1 Studio FX demos
 ./examples/run_synthetic_demo.sh
 
 # Option B: Cross-platform manual commands (Windows PowerShell / macOS / Linux)
@@ -125,9 +140,11 @@ python3 -m venv .venv
 python -m pip install -e ./profiler
 cleanroom-profiler demo --out-dir captures/demo
 cleanroom-profiler demo-fx
+cleanroom-profiler demo-synth --out-dir captures/demo_synth
+cleanroom-profiler demo-studio-fx --out-dir captures/demo_studio_fx
 ```
 
-This builds the Pure-Rust DSP `cdylib`, profiles all **7 built-in clean-room synthetic targets** on strictly held-out evaluation audio, exports ready-to-compile Rust weights + a `.nam` file for the synthetic Tube Amp, and prints the null-test scorecard:
+This builds the Pure-Rust DSP `cdylib`, profiles all **16 built-in clean-room synthetic targets** on strictly held-out evaluation audio/MIDI, exports ready-to-compile Rust weights + a `.nam` file for the synthetic Tube Amp, and prints the null-test scorecards:
 
 | Built-In Synthetic Target | CLI Command | Verified Clean-Room Benchmark |
 | :--- | :--- | :--- |
@@ -138,6 +155,15 @@ This builds the Pure-Rust DSP `cdylib`, profiles all **7 built-in clean-room syn
 | **Analog BBD Delay (Loop FIR + 30-Ch Sat)** | `cleanroom-profiler demo-fx` | Exact **`24`**-sample extra delay / **`100.00%`** loop & sat |
 | **Vactrol + TPT SVF Envelope Filter (14-Param)** | `cleanroom-profiler demo-fx` | **`99.69%`** 3-corner mean waveform corr |
 | **Soft-Knee Studio Compressor** | `cleanroom-profiler demo-fx` | `-20.05 dB` thresh (`-20.0`), `4.0:1` ratio, `6.07 dB` knee (`6.0`) |
+| **Wavetable/VA Synth (Ladder24 + Curved DADSR)** | `cleanroom-profiler demo-synth` | **`99.80%`** held-out poly corr / **`-23.99 dB`** ESR / **`0.40 dB`** Spec Err |
+| **4-Voice Stereo Unison Synth** | `cleanroom-profiler demo-synth` | **`99.64%`** held-out poly corr / **`-21.43 dB`** ESR / **`-0.10 dB`** ΔWidth |
+| **2-Operator FM / PM Synth (Bessel `J_n(β)`)** | `cleanroom-profiler demo-synth` | **`99.96%`** held-out poly corr / **`-31.28 dB`** ESR / **`0.37 dB`** MR-STFT |
+| **True-Stereo BBD Chorus / Flanger (`v2.1`)** | `cleanroom-profiler demo-studio-fx` | **`99.98%`** held-out stereo corr / **`-34.11 dB`** ESR / **`0.62 dB`** MR-STFT |
+| **Multi-Stage Staggered Analog Phaser (`v2.1`)** | `cleanroom-profiler demo-studio-fx` | **`99.99%`** held-out stereo corr / **`-38.15 dB`** ESR / **`0.14 dB`** MR-STFT |
+| **Modulated `8×8` Householder FDN Reverb (`v2.1`)** | `cleanroom-profiler demo-studio-fx` | **`99.93%`** held-out stereo corr / **`-28.47 dB`** ESR / **`1.31 dB`** MR-STFT |
+| **Program-Dependent Feedback/FF Dynamics (`v2.1`)** | `cleanroom-profiler demo-studio-fx` | **`99.99%`** held-out stereo corr / **`-37.66 dB`** ESR / **`0.17 dB`** MR-STFT |
+| **Jiles–Atherton Magnetic Tape + Wow/Flutter (`v2.1`)** | `cleanroom-profiler demo-studio-fx` | **`99.96%`** held-out stereo corr / **`-28.34 dB`** ESR / **`0.14 dB`** MR-STFT |
+| **Bias-Starve Sputter Fuzz & Octave Rectifier (`v2.1`)** | `cleanroom-profiler demo-studio-fx` | **`99.995%`** held-out corr / **`-39.74 dB`** ESR / **`0.23 dB`** MR-STFT |
 
 ### 2. Profile Any Plugin or Hardware Rig Cross-Platform (Windows / macOS / Linux)
 
@@ -157,14 +183,40 @@ cleanroom-profiler profile-wav-pair \
   --export-nam
 ```
 
-### 3. Live Headless Parameter Sweep (macOS AudioUnit)
+### 3. Live Headless Parameter Sweep, Studio FX & Synthesizer Capture (macOS AudioUnit)
 
 ```bash
-# Discover parameter IDs, min/max/defaults, and exact sample onset latency
+# List installed AudioUnits (`aumu` synths, `aumf` MIDI FX, `aufx` audio FX) with exact FourCCs
+cleanroom-profiler list-aus --type aumu
+
+# Discover FX parameter IDs & exact onset latency
 cleanroom-profiler discover --type aufx --subtype XXXX --mfg YYYY --probe-impulse
+
+# Discover Synth AudioUnit parameters & verify stereo MIDI playback (e.g., Vital or Surge XT)
+cleanroom-profiler discover --type aumu --subtype SgXT --mfg VmbA --probe-midi-note 60
+
+# Capture a live macOS `aumu` synthesizer (e.g., Surge XT, Vital, Diva) into Pure-Rust weights
+cleanroom-profiler profile-synth-au --config examples/config_surge_xt_template.json --out-dir captures/surge_xt_patch
+cleanroom-profiler profile-synth-au --config examples/config_vital_template.json --out-dir captures/vital_patch
+
+# Capture a live macOS `aufx` Studio FX AudioUnit (e.g., Tape, Chorus/Flanger, Phaser, FDN Reverb, Dynamics, Fuzz)
+cleanroom-profiler profile-studio-fx-au --subtype SFXT --mfg VmbA --fx-type tape_machine --auto-onset --out-dir captures/tape_fx
+
+# Or export calibration + held-out `.mid` files for cross-platform VST3/CLAP synth bouncing in any DAW
+cleanroom-profiler export-synth-midi --out-dir captures/synth_midi --bpm 120
 ```
 
-Then copy `examples/config_amp_template.json`, `examples/config_pedal_template.json`, or `examples/config_cab_template.json`, fill in your discovered PIDs, and follow [`WORKFLOW.md`](WORKFLOW.md) (plus [`skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md`](skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md) for reverbs, delays, tremolo, envelope filters, and compressors).
+Then copy `examples/config_amp_template.json`, `examples/config_pedal_template.json`, `examples/config_cab_template.json`, `examples/config_surge_xt_template.json`, or `examples/config_vital_template.json`, fill in your discovered PIDs or parameter names, and follow [`WORKFLOW.md`](WORKFLOW.md) (plus [`skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md`](skill/cleanroom-dsp-profiler/references/time-mod-dynamics-fx.md) and [`skill/cleanroom-dsp-profiler/references/synthesizer-capture.md`](skill/cleanroom-dsp-profiler/references/synthesizer-capture.md)).
+
+#### Verified Real-World Third-Party AudioUnit Benchmarks (Strictly Held-Out, Clean-Room Black-Box I/O)
+
+| Live Open-Source C++ AudioUnit Target | CLI Command | Held-Out Corr % | Raw / Scaled ESR | Spec Err / MR-STFT |
+| :--- | :--- | :---: | :---: | :---: |
+| **Surge XT (`aumu/SgXT/VmbA`) Polyphonic Synth** | `profile-synth-au --config examples/config_surge_xt_template.json` | **`99.69%`** | `-22.10 / -22.11 dB` | `0.21 / 0.94 dB` |
+| **Surge XT Effects (`aufx/SFXT/VmbA`) ChowTape** | `profile-studio-fx-au --fx-type tape_machine --auto-onset` | **`99.79%`** | `-22.01 / -23.77 dB` | `0.38 / 0.71 dB` |
+| **Surge XT Effects (`aufx/SFXT/VmbA`) Stereo Flanger** | `profile-studio-fx-au --fx-type chorus_flanger` | **`98.39%`** | `-14.94 / -14.96 dB` | `1.15 / 1.84 dB` |
+
+*(No third-party plugin binaries, presets, or captured weights are distributed in this repository — install any AudioUnit/VST3/CLAP you own locally and run the commands above to verify.)*
 
 ---
 
@@ -178,7 +230,9 @@ Drop `skill/cleanroom-dsp-profiler/` into your AI coding agent's skills director
 Example prompts once installed:
 > *"Use the `cleanroom-dsp-profiler` skill to help me profile my guitar amp capture in `captures/wet_15s.wav`, export Pure-Rust weights into `dsp-core-rust`, and verify held-out waveform correlation and spectral error."*
 >
-> *"Use the `cleanroom-dsp-profiler` skill (`references/time-mod-dynamics-fx.md`) to profile my spring reverb and analog BBD delay AudioUnits, fit the 4-basis SVD decay + BBD loop FIR/saturation, and wire them into `SpringReverbEngine` and `DelayBbdEngine`."*
+> *"Use the `cleanroom-dsp-profiler` skill (`references/time-mod-dynamics-fx.md`) to profile my tape machine, stereo chorus/phaser, and modulated FDN reverb AudioUnits into Pure-Rust `studio_fx` weights."*
+>
+> *"Use the `cleanroom-dsp-profiler` skill (`references/synthesizer-capture.md`) to profile my `aumu` wavetable/VA synthesizer AudioUnit with 4-topology ZDF filter ID and curved DADSR envelopes, and verify held-out polyphonic chord accuracy."*
 
 ---
 
@@ -192,4 +246,4 @@ Users are solely responsible for complying with all applicable laws, intellectua
 
 ## Contributing & Pull Requests
 
-Pull requests are warmly welcomed! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for dev setup, invariants, and high-priority contribution ideas (including native live VST3/CLAP host backends, germanium/silicon fuzz circuits, BBD chorus/flanger FM depth, multi-stage phasers, algorithmic FDN reverbs, optical/FET program-dependent compressors, and SIMD/solver optimizations).
+Pull requests are warmly welcomed! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for dev setup, invariants, and high-priority contribution ideas (including native live VST3/CLAP host backends, rotary Leslie horn/drum doppler models, granular/phase-vocoder pitch shifters, multiband dynamic EQ, 6-op arbitrary FM graphs, and SIMD/solver optimizations).
