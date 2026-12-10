@@ -37,6 +37,7 @@ pub mod pedal_core;
 pub mod reservoir;
 pub mod simd_ops;
 pub mod spring_reverb;
+pub mod synth_core;
 
 use amp_core::{
     eval_amp_core_sample, eval_amp_features_sample, AmpCoreConfig, AmpCoreState, AMP_CHANNELS,
@@ -529,6 +530,202 @@ pub unsafe extern "C" fn cleanroom_eval_envelope_filter_v2(
     0
 }
 
+/// Evaluates a 6-stage `CurvedDadsr` envelope over `n` samples with a single note-on/note-off gate.
+///
+/// `params_9`: `[delay_s, attack_s, hold_s, decay_s, sustain, release_s, attack_curve, decay_curve, release_curve]`.
+///
+/// # Safety
+/// - `params_9` must point to `9` readable `f32` values.
+/// - `env_out` must point to `n` writable `f32` values.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_dadsr_curve(
+    n: usize,
+    sr: f32,
+    note_on_idx: usize,
+    note_off_idx: usize,
+    params_9: *const f32,
+    env_out: *mut f32,
+) -> i32 {
+    if params_9.is_null() || env_out.is_null() || n == 0 {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let p = slice::from_raw_parts(params_9, 9);
+    let out = slice::from_raw_parts_mut(env_out, n);
+    let cfg = synth_core::CurvedDadsrParams {
+        delay_s: p[0],
+        attack_s: p[1],
+        hold_s: p[2],
+        decay_s: p[3],
+        sustain: p[4],
+        release_s: p[5],
+        attack_curve: p[6],
+        decay_curve: p[7],
+        release_curve: p[8],
+    };
+    let mut env = synth_core::CurvedDadsr::default();
+    for (i, slot) in out.iter_mut().enumerate() {
+        if i == note_on_idx {
+            env.note_on(&cfg, false);
+        }
+        if i == note_off_idx {
+            env.note_off(&cfg);
+        }
+        *slot = env.process_sample(&cfg, sr);
+    }
+    0
+}
+
+/// Evaluates any of the 4 nonlinear ZDF synth filter topologies over `n` samples.
+///
+/// `params_6`: `[topology (0..3), drive, stage_sat, bass_comp, svf_morph, output_trim]`.
+///
+/// # Safety
+/// - `x_in`, `fc_hz_in`, and `y_out` must each point to `n` `f32` values.
+/// - `params_6` must point to `6` readable `f32` values.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_zdf_filter(
+    x_in: *const f32,
+    fc_hz_in: *const f32,
+    n: usize,
+    sr: f32,
+    res_01: f32,
+    params_6: *const f32,
+    y_out: *mut f32,
+) -> i32 {
+    if x_in.is_null() || fc_hz_in.is_null() || params_6.is_null() || y_out.is_null() || n == 0 {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xs = slice::from_raw_parts(x_in, n);
+    let fcs = slice::from_raw_parts(fc_hz_in, n);
+    let p = slice::from_raw_parts(params_6, 6);
+    let ys = slice::from_raw_parts_mut(y_out, n);
+
+    let cfg = synth_core::SynthFilterParams {
+        topology: synth_core::SynthFilterTopology::from_u32(p[0].max(0.0) as u32),
+        drive: p[1],
+        stage_sat: p[2],
+        bass_comp: p[3],
+        svf_morph: p[4],
+        output_trim: p[5],
+    };
+    let mut flt = synth_core::SynthZdfFilter::new();
+    for i in 0..n {
+        ys[i] = flt.process_sample(xs[i], fcs[i], res_01, sr, &cfg);
+    }
+    0
+}
+
+/// Renders a sample-accurate polyphonic stereo MIDI sequence through `CleanroomSynthEngine`.
+///
+/// # Safety
+/// - `params_60` must point to `60` readable `f32` values.
+/// - If `wt_n_frames > 0 && wt_n_harmonics > 0`, `wt_cos_flat` and `wt_sin_flat` must point to
+///   `wt_n_frames * wt_n_harmonics` readable `f32` values.
+/// - If `n_events > 0`, `ev_offsets` (`u32`), `ev_status`, `ev_d1`, `ev_d2` (`u8`) must each point
+///   to `n_events` readable entries sorted by `ev_offsets`.
+/// - `voicing_fir_l` and `voicing_fir_r` are optional (nullable); if non-null, each points to `64` `f32`s.
+/// - `out_l` and `out_r` must point to `n_samples` writable `f32` values.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn cleanroom_render_synth_midi(
+    n_samples: usize,
+    sr: f32,
+    params_60: *const f32,
+    wt_n_frames: usize,
+    wt_n_harmonics: usize,
+    wt_cos_flat: *const f32,
+    wt_sin_flat: *const f32,
+    ev_offsets: *const u32,
+    ev_status: *const u8,
+    ev_d1: *const u8,
+    ev_d2: *const u8,
+    n_events: usize,
+    voicing_fir_l: *const f32,
+    voicing_fir_r: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if params_60.is_null() || out_l.is_null() || out_r.is_null() || n_samples == 0 {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let p_slice = slice::from_raw_parts(params_60, synth_core::SYNTH_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, n_samples);
+
+    let mut eng = synth_core::CleanroomSynthEngine::new(sr);
+    eng.params = synth_core::SynthPatchParams::from_slice_60(p_slice);
+
+    if wt_n_frames > 0 && wt_n_harmonics > 0 && !wt_cos_flat.is_null() && !wt_sin_flat.is_null() {
+        let total = wt_n_frames * wt_n_harmonics;
+        let cos_s = slice::from_raw_parts(wt_cos_flat, total);
+        let sin_s = slice::from_raw_parts(wt_sin_flat, total);
+        eng.wavetable =
+            synth_core::WavetableBank::from_harmonics(wt_n_frames, wt_n_harmonics, cos_s, sin_s);
+    }
+
+    if !voicing_fir_l.is_null() && !voicing_fir_r.is_null() {
+        let fl = slice::from_raw_parts(voicing_fir_l, synth_core::SYNTH_VOICING_FIR_LEN);
+        let fr = slice::from_raw_parts(voicing_fir_r, synth_core::SYNTH_VOICING_FIR_LEN);
+        eng.voicing_fir_l.copy_from_slice(fl);
+        eng.voicing_fir_r.copy_from_slice(fr);
+        eng.voicing_fir_enabled = true;
+    }
+
+    let offsets = if n_events > 0 && !ev_offsets.is_null() {
+        slice::from_raw_parts(ev_offsets, n_events)
+    } else {
+        &[]
+    };
+    let statuses = if n_events > 0 && !ev_status.is_null() {
+        slice::from_raw_parts(ev_status, n_events)
+    } else {
+        &[]
+    };
+    let d1s = if n_events > 0 && !ev_d1.is_null() {
+        slice::from_raw_parts(ev_d1, n_events)
+    } else {
+        &[]
+    };
+    let d2s = if n_events > 0 && !ev_d2.is_null() {
+        slice::from_raw_parts(ev_d2, n_events)
+    } else {
+        &[]
+    };
+
+    let mut ev_idx = 0usize;
+    let ev_len = offsets
+        .len()
+        .min(statuses.len())
+        .min(d1s.len())
+        .min(d2s.len());
+
+    for i in 0..n_samples {
+        while ev_idx < ev_len && (offsets[ev_idx] as usize) <= i {
+            let st = statuses[ev_idx] & 0xF0;
+            let d1 = d1s[ev_idx];
+            let d2 = d2s[ev_idx];
+            match st {
+                0x90 if d2 > 0 => eng.note_on(d1, d2),
+                0x80 | 0x90 => eng.note_off(d1),
+                0xE0 => {
+                    let v14 = ((d2 as u16) << 7) | (d1 as u16);
+                    eng.set_pitch_bend_14bit(v14, 2.0);
+                }
+                0xB0 if d1 == 123 || d1 == 120 => eng.all_notes_off(),
+                _ => {}
+            }
+            ev_idx += 1;
+        }
+        let (l, r) = eng.process_sample();
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,5 +1049,145 @@ mod tests {
             assert!(rev.process_sample(x).is_finite());
             assert!(trem.process_sample(x).is_finite());
         }
+    }
+
+    #[test]
+    fn test_fast_exp2_and_trig_zero_libm_accuracy() {
+        use crate::simd_ops::{fast_cos_2pi, fast_exp2, fast_sin_2pi};
+
+        for i in -60..=60 {
+            let y = (i as f32) * 0.15;
+            let exact = 2.0_f32.powf(y);
+            let approx = fast_exp2(y);
+            let rel = (exact - approx).abs() / exact.abs().max(1e-7);
+            assert!(rel < 5e-6, "fast_exp2({y}): exact={exact} approx={approx}");
+        }
+        for i in -200..=400 {
+            let p = (i as f32) * 0.0137;
+            let exact_s = (std::f32::consts::TAU * p).sin();
+            let exact_c = (std::f32::consts::TAU * p).cos();
+            let approx_s = fast_sin_2pi(p);
+            let approx_c = fast_cos_2pi(p);
+            assert!(
+                (exact_s - approx_s).abs() < 3e-6,
+                "fast_sin_2pi({p}): exact={exact_s} approx={approx_s}"
+            );
+            assert!(
+                (exact_c - approx_c).abs() < 3e-6,
+                "fast_cos_2pi({p}): exact={exact_c} approx={approx_c}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_synth_zdf_filters_and_ladder_self_oscillation() {
+        use crate::synth_core::{SynthFilterParams, SynthFilterTopology, SynthZdfFilter};
+
+        let sr = 48_000.0_f32;
+        for &topo in &[
+            SynthFilterTopology::Ladder24,
+            SynthFilterTopology::Svf12,
+            SynthFilterTopology::Diode24,
+            SynthFilterTopology::Comb,
+        ] {
+            let mut flt = SynthZdfFilter::new();
+            let cfg = SynthFilterParams {
+                topology: topo,
+                drive: 1.5,
+                stage_sat: 1.4,
+                bass_comp: 0.45,
+                svf_morph: 0.25,
+                output_trim: 1.0,
+            };
+            let mut peak = 0.0_f32;
+            for n in 0..4096 {
+                let x = 0.4 * ((n as f32) * 0.04).sin();
+                let y = flt.process_sample(x, 1200.0, 0.75, sr, &cfg);
+                assert!(y.is_finite(), "Non-finite output in {:?}", topo);
+                peak = peak.max(y.abs());
+            }
+            assert!(peak > 0.01, "Expected audible output in {:?}", topo);
+        }
+
+        // Verify Ladder24 self-oscillates into a bounded limit cycle from a tiny impulse
+        let mut ladder = SynthZdfFilter::new();
+        let cfg = SynthFilterParams {
+            topology: SynthFilterTopology::Ladder24,
+            drive: 1.0,
+            stage_sat: 1.2,
+            bass_comp: 0.0,
+            svf_morph: 0.0,
+            output_trim: 1.0,
+        };
+        let mut tail_rms = 0.0_f64;
+        for n in 0..12288 {
+            let x = if n == 0 { 1e-2 } else { 0.0 };
+            let y = ladder.process_sample(x, 1000.0, 1.00, sr, &cfg);
+            assert!(y.is_finite() && y.abs() < 3.0);
+            if n >= 8192 {
+                tail_rms += (y as f64) * (y as f64);
+            }
+        }
+        tail_rms = (tail_rms / 4096.0).sqrt();
+        assert!(
+            tail_rms > 0.03 && tail_rms < 1.5,
+            "Ladder24 must sustain bounded self-oscillation at res=1.0, got rms={tail_rms}"
+        );
+    }
+
+    #[test]
+    fn test_synth_polyphonic_unison_fm_and_dadsr() {
+        use crate::synth_core::{CleanroomSynthEngine, SynthFilterTopology, WavetableBank};
+
+        let mut eng = CleanroomSynthEngine::new(48_000.0);
+        eng.wavetable = WavetableBank::saw();
+        eng.params.unison_voices = 4;
+        eng.params.unison_detune_cents = 14.0;
+        eng.params.unison_stereo_spread = 0.85;
+        eng.params.fm_ratio = 2.0;
+        eng.params.fm_index = 0.8;
+        eng.params.fm_feedback = 0.25;
+        eng.params.filter.topology = SynthFilterTopology::Ladder24;
+        eng.params.filter_cutoff_hz = 650.0;
+        eng.params.filter_resonance = 0.45;
+        eng.params.filter_env_depth_oct = 3.0;
+        eng.params.amp_env.attack_s = 0.010;
+        eng.params.amp_env.decay_s = 0.120;
+        eng.params.amp_env.sustain = 0.65;
+        eng.params.amp_env.release_s = 0.080;
+
+        eng.note_on(60, 110);
+        eng.note_on(64, 95);
+        eng.note_on(67, 100);
+
+        let mut ol = vec![0.0_f32; 8192];
+        let mut or_ = vec![0.0_f32; 8192];
+        eng.process_block(&mut ol[..4096], &mut or_[..4096]);
+        eng.note_off(60);
+        eng.note_off(64);
+        eng.note_off(67);
+        eng.process_block(&mut ol[4096..], &mut or_[4096..]);
+
+        assert!(ol.iter().all(|v| v.is_finite()));
+        assert!(or_.iter().all(|v| v.is_finite()));
+        let pk_l = ol.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        let diff_lr = ol
+            .iter()
+            .zip(or_.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            pk_l > 0.05,
+            "Expected audible poly synth output, pk_l={pk_l}"
+        );
+        assert!(
+            diff_lr > 0.01,
+            "Expected stereo unison spread, diff_lr={diff_lr}"
+        );
+        assert!(
+            ol[8191].abs() < 1e-3,
+            "Expected release decay, end={}",
+            ol[8191]
+        );
     }
 }

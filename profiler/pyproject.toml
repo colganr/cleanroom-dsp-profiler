@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cleanroom-dsp-profiler"
-version = "1.2.0"
-description = "Clean-room black-box audio DSP profiling engine (Wiener-Hammerstein + Bloom + Sag + 96 kHz KONE + ADAA + MR-STFT + Cab ToF + FX + NAM v0.5.4)."
+version = "2.0.0"
+description = "Clean-room black-box audio DSP & MIDI synthesizer profiling engine (Wiener-Hammerstein + Bloom + Sag + 96 kHz KONE + ADAA + MR-STFT + Cab ToF + FX + Wavetable/VA/Unison/FM Synths + NAM v0.5.4)."
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [

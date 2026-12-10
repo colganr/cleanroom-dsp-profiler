@@ -17,8 +17,12 @@ import numpy as np
 AMP_CHANNELS = 180
 PEDAL_CHANNELS = 126
 PEDAL_FIR_LEN = 256
+SYNTH_PARAMS_LEN = 60
+SYNTH_VOICING_FIR_LEN = 64
 
 _FP = ctypes.POINTER(ctypes.c_float)
+_U32P = ctypes.POINTER(ctypes.c_uint32)
+_U8P = ctypes.POINTER(ctypes.c_uint8)
 
 
 def find_rust_cdylib() -> Path | None:
@@ -99,6 +103,26 @@ class RustDspBridge:
                 _FP, _FP,
             ]
             self.lib.cleanroom_eval_envelope_filter_v2.restype = ctypes.c_int
+
+        self._has_synth_v2 = hasattr(self.lib, "cleanroom_render_synth_midi")
+        if self._has_synth_v2:
+            self.lib.cleanroom_eval_dadsr_curve.argtypes = [
+                ctypes.c_size_t, ctypes.c_float, ctypes.c_size_t, ctypes.c_size_t, _FP, _FP,
+            ]
+            self.lib.cleanroom_eval_dadsr_curve.restype = ctypes.c_int
+
+            self.lib.cleanroom_eval_zdf_filter.argtypes = [
+                _FP, _FP, ctypes.c_size_t, ctypes.c_float, ctypes.c_float, _FP, _FP,
+            ]
+            self.lib.cleanroom_eval_zdf_filter.restype = ctypes.c_int
+
+            self.lib.cleanroom_render_synth_midi.argtypes = [
+                ctypes.c_size_t, ctypes.c_float, _FP,
+                ctypes.c_size_t, ctypes.c_size_t, _FP, _FP,
+                _U32P, _U8P, _U8P, _U8P, ctypes.c_size_t,
+                _FP, _FP, _FP, _FP,
+            ]
+            self.lib.cleanroom_render_synth_midi.restype = ctypes.c_int
 
     def eval_amp_features(
         self,
@@ -244,6 +268,133 @@ class RustDspBridge:
         if rc != 0:
             raise RuntimeError(f"cleanroom_eval_envelope_filter_v2 failed with code {rc}")
         return y
+
+    def eval_dadsr_curve(
+        self,
+        n_samples: int,
+        sr: float,
+        note_on_idx: int,
+        note_off_idx: int,
+        params_9: np.ndarray,
+    ) -> np.ndarray:
+        if not self._has_synth_v2:
+            raise AttributeError(
+                "Compiled cleanroom_dsp library predates v2.0 (missing cleanroom_eval_dadsr_curve). "
+                "Rebuild with `cd dsp-core-rust && cargo build --release`."
+            )
+        p = np.ascontiguousarray(params_9, dtype=np.float32)
+        if len(p) != 9:
+            raise ValueError(f"Expected 9 DADSR params, got {len(p)}")
+        out = np.zeros(int(n_samples), dtype=np.float32)
+        rc = self.lib.cleanroom_eval_dadsr_curve(
+            int(n_samples), float(sr), int(note_on_idx), int(note_off_idx),
+            p.ctypes.data_as(_FP), out.ctypes.data_as(_FP),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_dadsr_curve failed with code {rc}")
+        return out
+
+    def eval_zdf_filter(
+        self,
+        x_in: np.ndarray,
+        fc_hz: np.ndarray,
+        sr: float,
+        res_01: float,
+        params_6: np.ndarray,
+    ) -> np.ndarray:
+        if not self._has_synth_v2:
+            raise AttributeError(
+                "Compiled cleanroom_dsp library predates v2.0 (missing cleanroom_eval_zdf_filter). "
+                "Rebuild with `cd dsp-core-rust && cargo build --release`."
+            )
+        x = np.ascontiguousarray(x_in, dtype=np.float32)
+        fc = np.ascontiguousarray(fc_hz, dtype=np.float32)
+        p = np.ascontiguousarray(params_6, dtype=np.float32)
+        n = min(len(x), len(fc))
+        if len(p) != 6:
+            raise ValueError(f"Expected 6 ZDF filter params, got {len(p)}")
+        y = np.zeros(n, dtype=np.float32)
+        rc = self.lib.cleanroom_eval_zdf_filter(
+            x.ctypes.data_as(_FP), fc.ctypes.data_as(_FP), n,
+            float(sr), float(res_01), p.ctypes.data_as(_FP), y.ctypes.data_as(_FP),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_zdf_filter failed with code {rc}")
+        return y
+
+    def render_synth_midi(
+        self,
+        n_samples: int,
+        sr: float,
+        params_60: np.ndarray,
+        events: list,
+        wt_cos: np.ndarray | None = None,
+        wt_sin: np.ndarray | None = None,
+        voicing_fir_l: np.ndarray | None = None,
+        voicing_fir_r: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not self._has_synth_v2:
+            raise AttributeError(
+                "Compiled cleanroom_dsp library predates v2.0 (missing cleanroom_render_synth_midi). "
+                "Rebuild with `cd dsp-core-rust && cargo build --release`."
+            )
+        p = np.ascontiguousarray(params_60, dtype=np.float32)
+        if len(p) != SYNTH_PARAMS_LEN:
+            raise ValueError(f"Expected {SYNTH_PARAMS_LEN} synth params, got {len(p)}")
+
+        n_frames = 0
+        n_harm = 0
+        cos_ptr = _FP()
+        sin_ptr = _FP()
+        if wt_cos is not None and wt_sin is not None:
+            c2 = np.ascontiguousarray(wt_cos, dtype=np.float32)
+            s2 = np.ascontiguousarray(wt_sin, dtype=np.float32)
+            if c2.ndim == 1:
+                c2 = c2[None, :]
+                s2 = s2[None, :]
+            n_frames, n_harm = c2.shape
+            cos_ptr = c2.ctypes.data_as(_FP)
+            sin_ptr = s2.ctypes.data_as(_FP)
+
+        sorted_ev = sorted(events, key=lambda e: int(e.sample_offset))
+        n_ev = len(sorted_ev)
+        if n_ev > 0:
+            offsets = np.ascontiguousarray([int(e.sample_offset) for e in sorted_ev], dtype=np.uint32)
+            statuses = np.ascontiguousarray([int(e.status) & 0xFF for e in sorted_ev], dtype=np.uint8)
+            d1s = np.ascontiguousarray([int(e.data1) & 0x7F for e in sorted_ev], dtype=np.uint8)
+            d2s = np.ascontiguousarray([int(e.data2) & 0x7F for e in sorted_ev], dtype=np.uint8)
+            off_ptr = offsets.ctypes.data_as(_U32P)
+            st_ptr = statuses.ctypes.data_as(_U8P)
+            d1_ptr = d1s.ctypes.data_as(_U8P)
+            d2_ptr = d2s.ctypes.data_as(_U8P)
+        else:
+            off_ptr = _U32P()
+            st_ptr = _U8P()
+            d1_ptr = _U8P()
+            d2_ptr = _U8P()
+
+        fl_ptr = _FP()
+        fr_ptr = _FP()
+        if voicing_fir_l is not None and voicing_fir_r is not None:
+            fl_arr = np.ascontiguousarray(voicing_fir_l, dtype=np.float32)
+            fr_arr = np.ascontiguousarray(voicing_fir_r, dtype=np.float32)
+            if len(fl_arr) == SYNTH_VOICING_FIR_LEN and len(fr_arr) == SYNTH_VOICING_FIR_LEN:
+                fl_ptr = fl_arr.ctypes.data_as(_FP)
+                fr_ptr = fr_arr.ctypes.data_as(_FP)
+
+        n = int(n_samples)
+        out_l = np.zeros(n, dtype=np.float32)
+        out_r = np.zeros(n, dtype=np.float32)
+        rc = self.lib.cleanroom_render_synth_midi(
+            n, float(sr), p.ctypes.data_as(_FP),
+            n_frames, n_harm, cos_ptr, sin_ptr,
+            off_ptr, st_ptr, d1_ptr, d2_ptr, n_ev,
+            fl_ptr, fr_ptr,
+            out_l.ctypes.data_as(_FP), out_r.ctypes.data_as(_FP),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_render_synth_midi failed with code {rc}")
+        return out_l, out_r
 
 
 _CACHED_BRIDGE: RustDspBridge | None = None

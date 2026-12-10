@@ -1,7 +1,7 @@
 """Target plugin & hardware backend interfaces."""
 
-from .base import ParamInfo, TargetBackend
-from .macos_au import MacOSAudioUnitBackend
+from .base import MidiEvent, ParamInfo, TargetBackend
+from .macos_au import MacOSAudioUnitBackend, list_installed_aus
 from .synthetic import SyntheticAmpBackend, SyntheticOverdriveBackend
 from .synthetic_fx import (
     SyntheticBbdDelayBackend,
@@ -10,12 +10,15 @@ from .synthetic_fx import (
     SyntheticHarmonicTremoloBackend,
     SyntheticSpringReverbBackend,
 )
+from .synthetic_synth import SyntheticFmSynthBackend, SyntheticWavetableVaSynthBackend
 from .wav_pair import WavPairBackend
 
 __all__ = [
+    "MidiEvent",
     "ParamInfo",
     "TargetBackend",
     "MacOSAudioUnitBackend",
+    "list_installed_aus",
     "WavPairBackend",
     "SyntheticAmpBackend",
     "SyntheticOverdriveBackend",
@@ -24,4 +27,6 @@ __all__ = [
     "SyntheticBbdDelayBackend",
     "SyntheticEnvelopeFilterBackend",
     "SyntheticCompressorBackend",
+    "SyntheticWavetableVaSynthBackend",
+    "SyntheticFmSynthBackend",
 ]

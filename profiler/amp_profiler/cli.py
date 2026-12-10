@@ -2,11 +2,15 @@
 Unified Cross-Platform CLI for `cleanroom-dsp-profiler`.
 
 Subcommands:
-  - `discover`        : Inspect installed macOS AudioUnit parameters & onset latency.
-  - `export-stimulus` : Write the 15s Zero-Leakage Composite Stimulus (24-bit WAV) for DAW/hardware re-amping.
-  - `profile-wav-pair`: Profile ANY VST3/CLAP/AAX plugin or hardware rig on Windows/macOS/Linux from a WAV pair.
-  - `demo`            : Run end-to-end clean-room synthetic Amp + Overdrive capture, Rust export & held-out null test.
-  - `demo-fx`         : Run all 5 clean-room synthetic Time-Based, Modulation & Dynamics FX profilers.
+  - `list-aus`         : List installed macOS AudioUnits (`aumu`, `aumf`, `aufx`) with FourCC codes.
+  - `discover`         : Inspect installed macOS AudioUnit parameters, onset latency & MIDI probe.
+  - `export-stimulus`  : Write the 15s Zero-Leakage Composite Stimulus (24-bit WAV) for DAW/hardware re-amping.
+  - `export-synth-midi`: Write calibration + strictly held-out `.mid` files for cross-platform synth bouncing.
+  - `profile-wav-pair` : Profile ANY VST3/CLAP/AAX plugin or hardware rig on Windows/macOS/Linux from a WAV pair.
+  - `profile-synth-au` : Profile any installed macOS `aumu` synth AudioUnit (e.g. Vital, Surge XT, Diva).
+  - `demo`             : Run end-to-end clean-room synthetic Amp + Overdrive capture, Rust export & held-out null test.
+  - `demo-fx`          : Run all 5 clean-room synthetic Time-Based, Modulation & Dynamics FX profilers.
+  - `demo-synth`       : Run clean-room Wavetable/VA + Ladder Filter + Unison + 2-Op FM synth capture demos.
 """
 
 from __future__ import annotations
@@ -16,10 +20,11 @@ import json
 from pathlib import Path
 import numpy as np
 
-from .backends.macos_au import MacOSAudioUnitBackend
+from .backends.base import MidiEvent
+from .backends.macos_au import MacOSAudioUnitBackend, list_installed_aus
 from .backends.synthetic import SyntheticAmpBackend, SyntheticOverdriveBackend
 from .backends.wav_pair import WavPairBackend
-from .export_rust import export_amp_rust_weights
+from .export_rust import export_amp_rust_weights, export_synth_rust_weights
 from .linear_bode import (
     capture_bipolar_ir,
     deconvolve_pre_from_total,
@@ -37,9 +42,17 @@ from .stimulus import (
     SR_DEFAULT,
     build_15s_composite_stimulus,
     load_wav_mono,
+    save_midi_file,
     save_wav_24bit_pcm,
 )
 from .verify import compute_null_metrics, format_scorecard_markdown
+
+
+def cmd_list_aus(args: argparse.Namespace) -> int:
+    comp_type = None if args.type == "all" else args.type
+    aus = list_installed_aus(comp_type=comp_type)
+    print(json.dumps({"count": len(aus), "audiounits": aus}, indent=2))
+    return 0
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -54,11 +67,31 @@ def cmd_discover(args: argparse.Namespace) -> int:
         }
         for p in au.list_parameters()
     ]
-    out = {"parameters": params}
-    if args.probe_impulse:
+    out: dict = {
+        "type": args.type,
+        "subtype": args.subtype,
+        "manufacturer": args.mfg,
+        "supports_midi": au.supports_midi,
+        "parameter_count": len(params),
+        "parameters": params,
+    }
+    if args.probe_impulse and args.type != "aumu":
         onset, peak = au.probe_onset_latency()
         out["onset_latency_samples"] = onset
         out["impulse_peak"] = peak
+    if args.probe_midi_note is not None and au.supports_midi:
+        au.settle(full=True)
+        ev = [
+            MidiEvent.note_on(256, int(args.probe_midi_note), 110),
+            MidiEvent.note_off(256 + int(0.45 * args.sr), int(args.probe_midi_note)),
+        ]
+        yl, yr = au.render_midi_stereo(ev, int(0.75 * args.sr))
+        out["midi_probe"] = {
+            "note": int(args.probe_midi_note),
+            "left_peak": round(float(np.max(np.abs(yl))), 5),
+            "right_peak": round(float(np.max(np.abs(yr))), 5),
+            "stereo_diff_peak": round(float(np.max(np.abs(yl - yr))), 5),
+        }
     print(json.dumps(out, indent=2))
     return 0
 
@@ -311,6 +344,217 @@ def cmd_demo_fx(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_pid(params: list, pid_val: int | None, name_substr: str | None) -> int | None:
+    if pid_val is not None:
+        return int(pid_val)
+    if not name_substr:
+        return None
+    needle = name_substr.strip().lower()
+    # Exact match first, then substring match
+    for p in params:
+        if p.name.strip().lower() == needle:
+            return int(p.pid)
+    for p in params:
+        if needle in p.name.strip().lower():
+            return int(p.pid)
+    return None
+
+
+def cmd_export_synth_midi(args: argparse.Namespace) -> int:
+    from .synth_profiler import build_synth_calibration_midi, build_synth_heldout_midi
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cal_ev, cal_n = build_synth_calibration_midi(sr=args.sr)
+    ho_ev, ho_n = build_synth_heldout_midi(sr=args.sr)
+    p_cal = save_midi_file(out_dir / "synth_calibration.mid", cal_ev, sr=args.sr, bpm=args.bpm)
+    p_ho = save_midi_file(out_dir / "synth_heldout_test.mid", ho_ev, sr=args.sr, bpm=args.bpm)
+    print(f"Exported calibration MIDI ({cal_n / args.sr:.2f}s @ {args.bpm:.1f} BPM) -> {p_cal}")
+    print(f"Exported held-out MIDI    ({ho_n / args.sr:.2f}s @ {args.bpm:.1f} BPM) -> {p_ho}")
+    return 0
+
+
+def cmd_demo_synth(args: argparse.Namespace) -> int:
+    """Runs end-to-end clean-room Wavetable/VA + Unison + Ladder Filter + 2-Op FM synth demos."""
+    from .backends.synthetic_synth import SyntheticFmSynthBackend, SyntheticWavetableVaSynthBackend
+    from .synth_profiler import profile_synth_fm, profile_synth_patch, verify_synth_capture
+
+    bridge = get_rust_bridge(allow_missing=True)
+    accel = (
+        f"Rust FFI ({bridge.path.name})"
+        if (bridge is not None and getattr(bridge, "_has_synth_v2", False))
+        else "Pure-Python NumPy"
+    )
+    print(f"=== Clean-Room Synthesizer Capture Profiler Demo (Accelerator: {accel}) ===\n")
+
+    scorecards = []
+
+    # 1. Wavetable + VA Subtractive Synth (Nonlinear 4-Pole Ladder + Curved DADSR + Keytrack)
+    va = SyntheticWavetableVaSynthBackend(sr=SR_DEFAULT, onset_latency=16)
+    va_model = profile_synth_patch(
+        va,
+        name="Synthetic Wavetable/VA Synth (Ladder24 + DADSR)",
+        pid_frame=va.PID_WT_FRAME,
+        pid_cutoff=va.PID_CUTOFF,
+        pid_resonance=va.PID_RESONANCE,
+        pid_filter_drive=va.PID_FILTER_DRIVE,
+        pid_filter_on=va.PID_FILTER_ON,
+        pid_filter_env_depth=va.PID_FILTER_ENV_DEPTH,
+        pid_unison_voices=va.PID_UNISON_VOICES,
+        n_frames=5,
+        n_harmonics=64,
+        sr=SR_DEFAULT,
+    )
+    v_va = verify_synth_capture(va, va_model, label="Wavetable/VA Ladder24 (Held-Out Poly)")
+    scorecards.append(v_va["metrics_l"])
+    print(
+        f"[1/3] Wavetable/VA Ladder24  : topo={va_model.diagnostics['stage_s5_filter']['topology']}, "
+        f"fc={va_model.params_60[24]:.1f} Hz, res={va_model.params_60[25]:.2f}, "
+        f"kt={va_model.params_60[26]:.2f}, env_oct={va_model.params_60[27]:.2f} | "
+        f"Held-out Corr={v_va['mean_corr_pct']:.2f}%, MR-STFT={v_va['mean_mr_stft_db']:.2f} dB"
+    )
+
+    # 2. Stereo 4-Voice Detuned Unison Patch on Wavetable/VA Synth
+    va_uni = SyntheticWavetableVaSynthBackend(sr=SR_DEFAULT, onset_latency=16)
+    va_uni.set_param(va_uni.PID_WT_FRAME, 0.50)
+    va_uni.set_param(va_uni.PID_UNISON_VOICES, 1.0)  # 4 stereo unison voices
+    va_uni.set_param(va_uni.PID_UNISON_DETUNE, 0.35)
+    va_uni.set_param(va_uni.PID_UNISON_SPREAD, 0.85)
+    uni_model = profile_synth_patch(
+        va_uni,
+        name="Synthetic 4-Voice Stereo Unison Synth",
+        pid_frame=va_uni.PID_WT_FRAME,
+        pid_cutoff=va_uni.PID_CUTOFF,
+        pid_resonance=va_uni.PID_RESONANCE,
+        pid_filter_drive=va_uni.PID_FILTER_DRIVE,
+        pid_filter_on=va_uni.PID_FILTER_ON,
+        pid_filter_env_depth=va_uni.PID_FILTER_ENV_DEPTH,
+        pid_unison_voices=va_uni.PID_UNISON_VOICES,
+        n_frames=3,
+        n_harmonics=64,
+        sr=SR_DEFAULT,
+    )
+    v_uni = verify_synth_capture(va_uni, uni_model, label="4-Voice Stereo Unison (Held-Out Poly)")
+    scorecards.append(v_uni["metrics_l"])
+    print(
+        f"[2/3] 4-Voice Stereo Unison  : voices={int(uni_model.params_60[5])}, "
+        f"detune={uni_model.params_60[6]:.1f} cents, spread={uni_model.params_60[7]:.2f} | "
+        f"Held-out Corr={v_uni['mean_corr_pct']:.2f}%, MR-STFT={v_uni['mean_mr_stft_db']:.2f} dB, "
+        f"ΔWidth={v_uni['stereo_width_delta_db']:+.2f} dB"
+    )
+
+    # 3. 2-Operator FM / Phase-Modulation Synth (Bessel J_n(beta) + Feedback)
+    fm = SyntheticFmSynthBackend(sr=SR_DEFAULT, fm_ratio=2.0, fm_index=1.15, fm_env_depth=1.85, fm_feedback=0.25, onset_latency=8)
+    fm_res = profile_synth_fm(fm, onset=8, probe_note=60, sr=SR_DEFAULT)
+    fm_model = fm_res["model"]
+    v_fm = verify_synth_capture(fm, fm_model, label="2-Op FM Synth (Held-Out Poly)")
+    scorecards.append(v_fm["metrics_l"])
+    print(
+        f"[3/3] 2-Operator FM/PM Synth : ratio={fm_res['fm_ratio']:.2f}, "
+        f"beta0={fm_res['fm_index']:.2f}, beta_env={fm_res['fm_env_depth']:.2f}, fb={fm_res['fm_feedback']:.2f} | "
+        f"Held-out Corr={v_fm['mean_corr_pct']:.2f}%, MR-STFT={v_fm['mean_mr_stft_db']:.2f} dB\n"
+    )
+
+    print(format_scorecard_markdown(scorecards))
+
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rs_path = export_synth_rust_weights(
+            out_dir / "demo_synth_weights.rs",
+            va_model.params_60,
+            va_model.wt_cos,
+            va_model.wt_sin,
+            cutoff_hz_lut=va_model.cutoff_hz_lut,
+            prefix="DEMO_SYNTH",
+        )
+        print(f"\nExported Pure-Rust synth weights -> {rs_path}")
+
+    return 0
+
+
+def cmd_profile_synth_au(args: argparse.Namespace) -> int:
+    """Profiles any locally installed macOS `aumu` synthesizer AudioUnit (e.g., Vital, Surge XT, Diva)."""
+    from .synth_profiler import profile_synth_patch, verify_synth_capture
+
+    cfg: dict = {}
+    if args.config:
+        cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+
+    comp_type = args.type or cfg.get("backend", {}).get("component_type", "aumu")
+    subtype = args.subtype or cfg.get("backend", {}).get("component_subtype")
+    mfg = args.mfg or cfg.get("backend", {}).get("component_manufacturer")
+    if not subtype or not mfg:
+        raise ValueError("Provide --subtype and --mfg (or a JSON --config containing backend FourCCs).")
+
+    au = MacOSAudioUnitBackend(comp_type, subtype, mfg, sr=args.sr)
+    au.settle(full=True)
+    params = au.list_parameters()
+
+    ctrl = cfg.get("synth_controls", {})
+    pid_frame = _resolve_pid(params, ctrl.get("pid_frame"), ctrl.get("frame_name"))
+    pid_cutoff = _resolve_pid(params, ctrl.get("pid_cutoff"), ctrl.get("cutoff_name"))
+    pid_res = _resolve_pid(params, ctrl.get("pid_resonance"), ctrl.get("resonance_name"))
+    pid_fdrv = _resolve_pid(params, ctrl.get("pid_filter_drive"), ctrl.get("filter_drive_name"))
+    pid_fon = _resolve_pid(params, ctrl.get("pid_filter_on"), ctrl.get("filter_on_name"))
+    pid_fenv = _resolve_pid(params, ctrl.get("pid_filter_env_depth"), ctrl.get("filter_env_depth_name"))
+    pid_uni = _resolve_pid(params, ctrl.get("pid_unison_voices"), ctrl.get("unison_voices_name"))
+
+    print(
+        json.dumps(
+            {
+                "target": args.name or cfg.get("target_name", f"{comp_type}/{subtype}/{mfg}"),
+                "resolved_pids": {
+                    "frame": pid_frame,
+                    "cutoff": pid_cutoff,
+                    "resonance": pid_res,
+                    "filter_drive": pid_fdrv,
+                    "filter_on": pid_fon,
+                    "filter_env_depth": pid_fenv,
+                    "unison_voices": pid_uni,
+                },
+            },
+            indent=2,
+        )
+    )
+
+    model = profile_synth_patch(
+        au,
+        name=args.name or cfg.get("target_name", "Captured AU Synth"),
+        pid_frame=pid_frame,
+        pid_cutoff=pid_cutoff,
+        pid_resonance=pid_res,
+        pid_filter_drive=pid_fdrv,
+        pid_filter_on=pid_fon,
+        pid_filter_env_depth=pid_fenv,
+        pid_unison_voices=pid_uni,
+        n_frames=int(args.n_frames),
+        n_harmonics=int(args.n_harmonics),
+        sr=args.sr,
+    )
+    ver = verify_synth_capture(au, model)
+    print("\n" + format_scorecard_markdown([ver["metrics_l"], ver["metrics_r"]]) + "\n")
+    print(
+        f"Stereo Width Delta: {ver['stereo_width_delta_db']:+.2f} dB | "
+        f"Mean MR-STFT: {ver['mean_mr_stft_db']:.2f} dB"
+    )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rs_path = export_synth_rust_weights(
+        out_dir / "captured_synth_weights.rs",
+        model.params_60,
+        model.wt_cos,
+        model.wt_sin,
+        cutoff_hz_lut=model.cutoff_hz_lut,
+    )
+    (out_dir / "synth_diagnostics.json").write_text(
+        json.dumps(model.diagnostics, indent=2), encoding="utf-8"
+    )
+    print(f"Exported Pure-Rust synth weights -> {rs_path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cleanroom-profiler",
@@ -318,12 +562,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    p_list = sub.add_parser("list-aus", help="List installed macOS AudioUnits and FourCC identifiers")
+    p_list.add_argument("--type", default="aumu", choices=["aumu", "aumf", "aufx", "all"])
+    p_list.set_defaults(func=cmd_list_aus)
+
     p_disc = sub.add_parser("discover", help="Inspect a locally installed macOS AudioUnit")
-    p_disc.add_argument("--type", default="aufx", help="4-char Component Type (aufx / aumf)")
+    p_disc.add_argument("--type", default="aufx", help="4-char Component Type (aufx / aumf / aumu)")
     p_disc.add_argument("--subtype", required=True, help="4-char Component SubType")
     p_disc.add_argument("--mfg", required=True, help="4-char Component Manufacturer")
     p_disc.add_argument("--sr", type=int, default=SR_DEFAULT)
     p_disc.add_argument("--probe-impulse", action="store_true")
+    p_disc.add_argument("--probe-midi-note", type=int, default=None, help="Send a test MIDI note (e.g. 60) to an aumu/aumf plugin")
     p_disc.set_defaults(func=cmd_discover)
 
     p_stim = sub.add_parser("export-stimulus", help="Export 15s zero-leakage composite WAV for DAW/hardware re-amping")
@@ -332,6 +581,12 @@ def main(argv: list[str] | None = None) -> int:
     p_stim.add_argument("--di-peak", type=float, default=0.160, help="Target DI peak (0.160 single-coil, 0.280 humbucker)")
     p_stim.add_argument("--sr", type=int, default=SR_DEFAULT)
     p_stim.set_defaults(func=cmd_export_stimulus)
+
+    p_smidi = sub.add_parser("export-synth-midi", help="Export calibration & strictly held-out MIDI files for offline synth capture")
+    p_smidi.add_argument("--out-dir", default="captures/synth_midi")
+    p_smidi.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_smidi.add_argument("--bpm", type=float, default=120.0)
+    p_smidi.set_defaults(func=cmd_export_synth_midi)
 
     p_wp = sub.add_parser("profile-wav-pair", help="Profile any plugin/hardware cross-platform from an input/output WAV pair")
     p_wp.add_argument("--input-wav", required=True)
@@ -347,12 +602,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_wp.set_defaults(func=cmd_profile_wav_pair)
 
+    p_sau = sub.add_parser("profile-synth-au", help="Profile an installed macOS aumu synthesizer AudioUnit (e.g. Vital, Surge XT, Diva)")
+    p_sau.add_argument("--type", default="aumu")
+    p_sau.add_argument("--subtype", default=None)
+    p_sau.add_argument("--mfg", default=None)
+    p_sau.add_argument("--config", default=None, help="Optional synth JSON config (e.g. examples/config_vital_template.json)")
+    p_sau.add_argument("--name", default=None)
+    p_sau.add_argument("--out-dir", default="captures/synth_au")
+    p_sau.add_argument("--n-frames", type=int, default=5)
+    p_sau.add_argument("--n-harmonics", type=int, default=64)
+    p_sau.add_argument("--sr", type=int, default=SR_DEFAULT)
+    p_sau.set_defaults(func=cmd_profile_synth_au)
+
     p_demo = sub.add_parser("demo", help="Run built-in clean-room synthetic Amp + Overdrive capture & verification demo")
     p_demo.add_argument("--out-dir", default=None, help="Optional directory to write exported Rust weights & .nam")
     p_demo.set_defaults(func=cmd_demo)
 
     p_dfx = sub.add_parser("demo-fx", help="Run built-in synthetic Spring Reverb, BBD Delay, Harmonic Tremolo, Envelope Filter & Compressor demos")
     p_dfx.set_defaults(func=cmd_demo_fx)
+
+    p_dsyn = sub.add_parser("demo-synth", help="Run built-in clean-room Wavetable/VA + Stereo Unison + 2-Op FM synth capture demos")
+    p_dsyn.add_argument("--out-dir", default=None, help="Optional directory to write exported Pure-Rust synth weights")
+    p_dsyn.set_defaults(func=cmd_demo_synth)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

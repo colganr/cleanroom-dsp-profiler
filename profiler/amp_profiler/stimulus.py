@@ -23,14 +23,13 @@ SINGLE_COIL_DI_PEAK = 0.160  # -15.9 dBFS passive single-coil pickup calibration
 HUMBUCKER_DI_PEAK = 0.280    # -11.1 dBFS vintage humbucker calibration
 
 
-def load_wav_mono(path: str | Path, target_peak: float | None = None) -> tuple[np.ndarray, int]:
-    """Loads 16-bit PCM, 24-bit PCM, 32-bit PCM, or 32-bit IEEE float WAV into mono float32."""
+def load_wav_stereo(path: str | Path) -> tuple[np.ndarray, np.ndarray, int]:
+    """Loads 16/24/32-bit PCM or 32-bit IEEE float WAV into independent `(left, right, sr)` float32 arrays."""
     p = Path(path)
     raw_bytes = p.read_bytes()
     if len(raw_bytes) < 44 or raw_bytes[:4] != b"RIFF" or raw_bytes[8:12] != b"WAVE":
         raise ValueError(f"Unsupported or invalid WAV file: {p}")
 
-    # Parse chunks cleanly to support IEEE float (fmt tag 3) and PCM (fmt tag 1)
     pos = 12
     fmt_tag = 1
     n_ch = 1
@@ -69,15 +68,102 @@ def load_wav_mono(path: str | Path, target_peak: float | None = None) -> tuple[n
     else:
         raise ValueError(f"Unsupported WAV format: tag={fmt_tag}, bits={bits}")
 
-    if n_ch > 1:
-        audio = audio.reshape(-1, n_ch)[:, 0].copy()
+    if n_ch == 1:
+        ch = audio.astype(np.float32)
+        return ch, ch.copy(), int(sr)
+    frames = audio.reshape(-1, n_ch)
+    return frames[:, 0].copy().astype(np.float32), frames[:, 1].copy().astype(np.float32), int(sr)
 
+
+def load_wav_mono(path: str | Path, target_peak: float | None = None) -> tuple[np.ndarray, int]:
+    """Loads 16-bit PCM, 24-bit PCM, 32-bit PCM, or 32-bit IEEE float WAV into mono float32."""
+    audio, _, sr = load_wav_stereo(path)
     if target_peak is not None:
         pk = float(np.max(np.abs(audio)))
         if pk > 1e-7:
             audio = (audio * (target_peak / pk)).astype(np.float32)
-
     return audio.astype(np.float32), int(sr)
+
+
+def save_wav_stereo_24bit_pcm(
+    path: str | Path,
+    left: np.ndarray,
+    right: np.ndarray,
+    sr: int = SR_DEFAULT,
+) -> None:
+    """Writes stereo float audio to 24-bit signed little-endian PCM WAV."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    n = min(len(left), len(right))
+    inter = np.empty(n * 2, dtype=np.float64)
+    inter[0::2] = np.clip(np.asarray(left[:n], dtype=np.float64), -1.0, 1.0 - 1.0 / 8388608.0)
+    inter[1::2] = np.clip(np.asarray(right[:n], dtype=np.float64), -1.0, 1.0 - 1.0 / 8388608.0)
+    q = np.round(inter * 8388607.0).astype(np.int32)
+    raw = np.empty((len(q), 3), dtype=np.uint8)
+    raw[:, 0] = q & 0xFF
+    raw[:, 1] = (q >> 8) & 0xFF
+    raw[:, 2] = (q >> 16) & 0xFF
+    with wave.open(str(p), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(3)
+        wf.setframerate(int(sr))
+        wf.writeframes(raw.tobytes())
+
+
+def _encode_vlq(val: int) -> bytes:
+    """Encodes a non-negative integer as a Standard MIDI File Variable-Length Quantity."""
+    v = max(0, int(val))
+    out = [v & 0x7F]
+    v >>= 7
+    while v > 0:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    return bytes(reversed(out))
+
+
+def save_midi_file(
+    path: str | Path,
+    events: list,
+    sr: int = SR_DEFAULT,
+    bpm: float = 120.0,
+    ppq: int = 960,
+) -> Path:
+    """
+    Writes a clean Standard MIDI File (Type 0, single track) with exact tempo metadata so
+    users on Windows/Linux/macOS can bounce synth calibration suites through any DAW/VST3/CLAP.
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+
+    us_per_quarter = int(round(60_000_000.0 / float(bpm)))
+    ticks_per_sample = (float(bpm) / 60.0) * float(ppq) / float(sr)
+
+    track = bytearray()
+    # Set Tempo meta-event (FF 51 03 tt tt tt) at tick 0
+    track.extend(b"\x00\xFF\x51\x03")
+    track.extend(struct.pack(">I", us_per_quarter)[1:])
+
+    sorted_ev = sorted(events, key=lambda e: int(e.sample_offset))
+    last_tick = 0
+    for ev in sorted_ev:
+        tick = int(round(float(ev.sample_offset) * ticks_per_sample))
+        delta = max(0, tick - last_tick)
+        last_tick = tick
+        track.extend(_encode_vlq(delta))
+        status = int(ev.status) & 0xFF
+        hi = status & 0xF0
+        if hi in (0xC0, 0xD0):
+            track.extend(bytes([status, int(ev.data1) & 0x7F]))
+        else:
+            track.extend(bytes([status, int(ev.data1) & 0x7F, int(ev.data2) & 0x7F]))
+
+    # End-of-Track meta-event
+    track.extend(b"\x00\xFF\x2F\x00")
+
+    header = b"MThd" + struct.pack(">IHHH", 6, 0, 1, int(ppq))
+    body = b"MTrk" + struct.pack(">I", len(track)) + bytes(track)
+    p.write_bytes(header + body)
+    return p
 
 
 def save_wav_24bit_pcm(path: str | Path, audio: np.ndarray, sr: int = SR_DEFAULT) -> None:

@@ -17,6 +17,7 @@ Cargo.lock
 # Profiling outputs, captures & user audio
 captures/
 *.wav
+*.mid
 *.nam
 *.npz
 *.dylib

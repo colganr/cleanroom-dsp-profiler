@@ -113,6 +113,56 @@ pub fn fast_exp(x: f32) -> f32 {
     pow2_k * exp_t
 }
 
+/// Zero-`libm` IEEE-754 base-2 exponential `2^y` (`< 1.5e-6` relative error).
+///
+/// Ideal for MIDI-to-Hz pitch conversion and octave-scaled synthesizer filter cutoffs.
+#[inline(always)]
+pub fn fast_exp2(y: f32) -> f32 {
+    if y <= -126.0_f32 {
+        return 0.0_f32;
+    }
+    if y >= 127.0_f32 {
+        return f32::MAX;
+    }
+    let k = y.round();
+    let f = y - k;
+    let t = f * std::f32::consts::LN_2;
+    let exp_t = 1.0_f32
+        + t * (1.0_f32
+            + t * (0.5_f32
+                + t * (0.166_666_67_f32
+                    + t * (0.041_666_668_f32
+                        + t * (0.008_333_334_f32 + t * 0.001_388_888_9_f32)))));
+    let pow2_k = f32::from_bits(((k as i32 + 127) as u32) << 23);
+    pow2_k * exp_t
+}
+
+/// Zero-`libm` full-`f32`-precision `sin(2 * PI * phase_01)` (`< 2e-7` abs error for any phase).
+#[inline(always)]
+pub fn fast_sin_2pi(phase_01: f32) -> f32 {
+    let q = phase_01 - phase_01.floor();
+    let u = if q < 0.25_f32 {
+        q
+    } else if q < 0.75_f32 {
+        0.5_f32 - q
+    } else {
+        q - 1.0_f32
+    };
+    let x = u * std::f32::consts::TAU;
+    let x2 = x * x;
+    x * (1.0_f32
+        + x2 * (-0.166_666_67_f32
+            + x2 * (0.008_333_334_f32
+                + x2 * (-1.984_127e-4_f32 + x2 * (2.755_731_9e-6_f32 - 2.505_210_8e-8_f32 * x2)))))
+}
+
+/// Zero-`libm` full-`f32`-precision `cos(2 * PI * phase_01)` (`< 2e-6` abs error for any phase).
+#[inline(always)]
+pub fn fast_cos_2pi(phase_01: f32) -> f32 {
+    let q = phase_01 - phase_01.floor();
+    fast_sin_2pi(q + 0.25_f32)
+}
+
 /// Zero-`libm` `[5/4]` Padé rational approximation of `tan(w)` for SVF frequency warping.
 ///
 /// Accurate to `< 2e-5` across the entire audio SVF domain `w in [0, 0.42 * PI]`.
