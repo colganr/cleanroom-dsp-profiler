@@ -97,7 +97,7 @@ When solving $(X^T W X + \text{diag}(\lambda)) w = X^T W y$, always apply **diag
 
 ## PART II: 7-PHASE EXECUTION LOOP
 
-1. **Discover & Configure:** Run `cleanroom-profiler discover` (macOS AU) or `cleanroom-profiler export-stimulus` (cross-platform WAV pair), measure sample onset latency & polarity, and create a target JSON config from `examples/`.
+1. **Discover & Configure:** Run `cleanroom-profiler list-claps` + `discover-clap` (universal Windows/Linux/macOS CLAP 1.2), `cleanroom-profiler discover` (macOS AU), or `cleanroom-profiler export-stimulus` / `export-synth-midi` (offline DAW / hardware WAV pair), measure sample onset latency & polarity, and create a target JSON config from `examples/`.
 2. **Verify Rust Build & Parity:** Build `dsp-core-rust` (`cargo build --release && cargo test --release`) and confirm `pytest` parity tests pass (`< 1e-5` Python↔Rust diff).
 3. **Extract Linear Tensors:** Capture bipolar `±1e-4` small-signal $H_{\text{tot}}$, isolate $H_{\text{post}}$, deconvolve $H_{\text{pre}}$, and sweep $2^K$ switches, 3D tone stacks, and 21-point knob tapers.
 4. **Calibrate Nonlinear Core:** Fit `180`-ch Amp or `126`-ch Pedal weights strictly on calibration audio (`4–8s`) using scale-penalized ridge regression through $H_{\text{post}}$.

@@ -867,6 +867,7 @@ impl ProgramDynamicsEngine {
 
 const TAPE_BUF_LEN: usize = 2048;
 pub const TAPE_PARAMS_LEN: usize = 12;
+pub const TAPE_PARAMS_V2_LEN: usize = 13;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TapeMachineParams {
@@ -882,6 +883,7 @@ pub struct TapeMachineParams {
     pub flutter_rate_hz: f32, // [9]: 4.0 .. 25.0
     pub flutter_depth_samples: f32, // [10]: 0.0 .. 16.0
     pub output_gain: f32,  // [11]: 0.1 .. 4.0
+    pub dc_hpf_hz: f32, // [12]: 0.0 (off) or 10..120 Hz (4th-order Butterworth reproduce-head HPF)
 }
 
 impl Default for TapeMachineParams {
@@ -899,6 +901,7 @@ impl Default for TapeMachineParams {
             flutter_rate_hz: 8.5,
             flutter_depth_samples: 1.2,
             output_gain: 1.0,
+            dc_hpf_hz: 0.0,
         }
     }
 }
@@ -921,7 +924,16 @@ impl TapeMachineParams {
             flutter_rate_hz: p[9],
             flutter_depth_samples: p[10],
             output_gain: p[11],
+            dc_hpf_hz: if p.len() >= TAPE_PARAMS_V2_LEN {
+                p[12]
+            } else {
+                0.0
+            },
         }
+    }
+
+    pub fn from_slice_13(p: &[f32]) -> Self {
+        Self::from_slice_12(p)
     }
 }
 
@@ -933,6 +945,10 @@ struct TapeChanState {
     m_prev: f32,
     hb_ic1: f32,
     hb_ic2: f32,
+    hp1_ic1: f32,
+    hp1_ic2: f32,
+    hp2_ic1: f32,
+    hp2_ic2: f32,
 }
 
 pub struct TapeMachineEngine {
@@ -1002,6 +1018,7 @@ impl TapeMachineEngine {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn process_chan(
         x: f32,
         p: &TapeMachineParams,
@@ -1009,6 +1026,8 @@ impl TapeMachineEngine {
         hf_boost: f32,
         g_hb: f32,
         hb_gain: f32,
+        g_hp: f32,
+        use_hp: bool,
         st: &mut TapeChanState,
     ) -> f32 {
         // 1. Complementary HF self-erasure pre-emphasis (> 2.4 kHz enters tape core hotter)
@@ -1028,7 +1047,7 @@ impl TapeMachineEngine {
         let y_de = st.de_lp + (y_hi / hf_boost.max(1.0));
 
         // 4. IPS Head-Bump resonant ZDF bell (Q = 1.6)
-        if hb_gain > 1e-4 {
+        let mut y_out = if hb_gain > 1e-4 {
             let k_q = 1.0_f32 / 1.6_f32;
             let a1 = 1.0_f32 / (1.0_f32 + g_hb * (g_hb + k_q));
             let a2 = g_hb * a1;
@@ -1042,7 +1061,33 @@ impl TapeMachineEngine {
             (y_de + hb_gain * (k_q * v1)) * p.output_gain
         } else {
             y_de * p.output_gain
+        };
+
+        // 5. Optional 4th-order Butterworth AC-coupling reproduce-head HPF (2 cascaded Cytomic ZDF SVFs)
+        if use_hp {
+            const K1: f32 = 1.847_759_1_f32; // 1 / Q1 (Q1 = 0.5411961)
+            const K2: f32 = 0.765_366_85_f32; // 1 / Q2 (Q2 = 1.3065630)
+            let a1_1 = 1.0_f32 / (1.0_f32 + g_hp * (g_hp + K1));
+            let a2_1 = g_hp * a1_1;
+            let a3_1 = g_hp * a2_1;
+            let v3_1 = y_out - st.hp1_ic2;
+            let v1_1 = a1_1 * st.hp1_ic1 + a2_1 * v3_1;
+            let v2_1 = st.hp1_ic2 + a2_1 * st.hp1_ic1 + a3_1 * v3_1;
+            st.hp1_ic1 = 2.0 * v1_1 - st.hp1_ic1;
+            st.hp1_ic2 = 2.0 * v2_1 - st.hp1_ic2;
+            let hp1 = y_out - K1 * v1_1 - v2_1;
+
+            let a1_2 = 1.0_f32 / (1.0_f32 + g_hp * (g_hp + K2));
+            let a2_2 = g_hp * a1_2;
+            let a3_2 = g_hp * a2_2;
+            let v3_2 = hp1 - st.hp2_ic2;
+            let v1_2 = a1_2 * st.hp2_ic1 + a2_2 * v3_2;
+            let v2_2 = st.hp2_ic2 + a2_2 * st.hp2_ic1 + a3_2 * v3_2;
+            st.hp2_ic1 = 2.0 * v1_2 - st.hp2_ic1;
+            st.hp2_ic2 = 2.0 * v2_2 - st.hp2_ic2;
+            y_out = hp1 - K2 * v1_2 - v2_2;
         }
+        y_out
     }
 
     #[inline(always)]
@@ -1055,9 +1100,35 @@ impl TapeMachineEngine {
         let hf_boost = fast_exp(p.hf_erasure_db.clamp(0.0, 18.0) * LN10_OVER_20);
         let g_hb = fast_tan_svf(PI * p.head_bump_hz.clamp(25.0, 300.0) / sr_safe);
         let hb_gain = fast_exp(p.head_bump_db.clamp(0.0, 12.0) * LN10_OVER_20) - 1.0_f32;
+        let use_hp = p.dc_hpf_hz > 0.5;
+        let g_hp = if use_hp {
+            fast_tan_svf(PI * p.dc_hpf_hz.clamp(5.0, 200.0) / sr_safe)
+        } else {
+            0.0
+        };
 
-        let tl = Self::process_chan(in_l, &p, a_hf, hf_boost, g_hb, hb_gain, &mut self.ch_l);
-        let tr = Self::process_chan(in_r, &p, a_hf, hf_boost, g_hb, hb_gain, &mut self.ch_r);
+        let tl = Self::process_chan(
+            in_l,
+            &p,
+            a_hf,
+            hf_boost,
+            g_hb,
+            hb_gain,
+            g_hp,
+            use_hp,
+            &mut self.ch_l,
+        );
+        let tr = Self::process_chan(
+            in_r,
+            &p,
+            a_hf,
+            hf_boost,
+            g_hb,
+            hb_gain,
+            g_hp,
+            use_hp,
+            &mut self.ch_r,
+        );
 
         // Transport Wow + Flutter fractional Hermite delay
         self.wp = (self.wp + 1) & (TAPE_BUF_LEN - 1);

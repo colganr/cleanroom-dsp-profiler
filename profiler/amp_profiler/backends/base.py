@@ -157,11 +157,22 @@ class TargetBackend(ABC):
 
         y_bi = 0.5 * (y_pos.astype(np.float64) - y_neg.astype(np.float64))
         tail = y_bi[pre_pad:]
-        pk = float(np.max(np.abs(tail)))
+        pk_idx = int(np.argmax(np.abs(tail)))
+        pk = float(abs(tail[pk_idx]))
         if pk < 1e-12:
             return 0, 0.0
         causal_onset = int(np.argmax(np.abs(tail) > pk * 1e-3))
-        peak_val = float(tail[int(np.argmax(np.abs(tail)))])
+        peak_val = float(tail[pk_idx])
+        # Linear-phase FIRs and oversamplers exhibit low-amplitude symmetric pre-ringing well
+        # before the main impulse center (`pk_idx`). If pre-peak taps lead `pk_idx` by >= 5 samples
+        # at tiny initial amplitude (< 2% of peak) and the pre-lobe holds < 8% of impulse energy,
+        # align to the true group-delay center `pk_idx` (while keeping minimum-phase causal onset intact).
+        if pk_idx - causal_onset >= 5 and float(abs(tail[causal_onset])) < 0.02 * pk:
+            pre_win = tail[causal_onset : max(causal_onset + 1, pk_idx - 3)]
+            total_e = float(np.sum(tail * tail)) + 1e-18
+            pre_e = float(np.sum(pre_win * pre_win))
+            if pre_e < 0.08 * total_e:
+                return pk_idx, peak_val
         return causal_onset, peak_val
 
     def probe_stereo_matrix(

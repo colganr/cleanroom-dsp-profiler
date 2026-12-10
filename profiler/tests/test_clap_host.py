@@ -100,3 +100,59 @@ def test_clap_poly_synth_full_blackbox_capture_and_cli(capsys):
         ver = verify_synth_capture(clap, model)
         assert ver["mean_corr_pct"] > 99.0, f"CLAP poly synth held-out corr={ver['mean_corr_pct']}%"
         assert ver["mean_mr_stft_db"] < 1.5, f"CLAP poly synth MR-STFT={ver['mean_mr_stft_db']} dB"
+
+
+def test_linear_phase_onset_detection_and_named_set_param_cli(tmp_path):
+    """Verifies `probe_onset_latency` ignores linear-phase FIR pre-ringing and CLI accepts named `--set-param`."""
+    from amp_profiler.backends.base import ParamInfo, TargetBackend
+
+    class _LinearPhaseFirBackend(TargetBackend):
+        def __init__(self, delay_samples: int = 38):
+            self.delay = delay_samples
+            # 65-tap windowed-sinc linear-phase FIR centered at `delay_samples` with realistic pre-ringing
+            n = np.arange(-24, 25, dtype=np.float64)
+            h = np.sinc(0.42 * n) * np.hanning(len(n))
+            h /= np.sum(h)
+            self.ir = np.zeros(delay_samples + 25, dtype=np.float64)
+            self.ir[delay_samples - 24 : delay_samples + 25] = h
+
+        def list_parameters(self) -> list[ParamInfo]:
+            return []
+
+        def set_param(self, pid: int, value: float) -> None:
+            pass
+
+        def get_param(self, pid: int) -> float:
+            return 0.0
+
+        def render_mono(self, x_in: np.ndarray) -> np.ndarray:
+            return np.convolve(x_in.astype(np.float64), self.ir)[: len(x_in)].astype(np.float32)
+
+    lp = _LinearPhaseFirBackend(delay_samples=38)
+    onset, pk = lp.probe_onset_latency()
+    assert onset == 38, f"Expected linear-phase group delay 38, got {onset}"
+    assert pk > 3e-4
+
+    # Verify CLI `profile-studio-fx-clap --name ... --set-param 'Gain=0.85'` resolves parameter names cleanly
+    lib_path = _require_clap_lib()
+    out_dir = tmp_path / "named_param_fx"
+    rc = cli_main(
+        [
+            "profile-studio-fx-clap",
+            "--path",
+            str(lib_path),
+            "--plugin-id",
+            "com.cleanroom-dsp.test-gain-fx",
+            "--fx-type",
+            "tape_machine",
+            "--name",
+            "Named Param Self-Test",
+            "--set-param",
+            "Gain=0.85",
+            "--auto-onset",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "captured_tape_machine_weights.rs").is_file()

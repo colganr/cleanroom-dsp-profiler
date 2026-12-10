@@ -966,6 +966,46 @@ pub unsafe extern "C" fn cleanroom_eval_tape_machine(
     0
 }
 
+/// Evaluates `TapeMachineEngine` across `n` stereo samples (`params_13`, including `dc_hpf_hz`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_13` to `13` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_tape_machine_v2(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_13: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_13.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_13, studio_fx::TAPE_PARAMS_V2_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::TapeMachineEngine::new(sr);
+    eng.params = studio_fx::TapeMachineParams::from_slice_13(p);
+    for i in 0..n {
+        let (l, r) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
 /// Evaluates `FuzzRectifierEngine` across `n` mono samples (`params_10`).
 ///
 /// # Safety
