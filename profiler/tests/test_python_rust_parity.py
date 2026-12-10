@@ -187,11 +187,16 @@ def test_v21_studio_fx_all_6_engines_python_rust_parity():
     rl, rr = bridge.eval_program_dynamics(xl, xr, p_dyn, sr=float(SR_DEFAULT))
     assert max(float(np.max(np.abs(pl - rl))), float(np.max(np.abs(pr - rr)))) < 2e-4
 
-    # 5. Jiles-Atherton Magnetic Tape Machine + Wow/Flutter
+    # 5. Jiles-Atherton Magnetic Tape Machine + Wow/Flutter (12-param & 13-param w/ 4th-order dc_hpf_hz)
     p_tp = SyntheticTapeMachineBackend().params_12
     pl, pr = eval_tape_machine_py(xl, xr, p_tp, sr=float(SR_DEFAULT))
     rl, rr = bridge.eval_tape_machine(xl, xr, p_tp, sr=float(SR_DEFAULT))
     assert max(float(np.max(np.abs(pl - rl))), float(np.max(np.abs(pr - rr)))) < 2e-4
+
+    p_tp13 = np.append(p_tp, np.float32(36.0)).astype(np.float32)
+    pl13, pr13 = eval_tape_machine_py(xl, xr, p_tp13, sr=float(SR_DEFAULT))
+    rl13, rr13 = bridge.eval_tape_machine(xl, xr, p_tp13, sr=float(SR_DEFAULT))
+    assert max(float(np.max(np.abs(pl13 - rl13))), float(np.max(np.abs(pr13 - rr13)))) < 2e-4
 
     # 6. Bias-Starve Sputter Fuzz & Analog Octave-Up Rectifier
     p_fz = SyntheticFuzzRectifierBackend().params_10

@@ -80,7 +80,8 @@ def default_clap_search_dirs() -> list[Path]:
 def inspect_clap_bundle(path: str | Path) -> list[dict]:
     """Inspects a single `.clap` bundle/file and returns its list of plugin descriptors."""
     bridge = _require_clap_bridge()
-    path_b = str(Path(path)).encode("utf-8")
+    resolved = Path(path).expanduser()
+    path_b = str(resolved).encode("utf-8")
     need = bridge.lib.cleanroom_clap_inspect_bundle(path_b, None, 0)
     if need < 0:
         raise RuntimeError(f"Failed to inspect CLAP bundle: {path}")
@@ -92,7 +93,7 @@ def inspect_clap_bundle(path: str | Path) -> list[dict]:
     raw = buf.value.decode("utf-8", errors="replace")
     items = json.loads(raw)
     for item in items:
-        item["path"] = str(Path(path))
+        item["path"] = str(resolved)
     return items
 
 
@@ -140,14 +141,24 @@ class ClapHostBackend(TargetBackend):
 
     def __init__(
         self,
-        path: str | Path,
+        path: str | Path | None = None,
         plugin_id: str | None = None,
         plugin_index: int = 0,
         sr: int = 48_000,
         block_size: int = 512,
     ):
         self._bridge = _require_clap_bridge()
-        self.path = str(Path(path))
+        if path is None:
+            if not plugin_id:
+                raise ValueError("Provide `path` or `plugin_id` to ClapHostBackend.")
+            matched = next((it for it in list_installed_claps() if it.get("id") == plugin_id), None)
+            if matched is None:
+                raise FileNotFoundError(
+                    f"CLAP plugin ID {plugin_id!r} not found in standard CLAP directories; pass `path`."
+                )
+            path = matched["path"]
+            plugin_index = int(matched.get("index", plugin_index))
+        self.path = str(Path(path).expanduser())
         self.sr = int(sr)
         self.block_size = int(block_size)
         self.bpm = 120.0

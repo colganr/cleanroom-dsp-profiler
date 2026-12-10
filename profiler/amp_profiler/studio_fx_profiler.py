@@ -609,6 +609,7 @@ def eval_tape_machine_py(
     flut_rate = max(float(p[9]), 0.0)
     f_d = min(max(float(p[10]), 0.0), 40.0)
     out_g = float(p[11])
+    dc_hpf_hz = float(p[12]) if len(p) >= 13 else 0.0
 
     ln10_20 = math.log(10.0) / 20.0
     a_hf = math.exp(-2.0 * math.pi * 2_400.0 / sr_s)
@@ -621,11 +622,28 @@ def eval_tape_machine_py(
     a2 = g_hb * a1
     a3 = g_hb * a2
     use_hb = hb_gain > 1e-4
+
+    use_hp = dc_hpf_hz > 0.5
+    if use_hp:
+        g_hp = _fast_tan_svf_scalar(math.pi * min(max(dc_hpf_hz, 5.0), 200.0) / sr_s)
+        k1_hp = 1.8477591
+        k2_hp = 0.76536685
+        a1_hp1 = 1.0 / (1.0 + g_hp * (g_hp + k1_hp))
+        a2_hp1 = g_hp * a1_hp1
+        a3_hp1 = g_hp * a2_hp1
+        a1_hp2 = 1.0 / (1.0 + g_hp * (g_hp + k2_hp))
+        a2_hp2 = g_hp * a1_hp2
+        a3_hp2 = g_hp * a2_hp2
+    else:
+        k1_hp = k2_hp = a1_hp1 = a2_hp1 = a3_hp1 = a1_hp2 = a2_hp2 = a3_hp2 = 0.0
+
     use_mod = (w_d > 1e-4) or (f_d > 1e-4)
     center = w_d + f_d + 2.0
 
     pre_l = de_l = hp_l = mp_l = ic1_l = ic2_l = 0.0
     pre_r = de_r = hp_r = mp_r = ic1_r = ic2_r = 0.0
+    hp1_ic1_l = hp1_ic2_l = hp2_ic1_l = hp2_ic2_l = 0.0
+    hp1_ic1_r = hp1_ic2_r = hp2_ic1_r = hp2_ic2_r = 0.0
     buf_l = np.zeros(TAPE_BUF_LEN, dtype=np.float32)
     buf_r = np.zeros(TAPE_BUF_LEN, dtype=np.float32)
     wp = 0
@@ -656,6 +674,19 @@ def eval_tape_machine_py(
             tl = (yde_l + hb_gain * (k_q * v1)) * out_g
         else:
             tl = yde_l * out_g
+        if use_hp:
+            v3_1 = tl - hp1_ic2_l
+            v1_1 = a1_hp1 * hp1_ic1_l + a2_hp1 * v3_1
+            v2_1 = hp1_ic2_l + a2_hp1 * hp1_ic1_l + a3_hp1 * v3_1
+            hp1_ic1_l = 2.0 * v1_1 - hp1_ic1_l
+            hp1_ic2_l = 2.0 * v2_1 - hp1_ic2_l
+            hp1_l = tl - k1_hp * v1_1 - v2_1
+            v3_2 = hp1_l - hp2_ic2_l
+            v1_2 = a1_hp2 * hp2_ic1_l + a2_hp2 * v3_2
+            v2_2 = hp2_ic2_l + a2_hp2 * hp2_ic1_l + a3_hp2 * v3_2
+            hp2_ic1_l = 2.0 * v1_2 - hp2_ic1_l
+            hp2_ic2_l = 2.0 * v2_2 - hp2_ic2_l
+            tl = hp1_l - k2_hp * v1_2 - v2_2
 
         # Right channel
         ir = float(xr[i])
@@ -674,6 +705,19 @@ def eval_tape_machine_py(
             tr = (yde_r + hb_gain * (k_q * v1)) * out_g
         else:
             tr = yde_r * out_g
+        if use_hp:
+            v3_1 = tr - hp1_ic2_r
+            v1_1 = a1_hp1 * hp1_ic1_r + a2_hp1 * v3_1
+            v2_1 = hp1_ic2_r + a2_hp1 * hp1_ic1_r + a3_hp1 * v3_1
+            hp1_ic1_r = 2.0 * v1_1 - hp1_ic1_r
+            hp1_ic2_r = 2.0 * v2_1 - hp1_ic2_r
+            hp1_r = tr - k1_hp * v1_1 - v2_1
+            v3_2 = hp1_r - hp2_ic2_r
+            v1_2 = a1_hp2 * hp2_ic1_r + a2_hp2 * v3_2
+            v2_2 = hp2_ic2_r + a2_hp2 * hp2_ic1_r + a3_hp2 * v3_2
+            hp2_ic1_r = 2.0 * v1_2 - hp2_ic1_r
+            hp2_ic2_r = 2.0 * v2_2 - hp2_ic2_r
+            tr = hp1_r - k2_hp * v1_2 - v2_2
 
         wp = (wp + 1) & (TAPE_BUF_LEN - 1)
         buf_l[wp] = tl
@@ -1881,12 +1925,12 @@ def profile_tape_machine(
     wow_depth_est = float(wow_mag) / max(win_g, 1.0)
     flut_depth_est = (float(flut_mag) / max(win_g, 1.0)) / max(sinc_flut, 0.5)
 
-    # 2. Quiet (-28 dBFS) FM-invariant bass sweep -> IPS head_bump_hz & head_bump_db
+    # 2. Quiet (-28 dBFS) FM-invariant bass sweep -> IPS head_bump_hz, head_bump_db & subsonic dc_hpf_hz
     # Tones are spaced >= 18 Hz apart and integrated over +-8 Hz Bessel sideband windows
     # so wow & flutter FM introduces zero amplitude measurement bias.
     n_b = int(sr * 1.8)
     tb = np.arange(n_b, dtype=np.float64) / float(sr)
-    f_bass = np.array([34.0, 50.0, 66.0, 84.0, 104.0, 128.0, 156.0, 190.0])
+    f_bass = np.array([20.0, 38.0, 56.0, 74.0, 94.0, 118.0, 146.0, 180.0])
     f_all = np.concatenate([f_bass, np.array([520.0, 820.0])])
     rng = np.random.default_rng(7500)
     bass_probe = np.zeros(n_b, dtype=np.float64)
@@ -1913,9 +1957,14 @@ def profile_tape_machine(
     # Note: in Jiles-Atherton hysteresis, small-signal gain equals `hysteresis_c * output_gain`!
     small_sig_mid_g = 0.5 * (_band_gain(520.0) + _band_gain(820.0))
     bass_gains_db = np.array([20.0 * math.log10(max(_band_gain(f0) / max(small_sig_mid_g, 1e-6), 1e-4)) for f0 in f_bass])
-    k_hb = int(np.argmax(bass_gains_db))
+    # Head-bump peak lies in [38..180 Hz]; 20 Hz drop detects reproduce-head AC-coupling HPF!
+    k_hb = 1 + int(np.argmax(bass_gains_db[1:]))
     hb_hz_est = float(f_bass[k_hb])
     hb_db_est = float(np.clip(bass_gains_db[k_hb], 0.0, 10.0))
+    sub_drop_20_db = float(-bass_gains_db[0])
+    # 4th-order Butterworth HPF drop at 20 Hz: -10*log10(1 + (fc/20)^8) -> fc = 20 * (10^(drop/10) - 1)^(1/8)
+    has_dc_hpf = sub_drop_20_db > 3.5
+    dc_hpf_est = float(np.clip(20.0 * ((10.0 ** (sub_drop_20_db / 10.0) - 1.0) ** 0.125), 12.0, 90.0)) if has_dc_hpf else 0.0
 
     # 3. Multi-level hysteresis + HF self-erasure calibration signal & Rust-FFI coordinate fit
     n_c = int(sr * 2.2)
@@ -1925,7 +1974,14 @@ def profile_tape_machine(
         np.full(int(0.80 * sr), 0.50),
         np.full(n_c - int(1.35 * sr), 0.92),
     ])
-    cal_sig = (env * (0.65 * np.sin(2.0 * math.pi * 175.0 * tc) + 0.35 * np.sin(2.0 * math.pi * 4100.0 * tc))).astype(np.float32)
+    cal_sig = (
+        env
+        * (
+            0.22 * np.sin(2.0 * math.pi * 62.0 * tc)
+            + 0.48 * np.sin(2.0 * math.pi * 175.0 * tc)
+            + 0.30 * np.sin(2.0 * math.pi * 4100.0 * tc)
+        )
+    ).astype(np.float32)
     backend.settle(full=True)
     ref_cal_l, ref_cal_r = backend.render_stereo(cal_sig, cal_sig)
     if onset > 0:
@@ -1946,10 +2002,11 @@ def profile_tape_machine(
         (4.0, 24.0),     # [9] flutter_rate_hz
         (0.0, 16.0),     # [10] flutter_depth_samples
         (0.10, 3.5),     # [11] output_gain
+        (0.0, 120.0),    # [12] dc_hpf_hz (0 = off, else 4th-order Butterworth reproduce-head HPF)
     ]
 
-    def loss_fn(cand_12: np.ndarray) -> float:
-        ml, _ = eval_tape_machine(cal_sig, cal_sig, cand_12, sr=float(sr))
+    def loss_fn(cand_13: np.ndarray) -> float:
+        ml, _ = eval_tape_machine(cal_sig, cal_sig, cand_13, sr=float(sr))
         d = ref_cal_l[s_cal:] - ml[s_cal:]
         return float(np.mean(d * d))
 
@@ -1974,6 +2031,7 @@ def profile_tape_machine(
                         flut_hz,
                         flut_depth_est,
                         out_g_init,
+                        dc_hpf_est,
                     ],
                     dtype=np.float32,
                 )
@@ -1982,10 +2040,10 @@ def profile_tape_machine(
                     best_loss = val
                     best_p = p0
 
-    active = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-    coarse_scales = [0.35, 0.15, 0.18, 0.04, 1.4, 5.0, 0.4, 0.03, 0.5, 0.15, 0.2, 0.05]
+    active = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] + ([12] if has_dc_hpf else [])
+    coarse_scales = [0.35, 0.15, 0.18, 0.04, 1.4, 5.0, 0.4, 0.03, 0.5, 0.15, 0.2, 0.05] + ([4.0] if has_dc_hpf else [])
     best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, coarse_scales, n_rounds=5)
-    fine_scales = [0.06, 0.03, 0.04, 0.01, 0.25, 1.0, 0.08, 0.005, 0.08, 0.03, 0.04, 0.008]
+    fine_scales = [0.06, 0.03, 0.04, 0.01, 0.25, 1.0, 0.08, 0.005, 0.08, 0.03, 0.04, 0.008] + ([0.8] if has_dc_hpf else [])
     best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, fine_scales, n_rounds=6)
 
     # 4. Strictly Held-Out Stereo Verification
@@ -2001,7 +2059,8 @@ def profile_tape_machine(
     return {
         "fx_type": "tape_machine",
         "sr": int(sr),
-        "params_12": best_p,
+        "params_12": best_p[:12].copy(),
+        "params_13": best_p,
         "named_params": {
             "drive": round(float(best_p[0]), 4),
             "hysteresis_c": round(float(best_p[1]), 4),
@@ -2015,6 +2074,7 @@ def profile_tape_machine(
             "flutter_rate_hz": round(float(best_p[9]), 4),
             "flutter_depth_samples": round(float(best_p[10]), 3),
             "output_gain": round(float(best_p[11]), 4),
+            "dc_hpf_hz": round(float(best_p[12]), 2),
         },
         "held_out_metrics": metrics,
     }

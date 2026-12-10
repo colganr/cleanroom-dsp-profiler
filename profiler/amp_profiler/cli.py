@@ -22,6 +22,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 from pathlib import Path
 import numpy as np
@@ -624,6 +625,24 @@ def cmd_demo_studio_fx(args: argparse.Namespace) -> int:
     return 0
 
 
+def _apply_cli_set_params(backend, set_params: list[str] | None) -> None:
+    """Applies `--set-param PID=VALUE` or `--set-param 'Param Name=VALUE'` pairs cleanly."""
+    if not set_params:
+        return
+    params = backend.list_parameters()
+    for kv in set_params:
+        key_s, val_s = kv.split("=", 1)
+        key_s = key_s.strip()
+        val_f = float(val_s)
+        try:
+            pid = int(key_s)
+        except ValueError:
+            pid = _resolve_pid(params, None, key_s)
+            if pid is None:
+                raise ValueError(f"Parameter {key_s!r} not found on hosted plugin.")
+        backend.set_param(pid, val_f)
+
+
 def cmd_profile_studio_fx_au(args: argparse.Namespace) -> int:
     """Profiles an installed macOS `aufx` Studio FX AudioUnit into Pure-Rust v2.1 weights."""
     from .studio_fx_profiler import (
@@ -644,16 +663,26 @@ def cmd_profile_studio_fx_au(args: argparse.Namespace) -> int:
         "fuzz_rectifier": profile_fuzz_rectifier,
     }
     au = MacOSAudioUnitBackend(args.type, args.subtype, args.mfg, sr=args.sr)
-    for kv in args.set_param or []:
-        pid_s, val_s = kv.split("=", 1)
-        au.set_param(int(pid_s), float(val_s))
+    _apply_cli_set_params(au, args.set_param)
     au.settle(full=True)
 
     onset = au.probe_onset_latency()[0] if args.auto_onset else int(args.onset)
     cap = dispatch[args.fx_type](au, sr=args.sr, onset=onset)
     m = cap["held_out_metrics"]
+    if args.name:
+        m = dataclasses.replace(m, label=str(args.name))
     print(format_scorecard_markdown([m]) + "\n")
-    print(json.dumps({"fx_type": args.fx_type, "onset_samples": onset, "named_params": cap["named_params"]}, indent=2))
+    print(
+        json.dumps(
+            {
+                "name": args.name or m.label,
+                "fx_type": args.fx_type,
+                "onset_samples": onset,
+                "named_params": cap["named_params"],
+            },
+            indent=2,
+        )
+    )
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -752,9 +781,7 @@ def cmd_profile_synth_clap(args: argparse.Namespace) -> int:
             pid_i = _resolve_pid(params, None, k_name)
             if pid_i is not None:
                 clap.set_param(pid_i, float(v_init))
-        for kv in args.set_param or []:
-            pid_s, val_s = kv.split("=", 1)
-            clap.set_param(int(pid_s), float(val_s))
+        _apply_cli_set_params(clap, args.set_param)
         if cfg.get("init_params") or args.set_param:
             clap.settle(full=True)
         ctrl = cfg.get("synth_controls", {})
@@ -824,17 +851,26 @@ def cmd_profile_studio_fx_clap(args: argparse.Namespace) -> int:
     }
     cpath, pid, pidx = _resolve_clap_target(args.path, args.plugin_id, args.plugin_index)
     with ClapHostBackend(cpath, plugin_id=pid, plugin_index=pidx, sr=args.sr) as clap:
-        for kv in args.set_param or []:
-            pid_s, val_s = kv.split("=", 1)
-            clap.set_param(int(pid_s), float(val_s))
-            clap.settle(full=True)
+        _apply_cli_set_params(clap, args.set_param)
         clap.settle(full=True)
 
         onset = clap.probe_onset_latency()[0] if args.auto_onset else int(args.onset)
         cap = dispatch[args.fx_type](clap, sr=args.sr, onset=onset)
         m = cap["held_out_metrics"]
+        if args.name:
+            m = dataclasses.replace(m, label=str(args.name))
         print(format_scorecard_markdown([m]) + "\n")
-        print(json.dumps({"fx_type": args.fx_type, "onset_samples": onset, "named_params": cap["named_params"]}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "name": args.name or m.label,
+                    "fx_type": args.fx_type,
+                    "onset_samples": onset,
+                    "named_params": cap["named_params"],
+                },
+                indent=2,
+            )
+        )
 
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -893,7 +929,8 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         choices=["chorus_flanger", "phaser", "fdn_reverb", "program_dynamics", "tape_machine", "fuzz_rectifier"],
     )
-    p_fclap.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE pairs before capture")
+    p_fclap.add_argument("--name", default=None, help="Optional display label for scorecard output")
+    p_fclap.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE or 'Param Name=VALUE' pairs before capture")
     p_fclap.add_argument("--onset", type=int, default=0)
     p_fclap.add_argument("--auto-onset", action="store_true")
     p_fclap.add_argument("--out-dir", default="captures/studio_fx_clap")
@@ -978,7 +1015,8 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         choices=["chorus_flanger", "phaser", "fdn_reverb", "program_dynamics", "tape_machine", "fuzz_rectifier"],
     )
-    p_psfx.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE pairs before capture")
+    p_psfx.add_argument("--name", default=None, help="Optional display label for scorecard output")
+    p_psfx.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE or 'Param Name=VALUE' pairs before capture")
     p_psfx.add_argument("--onset", type=int, default=0)
     p_psfx.add_argument("--auto-onset", action="store_true")
     p_psfx.add_argument("--out-dir", default="captures/studio_fx_au")

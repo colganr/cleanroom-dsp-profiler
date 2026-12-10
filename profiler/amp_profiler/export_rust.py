@@ -158,6 +158,9 @@ def export_studio_fx_rust_weights(
         if fx_type not in _STUDIO_FX_PARAM_KEYS:
             raise ValueError(f"Unsupported v2.1 studio fx_type: {fx_type!r}")
         arr_key, ctor_hint = _STUDIO_FX_PARAM_KEYS[fx_type]
+        if fx_type == "tape_machine" and "params_13" in cap:
+            arr_key = "params_13"
+            ctor_hint = "TapeMachineParams::from_slice_13"
         vec = np.asarray(cap[arr_key], dtype=np.float32)
         const_name = f"{prefix}_{fx_type.upper()}_PARAMS"
         lines.append(f"// Load via `cleanroom_dsp::studio_fx::{ctor_hint}(&{const_name})`")
