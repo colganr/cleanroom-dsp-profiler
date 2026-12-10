@@ -1093,6 +1093,47 @@ pub unsafe extern "C" fn cleanroom_eval_fdn_reverb_v2(
     0
 }
 
+/// Evaluates [`studio_fx::ModulatedFdnReverbEngine`] with v2.5.1 14-float params
+/// (including Send, ADAA Send Rail, and wet-return 2-pole High-Cut LPF / 1-pole Low-Cut HPF).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_14` to `14` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_fdn_reverb_v3(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_14: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_14.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_14, studio_fx::FDN_PARAMS_V3_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::ModulatedFdnReverbEngine::new(sr);
+    eng.params = studio_fx::FdnReverbParams::from_slice_14(p);
+    for i in 0..n {
+        let (yl, yr) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = yl;
+        or_[i] = yr;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1780,6 +1821,53 @@ mod tests {
         assert!(
             (v - expected).abs() < 1e-5,
             "3x3x3 mismatch: {v} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn test_fdn_v3_wet_lpf_hpf_bypass_and_rolloff() {
+        use crate::studio_fx::{FdnReverbParams, ModulatedFdnReverbEngine};
+
+        let sr = 48_000.0_f32;
+        // 1. Default wet_lpf_hz=20k / wet_hpf_hz=20 must match from_slice_12 bit-exact
+        let p12 = [
+            480.0_f32, 1.0, 2.0, 1.2, 2400.0, 0.6, 0.7, 5.0, 0.0, 0.8, 1.0, 100.0,
+        ];
+        let mut e_ref = ModulatedFdnReverbEngine::new(sr);
+        e_ref.params = FdnReverbParams::from_slice_12(&p12);
+        let mut e_v3 = ModulatedFdnReverbEngine::new(sr);
+        e_v3.params = FdnReverbParams::from_slice_14(&[
+            480.0, 1.0, 2.0, 1.2, 2400.0, 0.6, 0.7, 5.0, 0.0, 0.8, 1.0, 100.0, 20_000.0, 20.0,
+        ]);
+        for i in 0..4096 {
+            let x = if i == 0 { 1.0_f32 } else { 0.0 };
+            let (rl, rr) = e_ref.process_sample(x, x);
+            let (vl, vr) = e_v3.process_sample(x, x);
+            assert_eq!(rl, vl);
+            assert_eq!(rr, vr);
+        }
+
+        // 2. wet_lpf_hz = 1000 Hz must strongly darken an 8 kHz burst (>20 dB attenuation vs open)
+        let mut e_open = ModulatedFdnReverbEngine::new(sr);
+        e_open.params = FdnReverbParams::from_slice_12(&p12);
+        let mut e_dark = ModulatedFdnReverbEngine::new(sr);
+        e_dark.params = FdnReverbParams::from_slice_12(&p12);
+        e_dark.params.wet_lpf_hz = 1_000.0;
+        let mut e_o = 0.0_f64;
+        let mut e_d = 0.0_f64;
+        for i in 0..8192 {
+            let x = 0.3_f32 * (2.0 * std::f32::consts::PI * 8_000.0 * (i as f32) / sr).sin();
+            let (ol, _) = e_open.process_sample(x, x);
+            let (dl, _) = e_dark.process_sample(x, x);
+            if i >= 2048 {
+                e_o += (ol as f64) * (ol as f64);
+                e_d += (dl as f64) * (dl as f64);
+            }
+        }
+        let atten_db = 10.0 * ((e_o + 1e-18) / (e_d + 1e-18)).log10();
+        assert!(
+            atten_db > 20.0,
+            "2-pole wet_lpf_hz=1kHz should attenuate 8kHz by >20 dB, got {atten_db:.2} dB"
         );
     }
 }

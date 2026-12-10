@@ -424,10 +424,11 @@ const DIFF_LEN_L: [usize; 2] = [149, 307];
 const DIFF_LEN_R: [usize; 2] = [211, 419];
 pub const FDN_PARAMS_LEN: usize = 10;
 pub const FDN_PARAMS_V2_LEN: usize = 12;
+pub const FDN_PARAMS_V3_LEN: usize = 14;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FdnReverbParams {
-    pub pre_delay_samples: f32, // [0]: 0.0 .. 3800.0
+    pub pre_delay_samples: f32, // [0]: 0.0 .. 7800.0
     pub room_size: f32,         // [1]: 0.25 .. 1.30
     pub t60_low_s: f32,         // [2]: 0.15 .. 30.0
     pub t60_high_s: f32,        // [3]: 0.10 .. 20.0
@@ -439,6 +440,8 @@ pub struct FdnReverbParams {
     pub wet_gain: f32,          // [9]: post-tank Return level
     pub send_gain: f32,         // [10]: pre-tank Send level (pulling to 0 lets tails ring out!)
     pub send_sat_rail: f32,     // [11]: >= 20.0 = linear send, < 20.0 = 1st-order ADAA tank drive
+    pub wet_lpf_hz: f32,        // [12]: >= 19_000.0 = bypass, else 2-pole wet return high-cut LPF
+    pub wet_hpf_hz: f32,        // [13]: <= 25.0 = bypass, else 1-pole wet return low-cut HPF
 }
 
 impl Default for FdnReverbParams {
@@ -456,6 +459,8 @@ impl Default for FdnReverbParams {
             wet_gain: 0.35,
             send_gain: 1.0,
             send_sat_rail: 100.0,
+            wet_lpf_hz: 20_000.0,
+            wet_hpf_hz: 20.0,
         }
     }
 }
@@ -478,6 +483,8 @@ impl FdnReverbParams {
             wet_gain: p[9],
             send_gain: 1.0,
             send_sat_rail: 100.0,
+            wet_lpf_hz: 20_000.0,
+            wet_hpf_hz: 20.0,
         }
     }
 
@@ -498,6 +505,30 @@ impl FdnReverbParams {
             wet_gain: p[9],
             send_gain: p[10],
             send_sat_rail: p[11],
+            wet_lpf_hz: 20_000.0,
+            wet_hpf_hz: 20.0,
+        }
+    }
+
+    pub fn from_slice_14(p: &[f32]) -> Self {
+        if p.len() < FDN_PARAMS_V3_LEN {
+            return Self::from_slice_12(p);
+        }
+        Self {
+            pre_delay_samples: p[0],
+            room_size: p[1],
+            t60_low_s: p[2],
+            t60_high_s: p[3],
+            crossover_hz: p[4],
+            diffusion: p[5],
+            mod_rate_hz: p[6],
+            mod_depth_samples: p[7],
+            dry_gain: p[8],
+            wet_gain: p[9],
+            send_gain: p[10],
+            send_sat_rail: p[11],
+            wet_lpf_hz: p[12],
+            wet_hpf_hz: p[13],
         }
     }
 }
@@ -519,6 +550,14 @@ pub struct ModulatedFdnReverbEngine {
     mod_phase: f32,
     send_adaa_prev_l: f32,
     send_adaa_prev_r: f32,
+    wet_lp1_l: f32,
+    wet_lp2_l: f32,
+    wet_lp1_r: f32,
+    wet_lp2_r: f32,
+    wet_hp_x_l: f32,
+    wet_hp_y_l: f32,
+    wet_hp_x_r: f32,
+    wet_hp_y_r: f32,
 }
 
 impl ModulatedFdnReverbEngine {
@@ -540,6 +579,14 @@ impl ModulatedFdnReverbEngine {
             mod_phase: 0.0,
             send_adaa_prev_l: 0.0,
             send_adaa_prev_r: 0.0,
+            wet_lp1_l: 0.0,
+            wet_lp2_l: 0.0,
+            wet_lp1_r: 0.0,
+            wet_lp2_r: 0.0,
+            wet_hp_x_l: 0.0,
+            wet_hp_y_l: 0.0,
+            wet_hp_x_r: 0.0,
+            wet_hp_y_r: 0.0,
         }
     }
 
@@ -558,6 +605,14 @@ impl ModulatedFdnReverbEngine {
         self.mod_phase = 0.0;
         self.send_adaa_prev_l = 0.0;
         self.send_adaa_prev_r = 0.0;
+        self.wet_lp1_l = 0.0;
+        self.wet_lp2_l = 0.0;
+        self.wet_lp1_r = 0.0;
+        self.wet_lp2_r = 0.0;
+        self.wet_hp_x_l = 0.0;
+        self.wet_hp_y_l = 0.0;
+        self.wet_hp_x_r = 0.0;
+        self.wet_hp_y_r = 0.0;
     }
 
     #[inline(always)]
@@ -641,8 +696,34 @@ impl ModulatedFdnReverbEngine {
         }
 
         // Orthogonal stereo decorrelated tap sum
-        let wet_l = (taps[0] - taps[2] + taps[4] - taps[6]) * 0.5_f32;
-        let wet_r = (taps[1] - taps[3] + taps[5] - taps[7]) * 0.5_f32;
+        let mut wet_l = (taps[0] - taps[2] + taps[4] - taps[6]) * 0.5_f32;
+        let mut wet_r = (taps[1] - taps[3] + taps[5] - taps[7]) * 0.5_f32;
+
+        // 5. Optional zero-libm wet-path 2-pole High-Cut LPF & 1-pole Low-Cut HPF
+        if p.wet_lpf_hz < 19_000.0_f32 {
+            let fc_lp = p.wet_lpf_hz.clamp(200.0_f32, sr_safe * 0.44_f32);
+            let a_lp = fast_exp(-2.0_f32 * PI * fc_lp / sr_safe);
+            let b_lp = 1.0_f32 - a_lp;
+            self.wet_lp1_l = a_lp * self.wet_lp1_l + b_lp * wet_l;
+            self.wet_lp2_l = a_lp * self.wet_lp2_l + b_lp * self.wet_lp1_l;
+            wet_l = self.wet_lp2_l;
+            self.wet_lp1_r = a_lp * self.wet_lp1_r + b_lp * wet_r;
+            self.wet_lp2_r = a_lp * self.wet_lp2_r + b_lp * self.wet_lp1_r;
+            wet_r = self.wet_lp2_r;
+        }
+        if p.wet_hpf_hz > 25.0_f32 {
+            let fc_hp = p.wet_hpf_hz.clamp(25.0_f32, 2_000.0_f32);
+            let a_hp = fast_exp(-2.0_f32 * PI * fc_hp / sr_safe);
+            let y_hl = a_hp * (self.wet_hp_y_l + wet_l - self.wet_hp_x_l);
+            self.wet_hp_x_l = wet_l;
+            self.wet_hp_y_l = y_hl;
+            wet_l = y_hl;
+            let y_hr = a_hp * (self.wet_hp_y_r + wet_r - self.wet_hp_x_r);
+            self.wet_hp_x_r = wet_r;
+            self.wet_hp_y_r = y_hr;
+            wet_r = y_hr;
+        }
+
         (
             p.dry_gain * in_l + p.wet_gain * wet_l,
             p.dry_gain * in_r + p.wet_gain * wet_r,

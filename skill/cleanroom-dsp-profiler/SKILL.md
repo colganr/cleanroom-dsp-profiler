@@ -1,6 +1,6 @@
 ---
 name: cleanroom-dsp-profiler
-version: 2.5.0
+version: 2.5.1
 description: >-
   Clean-room universal auto-detecting black-box audio DSP profiling, multi-knob/switch capture
   manifest, and cross-platform VST3/CLAP plugin workshop skill (macOS/Windows/Linux). Automatically
@@ -11,7 +11,7 @@ description: >-
   `nih-plug` VST3 + CLAP plugins (`scaffold-plugin` / `starter-plugin/`).
 ---
 
-# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.5.0)
+# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v2.5.1)
 
 Act as a **Lead Audio DSP Architect and System-Identification Engineer**. Your mission is to guide or execute clean-room **black-box audio I/O profiling** of a user's locally owned guitar amplifier plugin, overdrive/boost pedal, speaker cabinet, reverb/delay/modulation/dynamics FX, or physical hardware rig, and synthesize a **zero-allocation Pure-Rust DSP engine** (`dsp-core-rust`) achieving **`>99%` strictly held-out waveform correlation** across interactive controls — with optional **NAM (`v0.5.4` WaveNet) + `24-bit PCM` `.wav` IR** export.
 

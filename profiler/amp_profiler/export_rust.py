@@ -161,6 +161,9 @@ def export_studio_fx_rust_weights(
         if fx_type == "tape_machine" and "params_13" in cap:
             arr_key = "params_13"
             ctor_hint = "TapeMachineParams::from_slice_13"
+        elif fx_type == "fdn_reverb" and "params_14" in cap:
+            arr_key = "params_14"
+            ctor_hint = "FdnReverbParams::from_slice_14"
         elif fx_type == "fdn_reverb" and "params_12" in cap:
             arr_key = "params_12"
             ctor_hint = "FdnReverbParams::from_slice_12"
@@ -229,8 +232,8 @@ def _sanitize_ident(raw: str) -> str:
 _ENGINE_RUST_META: dict[str, tuple[str, str, int, list[tuple[str, str]]]] = {
     "fdn_reverb": (
         "FdnReverbParams",
-        "from_slice_12",
-        12,
+        "from_slice_14",
+        14,
         [
             ("pre_delay_samples", "f32"),
             ("room_size", "f32"),
@@ -244,6 +247,8 @@ _ENGINE_RUST_META: dict[str, tuple[str, str, int, list[tuple[str, str]]]] = {
             ("wet_gain", "f32"),
             ("send_gain", "f32"),
             ("send_sat_rail", "f32"),
+            ("wet_lpf_hz", "f32"),
+            ("wet_hpf_hz", "f32"),
         ],
     ),
     "chorus_flanger": (
@@ -378,7 +383,9 @@ def export_interactive_studio_fx_rust_weights(
 
     base_arr = np.asarray(manifest["base_params"]["array"], dtype=np.float32)
     if engine == "fdn_reverb" and len(base_arr) == 10:
-        base_arr = np.concatenate([base_arr, np.array([1.0, 100.0], dtype=np.float32)])
+        base_arr = np.concatenate([base_arr, np.array([1.0, 100.0, 20000.0, 20.0], dtype=np.float32)])
+    elif engine == "fdn_reverb" and len(base_arr) == 12:
+        base_arr = np.concatenate([base_arr, np.array([20000.0, 20.0], dtype=np.float32)])
     elif engine == "tape_machine" and len(base_arr) == 12:
         base_arr = np.concatenate([base_arr, np.array([20.0], dtype=np.float32)])
     if len(base_arr) != expected_len:
@@ -409,12 +416,17 @@ def export_interactive_studio_fx_rust_weights(
         f"    let mut p = {struct_name}::{ctor_name}(&{prefix}_BASE_PARAMS);",
     ]
 
+    # Emit all `set` targets before `mul` targets so independent knobs sharing a field
+    # (e.g. Wet Level `set wet_gain` + Decay `mul wet_gain`) always compose in deterministic order.
+    set_blocks: list[str] = []
+    mul_blocks: list[str] = []
     for idx, ctrl in enumerate(controls):
         cid_ident = _sanitize_ident(str(ctrl["id"]))
         targets = ctrl.get("targets", [])
         if not targets:
             continue
-        apply_lines.append(f"    if let Some(&v) = norms.get({idx}) {{")
+        set_stmts: list[str] = []
+        mul_stmts: list[str] = []
         for tgt in targets:
             field = str(tgt["field"])
             if field not in field_types:
@@ -430,16 +442,21 @@ def export_interactive_studio_fx_rust_weights(
             ftype = field_types[field]
             if ftype == "f32":
                 if mode == "mul":
-                    apply_lines.append(f"        p.{field} *= eval_lut(&{const_name}, v);")
+                    mul_stmts.append(f"        p.{field} *= eval_lut(&{const_name}, v);")
                 else:
-                    apply_lines.append(f"        p.{field} = eval_lut(&{const_name}, v);")
+                    set_stmts.append(f"        p.{field} = eval_lut(&{const_name}, v);")
             elif ftype == "usize":
-                apply_lines.append(
+                set_stmts.append(
                     f"        p.{field} = eval_lut(&{const_name}, v).round().max(0.0) as usize;"
                 )
             elif ftype == "bool":
-                apply_lines.append(f"        p.{field} = eval_lut(&{const_name}, v) >= 0.5;")
-        apply_lines.append("    }")
+                set_stmts.append(f"        p.{field} = eval_lut(&{const_name}, v) >= 0.5;")
+        if set_stmts:
+            set_blocks.append(f"    if let Some(&v) = norms.get({idx}) {{\n" + "\n".join(set_stmts) + "\n    }")
+        if mul_stmts:
+            mul_blocks.append(f"    if let Some(&v) = norms.get({idx}) {{\n" + "\n".join(mul_stmts) + "\n    }")
+    apply_lines.extend(set_blocks)
+    apply_lines.extend(mul_blocks)
 
     apply_lines.append("    p")
     apply_lines.append("}")

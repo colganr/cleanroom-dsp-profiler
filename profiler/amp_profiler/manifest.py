@@ -437,8 +437,14 @@ def build_studio_fx_manifest(
     if base_params_override is not None:
         arr = np.asarray(base_params_override, dtype=np.float32)
     elif fx_type == "fdn_reverb":
-        p10 = np.asarray(base_capture["params_10"], dtype=np.float32)
-        arr = np.concatenate([p10, np.array([1.0, 100.0], dtype=np.float32)])
+        if "params_14" in base_capture:
+            arr = np.asarray(base_capture["params_14"], dtype=np.float32)
+        elif "params_12" in base_capture:
+            p12 = np.asarray(base_capture["params_12"], dtype=np.float32)
+            arr = np.concatenate([p12, np.array([20000.0, 20.0], dtype=np.float32)])
+        else:
+            p10 = np.asarray(base_capture["params_10"], dtype=np.float32)
+            arr = np.concatenate([p10, np.array([1.0, 100.0, 20000.0, 20.0], dtype=np.float32)])
     elif fx_type == "tape_machine" and "params_13" in base_capture:
         arr = np.asarray(base_capture["params_13"], dtype=np.float32)
     else:
@@ -449,6 +455,9 @@ def build_studio_fx_manifest(
     if fx_type == "fdn_reverb" and len(arr) >= 12:
         named["send_gain"] = round(float(arr[10]), 5)
         named["send_sat_rail"] = round(float(arr[11]), 4)
+    if fx_type == "fdn_reverb" and len(arr) >= 14:
+        named["wet_lpf_hz"] = round(float(arr[12]), 1)
+        named["wet_hpf_hz"] = round(float(arr[13]), 1)
 
     ctrl_list: list[dict[str, Any]] = []
     if controls:
