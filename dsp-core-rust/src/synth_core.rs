@@ -1143,8 +1143,8 @@ impl CleanroomSynthEngine {
             if self.params.phase_retrigger {
                 let n_uni = self.params.unison_voices.clamp(1, MAX_UNISON);
                 let p_spread = self.params.unison_phase_spread.clamp(0.0, 1.0);
-                for u in 0..MAX_UNISON {
-                    v.uni_phases[u] = if u < n_uni && n_uni > 1 {
+                for (u, ph) in v.uni_phases.iter_mut().enumerate() {
+                    *ph = if u < n_uni && n_uni > 1 {
                         ((u as f32) / (n_uni as f32)) * p_spread
                     } else {
                         0.0
@@ -1278,22 +1278,19 @@ impl CleanroomSynthEngine {
             } else {
                 let spread = p.unison_stereo_spread.clamp(0.0, 1.0);
                 let inv_span = 2.0_f32 / ((n_uni - 1) as f32);
-                for u in 0..n_uni {
+                for (u, ph) in v.uni_phases.iter_mut().enumerate().take(n_uni) {
                     let pos = (u as f32) * inv_span - 1.0_f32; // symmetric [-1 .. +1]
                     let det_cents = pos * (0.5_f32 * p.unison_detune_cents);
                     let u_inc = base_inc * fast_exp2(det_cents * (1.0_f32 / 1200.0_f32));
-                    let (wp, win) = apply_phase_warp(
-                        v.uni_phases[u] + pm_cycles,
-                        p.osc1_warp_mode,
-                        p.osc1_warp_amount,
-                    );
+                    let (wp, win) =
+                        apply_phase_warp(*ph + pm_cycles, p.osc1_warp_mode, p.osc1_warp_amount);
                     let s = self.wavetable.sample(frame_eff, wp, u_inc * sync_mult)
                         * win
                         * p.osc1_level
                         * uni_norm;
-                    v.uni_phases[u] += u_inc;
-                    if v.uni_phases[u] >= 1.0 {
-                        v.uni_phases[u] -= 1.0;
+                    *ph += u_inc;
+                    if *ph >= 1.0 {
+                        *ph -= 1.0;
                     }
                     // Equal-power stereo pan spread (alternate L/R pairs)
                     let pan_pos = pos * spread; // [-1..+1]
