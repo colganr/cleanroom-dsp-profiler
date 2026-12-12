@@ -177,6 +177,11 @@ class RustDspBridge:
                 self.lib.cleanroom_eval_console_eq.argtypes = stereo_sig
                 self.lib.cleanroom_eval_console_eq.restype = ctypes.c_int
 
+            self._has_rotary_speaker = hasattr(self.lib, "cleanroom_eval_rotary_speaker")
+            if self._has_rotary_speaker:
+                self.lib.cleanroom_eval_rotary_speaker.argtypes = stereo_sig
+                self.lib.cleanroom_eval_rotary_speaker.restype = ctypes.c_int
+
             self._has_tube_spine = hasattr(self.lib, "cleanroom_eval_tube_spine_preamp")
             if self._has_tube_spine:
                 spine_sig = [_FP, ctypes.c_size_t, ctypes.c_float, _FP, _FP]
@@ -696,6 +701,14 @@ class RustDspBridge:
         if len(p) >= 13 and getattr(self, "_has_tape_v2", False):
             return self._call_stereo_v21("cleanroom_eval_tape_machine_v2", 13, in_l, in_r, p[:13], sr)
         return self._call_stereo_v21("cleanroom_eval_tape_machine", 12, in_l, in_r, p[:12], sr)
+
+    def eval_rotary_speaker(
+        self, in_l: np.ndarray, in_r: np.ndarray, params_16: np.ndarray, sr: float = 48_000.0
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not getattr(self, "_has_rotary_speaker", False):
+            raise AttributeError("Compiled cleanroom_dsp predates v3.1 (missing cleanroom_eval_rotary_speaker).")
+        p = np.ascontiguousarray(params_16, dtype=np.float32)
+        return self._call_stereo_v21("cleanroom_eval_rotary_speaker", 16, in_l, in_r, p[:16], sr)
 
     def eval_fuzz_rectifier(
         self, x_in: np.ndarray, params_10: np.ndarray, sr: float = 48_000.0

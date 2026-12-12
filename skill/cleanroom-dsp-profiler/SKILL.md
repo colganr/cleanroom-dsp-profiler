@@ -1,19 +1,20 @@
 ---
 name: cleanroom-dsp-profiler
-version: 3.0.0
+version: 3.1.0
 description: >-
   Clean-room universal auto-detecting black-box audio DSP profiling, multi-stage SignalChain
   manifest (`schema_version 2.0`), and cross-platform VST3/CLAP plugin workshop skill
   (macOS/Windows/Linux). Automatically classifies any device (`auto-profile`: hybrid
   TubeSpine+KONE tube amps, overdrive/fuzz pedals, true-stereo 2x2 convolution rooms/plates,
-  6-band console EQs, FDN reverbs, BBD delays, chorus/flanger, phasers, implicit-feedback &
-  split-band compressors, tape machines, and polyphonic/monophonic MIDI synths), screens active
-  rotary knobs & toggle switches acoustically, sweeps multi-step taper/Bode/FIR/weight laws,
-  exports `capture_manifest.json` + Pure-Rust `CapturedDspEngine`, and scaffolds custom-skinned
-  `nih-plug` VST3 + CLAP plugins (`scaffold-plugin` / `starter-plugin/`).
+  6-band console EQs, dual-rotor Leslie rotary speakers, FDN reverbs with sub-band EDC perceptual
+  scoring, BBD delays, chorus/flanger, phasers, implicit-feedback & split-band compressors, tape
+  machines, and polyphonic/monophonic MIDI synths), screens active rotary knobs & toggle switches
+  acoustically, sweeps multi-step taper/Bode/FIR/weight laws, exports `capture_manifest.json` +
+  Pure-Rust `CapturedDspEngine`, and scaffolds custom-skinned `nih-plug` VST3 + CLAP plugins
+  (`scaffold-plugin` / `starter-plugin/`).
 ---
 
-# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v3.0.0)
+# Clean-Room DSP Profiler (`cleanroom-dsp-profiler` v3.1.0)
 
 Act as a **Lead Audio DSP Architect and System-Identification Engineer**. Your mission is to guide or execute clean-room **black-box audio I/O profiling** of a user's locally owned guitar amplifier plugin, overdrive/boost pedal, speaker cabinet, reverb/delay/modulation/dynamics FX, or physical hardware rig, and synthesize a **zero-allocation Pure-Rust DSP engine** (`dsp-core-rust`) achieving **`>99%` strictly held-out waveform correlation** across interactive controls — with optional **NAM (`v0.5.4` WaveNet) + `24-bit PCM` `.wav` IR** export.
 
@@ -33,7 +34,7 @@ Before starting a profiling run, confirm these four items if not already specifi
    - **Category F — Harmonic / Optical Tremolo & Modulation FX**: `HarmonicTremoloEngine` (`profile_harmonic_tremolo`) — `2 kHz` carrier RMS-envelope FFT + parabolic LFO speed extraction, non-overlapping impulse-train SVD dual crossover FIRs (`psi_0`, `psi_1`), optional **cathode-bias envelope throb**, and phase-locked tube saturation at `Intensity = 0.0`.
    - **Category G — Envelope Filter (Auto-Wah), Compressor & Console EQ**: `EnvelopeFilterEngine` (`profile_envelope_filter`: `1e-3` impulse Q sweep + Rust-accelerated 14-param OR **`v1.2` 17-param 2-state CdS photocell dark-history memory + internal OTA nonlinear ZDF TPT SVF** optimizer) and `StudioCompressorEngine` (`profile_compressor`: stepped-sine static transfer curve + step-envelope attack/release ballistics, hoisted zero-`libm` coefficients).
    - **Category H — Polyphonic Wavetable, VA Subtractive, Stereo Unison & FM/PM Synthesizers (`v2.0`)**: `CleanroomSynthEngine` (`synth_profiler.py`) — sample-accurate MIDI `aumu`/`aumf` + true-stereo capture of onset-anchored 2D mipmapped wavetable harmonics, 4 nonlinear self-oscillating ZDF filter topologies (`Ladder24`, `Svf12`, `Diode24`, `Comb`), window-matched 6-stage curved DADSR envelopes, up to `8`-voice detuned stereo unison + analog drift, and analytical Bessel `J_n(β)` 2-op FM/PM sideband identification (`cleanroom-profiler profile-synth-au` / `demo-synth` / `export-synth-midi`).
-   - **Category I — True-Stereo 2×2 Convolution, Console EQ, Studio Modulation, FDN v4, Implicit-Feedback Dynamics, Tape, Fuzz & Reorderable `SignalChain` (`v2.1 – v3.0`)**: `stereo_conv_reverb.rs`, `console_eq.rs`, `studio_fx.rs` + `stereo_conv_profiler.py`, `console_eq_profiler.py`, `studio_fx_profiler.py` — `StereoConvReverbEngine` (zero-latency 2×2 partitioned SVD convolution + ToF movable mics), `ConsoleEqEngine` (6-band zero-`libm` RBJ biquad EQ), `ChorusFlangerEngine` (24-impulse sparse delay tracker + always-on LFO sync), `PhaserEngine` (`2..12`-stage staggered TPT allpass + Uni-Vibe), `ModulatedFdnReverbEngine` v4 (`8×8` Householder FDN + wet LPF/HPF + `stereo_width`), `ProgramDynamicsEngine` v2 (closed-form implicit feedback + 8-pt static curve + sidechain tilt + split-band HF exciter + THD rail fit), `TapeMachineEngine` (RK2 Jiles–Atherton + DC HPF + wow/flutter), `FuzzRectifierEngine`, and `schema_version 2.0` reorderable `SignalChain` manifests.
+   - **Category I — True-Stereo 2×2 Convolution, Console EQ, Dual-Rotor Leslie Rotary, Studio Modulation, FDN v4 (w/ Sub-Band EDC Perceptual Scoring), Implicit-Feedback Dynamics, Tape, Fuzz & Reorderable `SignalChain` (`v2.1 – v3.1`)**: `stereo_conv_reverb.rs`, `console_eq.rs`, `rotary_speaker.rs`, `studio_fx.rs` + `stereo_conv_profiler.py`, `console_eq_profiler.py`, `rotary_profiler.py`, `studio_fx_profiler.py` — `StereoConvReverbEngine` (zero-latency 2×2 partitioned SVD convolution + ToF movable mics), `ConsoleEqEngine` (6-band zero-`libm` RBJ biquad EQ), `RotarySpeakerEngine` (LR2 crossover + dual-rotor Horn/Drum Doppler FM + directional AM + off-axis HF LPF + ADAA tube drive), `ChorusFlangerEngine` (24-impulse sparse delay tracker + always-on LFO sync), `PhaserEngine` (`2..12`-stage staggered TPT allpass + Uni-Vibe), `ModulatedFdnReverbEngine` v4 (`8×8` Householder FDN + wet LPF/HPF + `stereo_width` + 4-band Schroeder EDC/RT60 perceptual scoring), `ProgramDynamicsEngine` v2 (closed-form implicit feedback + 8-pt static curve + sidechain tilt + split-band HF exciter + THD rail fit), `TapeMachineEngine` (RK2 Jiles–Atherton + DC HPF + wow/flutter), `FuzzRectifierEngine`, and `schema_version 2.0` reorderable `SignalChain` manifests.
    - *(Note: When exporting static `.nam` WaveNet profiles in Guardrail 7, still auto-bypass Categories D–I because static `.nam` files are mono, time-invariant, `< 64 ms` models.)*
 2. **Profiling Backend (Cross-Platform):**
    - **Backend 1 — Universal Live Headless CLAP 1.2 Host (`Windows / Linux / macOS`)**: Zero-dependency Pure-Rust CLAP host (`ClapHostBackend`, `list-claps`, `discover-clap`, `profile-amp-clap`, `profile-synth-clap`, `profile-studio-fx-clap`) supporting unattended multi-knob sweeps, true stereo, multi-port sidechain, dynamic parameter rescans, and sample-accurate MIDI / CLAP note events on all three OSes.

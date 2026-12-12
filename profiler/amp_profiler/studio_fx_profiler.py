@@ -1833,6 +1833,189 @@ def fit_fdn_wet_lpf_hz(
     return round(best_fc, 1)
 
 
+def compute_reverb_perceptual_metrics(
+    ref_ir_l: np.ndarray,
+    ref_ir_r: np.ndarray,
+    est_ir_l: np.ndarray,
+    est_ir_r: np.ndarray,
+    ref_val_l: np.ndarray,
+    ref_val_r: np.ndarray,
+    est_val_l: np.ndarray,
+    est_val_r: np.ndarray,
+    val_in_l: np.ndarray,
+    val_in_r: np.ndarray,
+    ref_dry_gain: float,
+    est_dry_gain: float,
+    sr: int = SR_DEFAULT,
+) -> dict[str, Any]:
+    """
+    Phase-invariant perceptual evaluation for modulated algorithmic / FDN reverbs.
+
+    Sample-by-sample waveform correlation is physically uninformative when internal
+    LFO tank modulation randomizes instantaneous tail phase. This scorer evaluates
+    the four acoustic dimensions listeners actually hear:
+      1. 4-band Schroeder Energy Decay Curve (EDC) MAE & per-band RT60 error
+         (`60–300 Hz`, `300–1200 Hz`, `1200–4800 Hz`, `4800–14000 Hz`).
+      2. Held-out musical wet-tail 20 ms RMS envelope correlation (`wet_env_corr_pct`).
+      3. Held-out musical wet-tail 28-band 1/3-octave spectral balance MAE (`wet_spec_mae_db`).
+      4. Held-out wet-tail RMS loudness delta (`wet_rms_delta_db`) and stereo width parity.
+    """
+    n_ir = min(len(ref_ir_l), len(ref_ir_r), len(est_ir_l), len(est_ir_r))
+    rl = np.asarray(ref_ir_l[:n_ir], dtype=np.float64)
+    rr = np.asarray(ref_ir_r[:n_ir], dtype=np.float64)
+    el = np.asarray(est_ir_l[:n_ir], dtype=np.float64)
+    er = np.asarray(est_ir_r[:n_ir], dtype=np.float64)
+
+    n_fft = 1
+    while n_fft < n_ir:
+        n_fft <<= 1
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    R_l, R_r = np.fft.rfft(rl, n_fft), np.fft.rfft(rr, n_fft)
+    E_l, E_r = np.fft.rfft(el, n_fft), np.fft.rfft(er, n_fft)
+
+    bands = [
+        ("low_60_300", 60.0, 300.0),
+        ("low_mid_300_1200", 300.0, 1200.0),
+        ("high_mid_1200_4800", 1200.0, 4800.0),
+        ("air_4800_14000", 4800.0, min(14000.0, float(sr) * 0.45)),
+    ]
+    tot_ref_e = float(np.sum(rl * rl + rr * rr)) + 1e-18
+    subband_report: dict[str, dict[str, float]] = {}
+    edc_maes: list[float] = []
+    rt60_errs: list[float] = []
+
+    for b_name, f_lo, f_hi in bands:
+        mask = (freqs >= f_lo) & (freqs <= f_hi)
+        if not np.any(mask):
+            continue
+        r_bl = np.fft.irfft(R_l * mask, n_fft)[:n_ir]
+        r_br = np.fft.irfft(R_r * mask, n_fft)[:n_ir]
+        e_bl = np.fft.irfft(E_l * mask, n_fft)[:n_ir]
+        e_br = np.fft.irfft(E_r * mask, n_fft)[:n_ir]
+
+        b_ref_e = float(np.sum(r_bl * r_bl + r_br * r_br))
+        if b_ref_e < tot_ref_e * 3e-4:
+            # Skip bands >35 dB below broadband energy (e.g. dark plates with steep 4 kHz LPF)
+            continue
+
+        e_ref = r_bl * r_bl + r_br * r_br
+        e_est = e_bl * e_bl + e_br * e_br
+        edc_r = 10.0 * np.log10(np.cumsum(e_ref[::-1])[::-1] / max(b_ref_e, 1e-18) + 1e-10)
+        edc_e = 10.0 * np.log10(np.cumsum(e_est[::-1])[::-1] / max(float(np.sum(e_est)), 1e-18) + 1e-10)
+
+        # Compare over active decay region (`0 .. -35 dB` of reference EDC), subsampled every 64 samples
+        act = edc_r >= -35.0
+        if int(np.sum(act)) < 64:
+            act = np.ones(n_ir, dtype=bool)
+        edc_r_c = np.clip(edc_r[act][::64], -45.0, 0.0)
+        edc_e_c = np.clip(edc_e[act][::64], -45.0, 0.0)
+        mae_db = float(np.mean(np.abs(edc_r_c - edc_e_c)))
+
+        t60_r, _ = _schroeder_t60(r_bl + r_br, float(sr))
+        t60_e, _ = _schroeder_t60(e_bl + e_br, float(sr))
+        rt60_rel = abs(t60_e - t60_r) / max(t60_r, 0.08)
+
+        edc_maes.append(mae_db)
+        rt60_errs.append(rt60_rel * 100.0)
+        subband_report[b_name] = {
+            "edc_mae_db": round(mae_db, 2),
+            "t60_ref_s": round(float(t60_r), 3),
+            "t60_est_s": round(float(t60_e), 3),
+            "rt60_err_pct": round(rt60_rel * 100.0, 1),
+        }
+
+    mean_edc_mae_db = float(np.mean(edc_maes)) if edc_maes else 0.0
+    mean_rt60_err_pct = float(np.mean(rt60_errs)) if rt60_errs else 0.0
+
+    # 2. Held-out musical wet-only envelope correlation & loudness match
+    n_v = min(len(ref_val_l), len(est_val_l), len(val_in_l))
+    rwl = np.asarray(ref_val_l[:n_v], dtype=np.float64) - float(ref_dry_gain) * np.asarray(val_in_l[:n_v], dtype=np.float64)
+    rwr = np.asarray(ref_val_r[:n_v], dtype=np.float64) - float(ref_dry_gain) * np.asarray(val_in_r[:n_v], dtype=np.float64)
+    ewl = np.asarray(est_val_l[:n_v], dtype=np.float64) - float(est_dry_gain) * np.asarray(val_in_l[:n_v], dtype=np.float64)
+    ewr = np.asarray(est_val_r[:n_v], dtype=np.float64) - float(est_dry_gain) * np.asarray(val_in_r[:n_v], dtype=np.float64)
+
+    ref_wet_rms = math.sqrt(float(np.mean(rwl * rwl + rwr * rwr)) + 1e-16)
+    est_wet_rms = math.sqrt(float(np.mean(ewl * ewl + ewr * ewr)) + 1e-16)
+    wet_rms_delta_db = float(20.0 * math.log10(max(est_wet_rms, 1e-12) / max(ref_wet_rms, 1e-12)))
+
+    blk = max(int(sr * 0.020), 64)
+    nb = n_v // blk
+    if nb >= 4:
+        nb_n = nb * blk
+        env_r = np.sqrt(np.mean(rwl[:nb_n].reshape(nb, blk) ** 2 + rwr[:nb_n].reshape(nb, blk) ** 2, axis=1) + 1e-14)
+        env_e = np.sqrt(np.mean(ewl[:nb_n].reshape(nb, blk) ** 2 + ewr[:nb_n].reshape(nb, blk) ** 2, axis=1) + 1e-14)
+        er_c = env_r - float(np.mean(env_r))
+        ee_c = env_e - float(np.mean(env_e))
+        denom = float(np.linalg.norm(er_c) * np.linalg.norm(ee_c))
+        wet_env_corr_pct = float(np.clip((float(np.dot(er_c, ee_c)) / max(denom, 1e-12)) * 100.0, 0.0, 100.0))
+    else:
+        wet_env_corr_pct = 0.0
+
+    # 3. 28-band 1/3-octave wet-tail spectral balance (63 Hz .. 16 kHz)
+    win_v = np.hanning(n_v)
+    sr_pow = np.abs(np.fft.rfft(rwl * win_v)) ** 2 + np.abs(np.fft.rfft(rwr * win_v)) ** 2 + 1e-18
+    se_pow = np.abs(np.fft.rfft(ewl * win_v)) ** 2 + np.abs(np.fft.rfft(ewr * win_v)) ** 2 + 1e-18
+    fv = np.fft.rfftfreq(n_v, d=1.0 / float(sr))
+    f_centers = np.geomspace(63.0, min(16_000.0, float(sr) * 0.44), 28)
+    band_r_db: list[float] = []
+    band_e_db: list[float] = []
+    for fc in f_centers:
+        m_b = (fv >= fc / 1.122) & (fv <= fc * 1.122)
+        if np.any(m_b):
+            band_r_db.append(10.0 * math.log10(float(np.mean(sr_pow[m_b])) + 1e-18))
+            band_e_db.append(10.0 * math.log10(float(np.mean(se_pow[m_b])) + 1e-18))
+    if band_r_db:
+        br = np.asarray(band_r_db, dtype=np.float64)
+        be = np.asarray(band_e_db, dtype=np.float64)
+        # Filter to active spectral bands within 35 dB of peak spectral band
+        act_s = br >= (float(np.max(br)) - 35.0)
+        if int(np.sum(act_s)) >= 4:
+            br_a, be_a = br[act_s], be[act_s]
+        else:
+            br_a, be_a = br, be
+        wet_spec_mae_db = float(np.mean(np.abs(be_a - br_a)))
+        br_z = br_a - float(np.mean(br_a))
+        be_z = be_a - float(np.mean(be_a))
+        s_den = float(np.linalg.norm(br_z) * np.linalg.norm(be_z))
+        wet_spec_corr_pct = float(np.clip((float(np.dot(br_z, be_z)) / max(s_den, 1e-12)) * 100.0, 0.0, 100.0))
+    else:
+        wet_spec_mae_db = 0.0
+        wet_spec_corr_pct = 0.0
+
+    # 4. Wet-tail stereo width parity (`side / mid`)
+    rm_w = 0.5 * (rwl + rwr)
+    rs_w = 0.5 * (rwl - rwr)
+    em_w = 0.5 * (ewl + ewr)
+    es_w = 0.5 * (ewl - ewr)
+    ref_width = math.sqrt(float(np.mean(rs_w * rs_w)) + 1e-16) / math.sqrt(float(np.mean(rm_w * rm_w)) + 1e-16)
+    est_width = math.sqrt(float(np.mean(es_w * es_w)) + 1e-16) / math.sqrt(float(np.mean(em_w * em_w)) + 1e-16)
+
+    # Calibrated composite perceptual similarity (0..100%)
+    edc_sim_pct = 100.0 * math.exp(-mean_edc_mae_db / 12.0)
+    spec_sim_pct = 100.0 * math.exp(-wet_spec_mae_db / 12.0)
+    rms_sim_pct = 100.0 * math.exp(-abs(wet_rms_delta_db) / 6.0)
+    perceptual_similarity_pct = float(
+        np.clip(
+            0.35 * wet_env_corr_pct + 0.30 * edc_sim_pct + 0.25 * spec_sim_pct + 0.10 * rms_sim_pct,
+            0.0,
+            100.0,
+        )
+    )
+
+    return {
+        "perceptual_similarity_pct": round(perceptual_similarity_pct, 2),
+        "subband_edc_mae_db": round(mean_edc_mae_db, 2),
+        "subband_rt60_err_pct": round(mean_rt60_err_pct, 1),
+        "wet_env_corr_pct": round(wet_env_corr_pct, 2),
+        "wet_spec_corr_pct": round(wet_spec_corr_pct, 2),
+        "wet_spec_mae_db": round(wet_spec_mae_db, 2),
+        "wet_rms_delta_db": round(wet_rms_delta_db, 2),
+        "stereo_width_ref": round(float(ref_width), 3),
+        "stereo_width_est": round(float(est_width), 3),
+        "subbands": subband_report,
+    }
+
+
 def profile_fdn_reverb(
     backend: TargetBackend,
     sr: int = SR_DEFAULT,
@@ -1901,9 +2084,10 @@ def profile_fdn_reverb(
         mod_hz_est = 0.80
 
     # Global 1D scan over `room_size` on early reflection window (avoids comb-filter local minima!)
+    # Match the 256-sample pre-roll of `imp` so modulated FDN LFO phase aligns at t=0.
     early_len = min(int(max(t_first_r, t_first_l) + sr * 0.35), len(ir_l))
-    imp_early = np.zeros(early_len, dtype=np.float32)
-    imp_early[0] = 1.0
+    imp_early_pre = np.zeros(256 + early_len, dtype=np.float32)
+    imp_early_pre[256] = 1.0
     ref_el = ir_l[:early_len].astype(np.float32)
     ref_er = ir_r[:early_len].astype(np.float32)
     e_ref_early = float(np.sum(ref_el * ref_el) + np.sum(ref_er * ref_er)) + 1e-12
@@ -1924,7 +2108,8 @@ def profile_fdn_reverb(
         pd_c = float(np.clip(t_first_l - 1117.0 * sz, 0.0, 3600.0)) if t_first_l >= 1117.0 * sz - 12.0 else float(np.clip(t_first_l, 0.0, 3600.0))
         for df_c in (0.35, 0.62, 0.72):
             p_try = np.array([pd_c, sz, t60_lo_est, t60_hi_est, 2200.0, df_c, mod_hz_est, 5.0, 0.0, 1.0], dtype=np.float32)
-            ml_e, mr_e = eval_fdn_reverb(imp_early, imp_early, p_try, sr=float(sr))
+            ml_ef, mr_ef = eval_fdn_reverb(imp_early_pre, imp_early_pre, p_try, sr=float(sr))
+            ml_e, mr_e = ml_ef[256:], mr_ef[256:]
             denom = math.sqrt(e_ref_early * (float(np.sum(ml_e * ml_e) + np.sum(mr_e * mr_e)) + 1e-12))
             corr_e = float(np.dot(ref_el, ml_e) + np.dot(ref_er, mr_e)) / max(denom, 1e-12)
             if corr_e > best_early_score:
@@ -1944,13 +2129,26 @@ def profile_fdn_reverb(
         cal_l, cal_r = cal_l[: len(ref_cal_l)], cal_r[: len(ref_cal_r)]
 
     imp_cal_len = min(int(sr * 1.5), len(ir_l))
-    imp_cal = np.zeros(imp_cal_len, dtype=np.float32)
-    imp_cal[0] = 1.0
+    imp_cal_pre = np.zeros(256 + imp_cal_len, dtype=np.float32)
+    imp_cal_pre[256] = 1.0
     ref_ir_l = ir_l[:imp_cal_len].astype(np.float32)
     ref_ir_r = ir_r[:imp_cal_len].astype(np.float32)
 
-    # Downsampled Schroeder EDC envelope targets & wet-tail energy for third-party reverbs with distinct primes
+    def _eval_fdn_ir(p_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        il_full, ir_full = eval_fdn_reverb(imp_cal_pre, imp_cal_pre, p_vec, sr=float(sr))
+        return il_full[256:], ir_full[256:]
+
+    # Downsampled Schroeder EDC envelope targets (broadband + ~3.5 kHz high-band) so broadband MSE
+    # never collapses `t60_high_s` on high-dry presets.
     edc_ref_full = 10.0 * np.log10(np.cumsum((ref_ir_l.astype(np.float64) ** 2 + ref_ir_r.astype(np.float64) ** 2)[::-1])[::-1] + 1e-10)
+    hp_rl = ref_ir_l[1:].astype(np.float64) - 0.72 * ref_ir_l[:-1].astype(np.float64)
+    hp_rr = ref_ir_r[1:].astype(np.float64) - 0.72 * ref_ir_r[:-1].astype(np.float64)
+    hp_ref_e = hp_rl * hp_rl + hp_rr * hp_rr
+    edc_hi_target = np.clip(
+        10.0 * np.log10(np.cumsum(hp_ref_e[::-1])[::-1] / max(float(np.sum(hp_ref_e)), 1e-12) + 1e-10),
+        -35.0,
+        0.0,
+    )
     ref_wet_rms = math.sqrt(float(np.mean(ref_ir_l.astype(np.float64) ** 2 + ref_ir_r.astype(np.float64) ** 2)) + 1e-12)
     ref_mus_rms = math.sqrt(float(np.mean(ref_cal_l.astype(np.float64) ** 2 + ref_cal_r.astype(np.float64) ** 2)) + 1e-12)
 
@@ -1970,14 +2168,23 @@ def profile_fdn_reverb(
     def loss_fn(cand_10: np.ndarray) -> float:
         p_wet = cand_10.copy()
         p_wet[8] = 0.0
-        il_m, ir_m = eval_fdn_reverb(imp_cal, imp_cal, p_wet, sr=float(sr))
+        il_m, ir_m = _eval_fdn_ir(p_wet)
         mse_ir = float(np.mean((ref_ir_l - il_m) ** 2) + np.mean((ref_ir_r - ir_m) ** 2))
         edc_m = 10.0 * np.log10(np.cumsum((il_m.astype(np.float64) ** 2 + ir_m.astype(np.float64) ** 2)[::-1])[::-1] + 1e-10)
         edc_err = float(np.mean((edc_ref_full[::64] - edc_m[::64]) ** 2)) * 1e-5
+        hp_ml = il_m[1:].astype(np.float64) - 0.72 * il_m[:-1].astype(np.float64)
+        hp_mr = ir_m[1:].astype(np.float64) - 0.72 * ir_m[:-1].astype(np.float64)
+        hp_m_e = hp_ml * hp_ml + hp_mr * hp_mr
+        edc_hi_m = np.clip(
+            10.0 * np.log10(np.cumsum(hp_m_e[::-1])[::-1] / max(float(np.sum(hp_m_e)), 1e-12) + 1e-10),
+            -35.0,
+            0.0,
+        )
+        edc_hi_err = float(np.mean((edc_hi_target[::64] - edc_hi_m[::64]) ** 2)) * 5e-5
 
         ml, mr = eval_fdn_reverb(cal_l, cal_r, cand_10, sr=float(sr))
         mse_mus = float(np.mean((ref_cal_l - ml) ** 2) + np.mean((ref_cal_r - mr) ** 2))
-        return mse_mus + 0.5 * mse_ir + edc_err
+        return mse_mus + 0.5 * mse_ir + edc_err + edc_hi_err
 
     p_init = np.array(
         [pd_est, size_est, t60_lo_est, t60_hi_est, 2200.0, diff_est, mod_hz_est, 5.0, dry_est, wet_est],
@@ -2010,7 +2217,7 @@ def profile_fdn_reverb(
     )
     p_wet_chk = best_p.copy()
     p_wet_chk[8] = 0.0
-    wchk_l, wchk_r = eval_fdn_reverb(imp_cal, imp_cal, p_wet_chk, sr=float(sr))
+    wchk_l, wchk_r = _eval_fdn_ir(p_wet_chk)
     wet_lpf_est = 20_000.0
     wet_hpf_est = 20.0
 
@@ -2023,7 +2230,7 @@ def profile_fdn_reverb(
             pd_aligned = float(np.clip(float(best_p[0]) + (t_first_l - t_first_model), 0.0, 7800.0))
             best_p[0] = np.float32(pd_aligned)
             p_wet_chk[0] = np.float32(pd_aligned)
-            wchk_l, wchk_r = eval_fdn_reverb(imp_cal, imp_cal, p_wet_chk, sr=float(sr))
+            wchk_l, wchk_r = _eval_fdn_ir(p_wet_chk)
 
         # 2. Fit base wet-return 2-pole High-Cut LPF & 1-pole Low-Cut HPF from wet-tail FFT spectrum
         wet_lpf_est = fit_fdn_wet_lpf_hz(ref_ir_l, ref_ir_r, wchk_l, wchk_r, sr=float(sr))
@@ -2063,7 +2270,7 @@ def profile_fdn_reverb(
             p_wet = cand_14.copy()
             p_wet[8] = 0.0
             p_wet[3] = np.float32(np.clip(float(p_wet[2]) * hi_lo_ratio, 0.10, 15.0))
-            il_m, ir_m = eval_fdn_reverb(imp_cal, imp_cal, p_wet, sr=float(sr))
+            il_m, ir_m = _eval_fdn_ir(p_wet)
             edc_m = 10.0 * np.log10(np.cumsum((il_m.astype(np.float64) ** 2 + ir_m.astype(np.float64) ** 2)[::-1])[::-1] + 1e-10)
             edc_err = float(np.mean((edc_ref_full[::64] - edc_m[::64]) ** 2)) * 4e-4
             mwl, mwr = eval_fdn_reverb(cal_l, cal_r, p_wet, sr=float(sr))
@@ -2096,7 +2303,7 @@ def profile_fdn_reverb(
         targ_w = math.sqrt(float(np.mean(ref_side ** 2)) + 1e-16) / math.sqrt(float(np.mean(ref_mid ** 2)) + 1e-16)
         p15_chk = np.concatenate([best_p14, np.array([1.0], dtype=np.float32)])
         p15_chk[8] = 0.0
-        f_il, f_ir = eval_fdn_reverb(imp_cal, imp_cal, p15_chk, sr=float(sr))
+        f_il, f_ir = _eval_fdn_ir(p15_chk)
         fdn_mid = 0.5 * (f_il.astype(np.float64) + f_ir.astype(np.float64))
         fdn_side = 0.5 * (f_il.astype(np.float64) - f_ir.astype(np.float64))
         fdn_w = math.sqrt(float(np.mean(fdn_side ** 2)) + 1e-16) / math.sqrt(float(np.mean(fdn_mid ** 2)) + 1e-16)
@@ -2117,7 +2324,7 @@ def profile_fdn_reverb(
         )
         best_p15 = np.concatenate([best_p14, np.array([1.0], dtype=np.float32)])
 
-    # 4. Strictly Held-Out Stereo Verification + Acoustic EDC / MR-STFT Metrics
+    # 4. Strictly Held-Out Stereo Verification + Phase-Invariant Sub-Band EDC / Wet-RMS Perceptual Metrics
     val_l, val_r = synthesize_heldout_musical_stereo(sr=sr, duration_s=2.6, seed=9103)
     backend.settle(full=True)
     ref_v_l, ref_v_r = backend.render_stereo(val_l, val_r)
@@ -2126,6 +2333,25 @@ def profile_fdn_reverb(
         val_l, val_r = val_l[: len(ref_v_l)], val_r[: len(ref_v_r)]
     est_v_l, est_v_r = eval_fdn_reverb(val_l, val_r, best_p15, sr=float(sr))
     metrics = _stereo_null_metrics(ref_v_l, ref_v_r, est_v_l, est_v_r, sr=sr, label="Modulated 8x8 Householder FDN Reverb")
+
+    p15_wet_eval = best_p15.copy()
+    p15_wet_eval[8] = 0.0
+    est_ir_l, est_ir_r = _eval_fdn_ir(p15_wet_eval)
+    perceptual_metrics = compute_reverb_perceptual_metrics(
+        ref_ir_l=ref_ir_l,
+        ref_ir_r=ref_ir_r,
+        est_ir_l=est_ir_l,
+        est_ir_r=est_ir_r,
+        ref_val_l=ref_v_l,
+        ref_val_r=ref_v_r,
+        est_val_l=est_v_l,
+        est_val_r=est_v_r,
+        val_in_l=val_l,
+        val_in_r=val_r,
+        ref_dry_gain=float(dry_est),
+        est_dry_gain=float(best_p15[8]),
+        sr=sr,
+    )
 
     return {
         "fx_type": "fdn_reverb",
@@ -2139,6 +2365,7 @@ def profile_fdn_reverb(
             "edc_low_span_db": round(float(edc_lo_ref[0] - edc_lo_ref[-1]), 2),
             "edc_high_span_db": round(float(edc_hi_ref[0] - edc_hi_ref[-1]), 2),
         },
+        "perceptual_metrics": perceptual_metrics,
         "named_params": {
             "pre_delay_samples": round(float(best_p15[0]), 2),
             "room_size": round(float(best_p15[1]), 4),

@@ -138,6 +138,22 @@ _STUDIO_FX_FIELD_MAP: dict[str, dict[str, tuple[int, float, float, float]]] = {
         "tone_lpf_hz": (8, 500.0, 18000.0, 800.0),
         "output_gain": (9, 0.05, 4.0, 0.15),
     },
+    "rotary_speaker": {
+        "preamp_drive": (0, 0.2, 8.0, 0.40),
+        "preamp_sat_rail": (1, 0.15, 100.0, 0.30),
+        "crossover_hz": (2, 250.0, 2400.0, 150.0),
+        "horn_rate_hz": (3, 0.10, 12.0, 0.50),
+        "drum_rate_hz": (4, 0.10, 10.0, 0.45),
+        "horn_doppler_samples": (5, 0.0, 58.0, 4.0),
+        "drum_doppler_samples": (6, 0.0, 58.0, 3.0),
+        "horn_am_depth": (7, 0.0, 0.92, 0.10),
+        "drum_am_depth": (8, 0.0, 0.92, 0.10),
+        "horn_lpf_mod_hz": (9, 500.0, 18000.0, 600.0),
+        "stereo_spread": (10, 0.0, 1.0, 0.08),
+        "horn_level": (13, -3.0, 3.0, 0.15),
+        "drum_level": (14, -3.0, 3.0, 0.15),
+        "output_gain": (15, 0.10, 4.0, 0.15),
+    },
 }
 
 
@@ -314,6 +330,10 @@ def _eval_studio_fx_dispatch(
         return eval_chorus_flanger(in_l, in_r, params, sr=sr)
     if fx_type == "phaser":
         return eval_phaser(in_l, in_r, params, sr=sr)
+    if fx_type == "rotary_speaker":
+        from .rotary_profiler import eval_rotary_speaker
+
+        return eval_rotary_speaker(in_l, in_r, params, sr=sr)
     if fx_type == "program_dynamics":
         return eval_program_dynamics(in_l, in_r, params, sr=sr)
     if fx_type == "tape_machine":
