@@ -618,6 +618,36 @@ impl Default for TubeSpineParams {
     }
 }
 
+pub const TUBE_SPINE_PARAMS_LEN: usize = 18;
+
+impl TubeSpineParams {
+    pub fn from_slice_18(p: &[f32]) -> Self {
+        if p.len() < TUBE_SPINE_PARAMS_LEN {
+            return Self::default();
+        }
+        Self {
+            f_p1: p[0].max(5.0),
+            g_dc1: p[1].clamp(0.005, 12.0),
+            r1_pos: p[2].max(0.05),
+            r1_neg: p[3].max(0.05),
+            a1_soft: p[4].clamp(0.0, 1.0),
+            k_bias1: p[5].clamp(-2.0, 2.0),
+            f_env1: p[6].max(1.0),
+            f_p2: p[7].max(5.0),
+            g_dc2: p[8].clamp(0.005, 12.0),
+            r2_pos: p[9].max(0.05),
+            r2_neg: p[10].max(0.05),
+            a2_soft: p[11].clamp(0.0, 1.0),
+            k_bias2: p[12].clamp(-2.0, 2.0),
+            r_pwr: p[13].max(0.05),
+            ap_soft: p[14].clamp(0.0, 1.0),
+            f_px: p[15].max(5.0),
+            g_dcx: p[16].clamp(0.005, 12.0),
+            k_sag: p[17].clamp(0.0, 4.0),
+        }
+    }
+}
+
 #[inline(always)]
 fn fast_clip_asym(z: f32, rp: f32, rn: f32, alpha_soft: f32) -> f32 {
     let r = if z >= 0.0 { rp } else { rn };

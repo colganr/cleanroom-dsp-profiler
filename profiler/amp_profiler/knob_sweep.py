@@ -353,14 +353,23 @@ def sweep_controls(
         saved_plain[info.pid] = float(backend.get_param(info.pid))
         resolved.append((sp, info))
 
-    # Extract base parameter vector (upgrade FDN to 14-float `[.., send_gain, send_sat_rail, wet_lpf_hz, wet_hpf_hz]`)
+    # Extract base parameter vector (upgrade FDN to 15-float v4 & ProgramDynamics to 17-float v2)
     base_vec: np.ndarray
     if fx_type == "fdn_reverb":
-        if "params_14" in base_capture:
-            base_vec = np.asarray(base_capture["params_14"], dtype=np.float32).copy()
+        if "params_15" in base_capture:
+            base_vec = np.asarray(base_capture["params_15"], dtype=np.float32).copy()
+        elif "params_14" in base_capture:
+            p14 = np.asarray(base_capture["params_14"], dtype=np.float32)
+            base_vec = np.concatenate([p14, np.array([1.0], dtype=np.float32)])
         else:
             p10 = np.asarray(base_capture["params_10"], dtype=np.float32)
-            base_vec = np.concatenate([p10, np.array([1.0, 100.0, 20000.0, 20.0], dtype=np.float32)])
+            base_vec = np.concatenate([p10, np.array([1.0, 100.0, 20000.0, 20.0, 1.0], dtype=np.float32)])
+    elif fx_type == "program_dynamics":
+        if "params_17" in base_capture:
+            base_vec = np.asarray(base_capture["params_17"], dtype=np.float32).copy()
+        else:
+            p14 = np.asarray(base_capture["params_14"], dtype=np.float32)
+            base_vec = np.concatenate([p14, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
     elif fx_type == "tape_machine" and "params_13" in base_capture:
         base_vec = np.asarray(base_capture["params_13"], dtype=np.float32).copy()
     else:
@@ -679,6 +688,26 @@ def sweep_controls(
                     "abs_err_samples": round(abs(meas_pd - pred_pd), 2),
                 }
             )
+
+        elif role == "stereo_width":
+            w_lut = np.ones(n_steps, dtype=np.float32)
+            for k, t in enumerate(knots):
+                backend.set_param_norm(info.pid, float(t))
+                il, ir, _ = _render_stereo_impulse(backend, sr=sr, onset=onset, duration_s=0.65, amp=0.25)
+                mid = 0.5 * (il[32:].astype(np.float64) + ir[32:].astype(np.float64))
+                side = 0.5 * (il[32:].astype(np.float64) - ir[32:].astype(np.float64))
+                w_lut[k] = float(
+                    np.clip(
+                        math.sqrt(float(np.mean(side ** 2)) + 1e-16)
+                        / max(math.sqrt(float(np.mean(mid ** 2)) + 1e-16), 1e-9),
+                        0.0,
+                        2.0,
+                    )
+                )
+            base_w_meas = max(eval_lut_py(w_lut, base_norm), 1e-4)
+            base_w_val = float(base_vec[14]) if (fx_type == "fdn_reverb" and len(base_vec) >= 15) else 1.0
+            w_lut = np.clip(w_lut * (base_w_val / base_w_meas), 0.0, 2.0).astype(np.float32)
+            targets.append({"field": "stereo_width", "mode": "set", "values": [round(float(v), 5) for v in w_lut]})
 
         elif role == "param_fit":
             fmap = _STUDIO_FX_FIELD_MAP.get(fx_type, {})

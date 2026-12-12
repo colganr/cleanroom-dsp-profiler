@@ -35,6 +35,7 @@ from .backends.base import MidiEvent
 from .backends.clap_host import ClapHostBackend, find_clap_by_id, list_installed_claps
 from .backends.macos_au import MacOSAudioUnitBackend, list_installed_aus
 from .backends.synthetic import SyntheticAmpBackend, SyntheticOverdriveBackend
+from .backends.vst3_host import Vst3HostBackend, list_vst3_plugins
 from .backends.wav_pair import WavPairBackend
 from .export_rust import (
     export_amp_rust_weights,
@@ -778,6 +779,13 @@ def cmd_list_claps(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_list_vst3s(args: argparse.Namespace) -> int:
+    extra = [args.dir] if args.dir else None
+    vst3s = list_vst3_plugins(extra_dirs=extra)
+    print(json.dumps({"count": len(vst3s), "vst3s": vst3s}, indent=2))
+    return 0
+
+
 def cmd_discover_clap(args: argparse.Namespace) -> int:
     cpath, pid, pidx = _resolve_clap_target(args.path, args.plugin_id, args.plugin_index)
     with ClapHostBackend(cpath, plugin_id=pid, plugin_index=pidx, sr=args.sr) as clap:
@@ -1107,7 +1115,16 @@ def cmd_auto_profile(args: argparse.Namespace) -> int:
         tonestack_grid=args.tonestack_grid,
         max_controls=int(args.max_controls),
     )
-    if args.au_subtype and args.au_mfg:
+    if getattr(args, "vst3_path", None):
+        be = Vst3HostBackend(args.vst3_path, sr=sr, auto_onset=True)
+        _apply_cli_set_params(be, args.set_param)
+        be.settle(full=True)
+        meta = {
+            "name": args.name or Path(args.vst3_path).stem,
+            "audio_in_ports": 1,
+        }
+        res = auto_profile_backend(be, plugin_name=args.name or Path(args.vst3_path).stem, metadata=meta, **common_kw)
+    elif args.au_subtype and args.au_mfg:
         be = MacOSAudioUnitBackend(args.au_type, args.au_subtype, args.au_mfg, sr=sr)
         _apply_cli_set_params(be, args.set_param)
         be.settle(full=True)
@@ -1408,6 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Zero-config automatic device classification, active knob/switch discovery, multi-step sweep & manifest export",
     )
     p_auto.add_argument("--path", default=None, help="Path to .clap bundle or shared library")
+    p_auto.add_argument("--vst3-path", default=None, help="Path to .vst3 bundle (requires optional `pedalboard` extra)")
     p_auto.add_argument("--plugin-id", default=None, help="CLAP plugin ID (searches standard CLAP paths if --path omitted)")
     p_auto.add_argument("--plugin-index", type=int, default=0)
     p_auto.add_argument("--au-type", default="aufx", help="macOS AudioUnit type (aufx / aumu / aumf) if profiling an AU")
@@ -1438,6 +1456,10 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--dsp-crate-path", default=None)
     p_auto.add_argument("--sr", type=int, default=SR_DEFAULT)
     p_auto.set_defaults(func=cmd_auto_profile)
+
+    p_lvst = sub.add_parser("list-vst3s", help="List installed VST3 plugins across standard OS paths")
+    p_lvst.add_argument("--dir", default=None, help="Optional extra directory to scan")
+    p_lvst.set_defaults(func=cmd_list_vst3s)
 
     p_dauto = sub.add_parser(
         "demo-auto-profile",

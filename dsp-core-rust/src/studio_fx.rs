@@ -425,6 +425,7 @@ const DIFF_LEN_R: [usize; 2] = [211, 419];
 pub const FDN_PARAMS_LEN: usize = 10;
 pub const FDN_PARAMS_V2_LEN: usize = 12;
 pub const FDN_PARAMS_V3_LEN: usize = 14;
+pub const FDN_PARAMS_V4_LEN: usize = 15;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FdnReverbParams {
@@ -442,6 +443,7 @@ pub struct FdnReverbParams {
     pub send_sat_rail: f32,     // [11]: >= 20.0 = linear send, < 20.0 = 1st-order ADAA tank drive
     pub wet_lpf_hz: f32,        // [12]: >= 19_000.0 = bypass, else 2-pole wet return high-cut LPF
     pub wet_hpf_hz: f32,        // [13]: <= 25.0 = bypass, else 1-pole wet return low-cut HPF
+    pub stereo_width: f32,      // [14]: 0.0 = mono, 1.0 = natural stereo, 2.0 = wide M/S
 }
 
 impl Default for FdnReverbParams {
@@ -461,6 +463,7 @@ impl Default for FdnReverbParams {
             send_sat_rail: 100.0,
             wet_lpf_hz: 20_000.0,
             wet_hpf_hz: 20.0,
+            stereo_width: 1.0,
         }
     }
 }
@@ -485,6 +488,7 @@ impl FdnReverbParams {
             send_sat_rail: 100.0,
             wet_lpf_hz: 20_000.0,
             wet_hpf_hz: 20.0,
+            stereo_width: 1.0,
         }
     }
 
@@ -507,6 +511,7 @@ impl FdnReverbParams {
             send_sat_rail: p[11],
             wet_lpf_hz: 20_000.0,
             wet_hpf_hz: 20.0,
+            stereo_width: 1.0,
         }
     }
 
@@ -529,6 +534,30 @@ impl FdnReverbParams {
             send_sat_rail: p[11],
             wet_lpf_hz: p[12],
             wet_hpf_hz: p[13],
+            stereo_width: 1.0,
+        }
+    }
+
+    pub fn from_slice_15(p: &[f32]) -> Self {
+        if p.len() < FDN_PARAMS_V4_LEN {
+            return Self::from_slice_14(p);
+        }
+        Self {
+            pre_delay_samples: p[0],
+            room_size: p[1],
+            t60_low_s: p[2],
+            t60_high_s: p[3],
+            crossover_hz: p[4],
+            diffusion: p[5],
+            mod_rate_hz: p[6],
+            mod_depth_samples: p[7],
+            dry_gain: p[8],
+            wet_gain: p[9],
+            send_gain: p[10],
+            send_sat_rail: p[11],
+            wet_lpf_hz: p[12],
+            wet_hpf_hz: p[13],
+            stereo_width: p[14],
         }
     }
 }
@@ -724,6 +753,15 @@ impl ModulatedFdnReverbEngine {
             wet_r = y_hr;
         }
 
+        // 6. Optional Mid/Side stereo width (`0.0 = mono`, `1.0 = natural`, `2.0 = wide`)
+        let width = p.stereo_width.clamp(0.0, 2.0);
+        if (width - 1.0_f32).abs() > 1e-5 {
+            let mid = 0.5_f32 * (wet_l + wet_r);
+            let side = 0.5_f32 * (wet_l - wet_r) * width;
+            wet_l = mid + side;
+            wet_r = mid - side;
+        }
+
         (
             p.dry_gain * in_l + p.wet_gain * wet_l,
             p.dry_gain * in_r + p.wet_gain * wet_r,
@@ -737,6 +775,7 @@ impl ModulatedFdnReverbEngine {
 
 const MAX_LOOKAHEAD: usize = 256;
 pub const PROG_DYN_PARAMS_LEN: usize = 14;
+pub const PROG_DYN_PARAMS_V2_LEN: usize = 17;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ProgramDynamicsParams {
@@ -754,6 +793,9 @@ pub struct ProgramDynamicsParams {
     pub makeup_db: f32,          // [11]: -24 .. +36
     pub out_sat_rail: f32,       // [12]: >= 20.0 = linear, < 20.0 = ADAA transformer sat
     pub mix: f32,                // [13]: 0.0 .. 1.0
+    pub sc_tilt_db: f32,         // [14]: -24 .. +24 dB sidechain 1 kHz tilt shelf (0 = flat)
+    pub band_split_hz: f32,      // [15]: <= 20.0 = broadband, else 2-pole HF split-band comp
+    pub band_solo_wet: bool, // [16]: true = Dolby-A/Air wet HF return; false = fullband + comp HF
 }
 
 impl Default for ProgramDynamicsParams {
@@ -773,6 +815,9 @@ impl Default for ProgramDynamicsParams {
             makeup_db: 3.0,
             out_sat_rail: 100.0,
             mix: 1.0,
+            sc_tilt_db: 0.0,
+            band_split_hz: 0.0,
+            band_solo_wet: false,
         }
     }
 }
@@ -797,6 +842,34 @@ impl ProgramDynamicsParams {
             makeup_db: p[11],
             out_sat_rail: p[12],
             mix: p[13],
+            sc_tilt_db: 0.0,
+            band_split_hz: 0.0,
+            band_solo_wet: false,
+        }
+    }
+
+    pub fn from_slice_17(p: &[f32]) -> Self {
+        if p.len() < PROG_DYN_PARAMS_V2_LEN {
+            return Self::from_slice_14(p);
+        }
+        Self {
+            feedback_topology: p[0] >= 0.5,
+            threshold_db: p[1],
+            ratio: p[2],
+            knee_db: p[3],
+            attack_ms: p[4],
+            rel_fast_ms: p[5],
+            rel_slow_ms: p[6],
+            program_mem_weight: p[7],
+            sc_hpf_hz: p[8],
+            stereo_link: p[9],
+            lookahead_samples: (p[10].round().clamp(0.0, (MAX_LOOKAHEAD - 2) as f32)) as usize,
+            makeup_db: p[11],
+            out_sat_rail: p[12],
+            mix: p[13],
+            sc_tilt_db: p[14],
+            band_split_hz: p[15],
+            band_solo_wet: p[16] >= 0.5,
         }
     }
 }
@@ -812,6 +885,16 @@ pub struct ProgramDynamicsEngine {
     sc_y1_l: f32,
     sc_x1_r: f32,
     sc_y1_r: f32,
+    sc_tilt_lp_l: f32,
+    sc_tilt_lp_r: f32,
+    bs_hp1_x_l: f32,
+    bs_hp1_y_l: f32,
+    bs_hp2_x_l: f32,
+    bs_hp2_y_l: f32,
+    bs_hp1_x_r: f32,
+    bs_hp1_y_r: f32,
+    bs_hp2_x_r: f32,
+    bs_hp2_y_r: f32,
     gr_db_l: f32,
     gr_db_r: f32,
     soak_mem_l: f32,
@@ -834,6 +917,16 @@ impl ProgramDynamicsEngine {
             sc_y1_l: 0.0,
             sc_x1_r: 0.0,
             sc_y1_r: 0.0,
+            sc_tilt_lp_l: 0.0,
+            sc_tilt_lp_r: 0.0,
+            bs_hp1_x_l: 0.0,
+            bs_hp1_y_l: 0.0,
+            bs_hp2_x_l: 0.0,
+            bs_hp2_y_l: 0.0,
+            bs_hp1_x_r: 0.0,
+            bs_hp1_y_r: 0.0,
+            bs_hp2_x_r: 0.0,
+            bs_hp2_y_r: 0.0,
             gr_db_l: 0.0,
             gr_db_r: 0.0,
             soak_mem_l: 0.0,
@@ -853,6 +946,16 @@ impl ProgramDynamicsEngine {
         self.sc_y1_l = 0.0;
         self.sc_x1_r = 0.0;
         self.sc_y1_r = 0.0;
+        self.sc_tilt_lp_l = 0.0;
+        self.sc_tilt_lp_r = 0.0;
+        self.bs_hp1_x_l = 0.0;
+        self.bs_hp1_y_l = 0.0;
+        self.bs_hp2_x_l = 0.0;
+        self.bs_hp2_y_l = 0.0;
+        self.bs_hp1_x_r = 0.0;
+        self.bs_hp1_y_r = 0.0;
+        self.bs_hp2_x_r = 0.0;
+        self.bs_hp2_y_r = 0.0;
         self.gr_db_l = 0.0;
         self.gr_db_r = 0.0;
         self.soak_mem_l = 0.0;
@@ -886,6 +989,52 @@ impl ProgramDynamicsEngine {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_feedback_gr(
+        db_in: f32,
+        gr_prev: f32,
+        soak_mem: &mut f32,
+        thresh_db: f32,
+        ratio: f32,
+        knee_db: f32,
+        a_atk: f32,
+        a_soak: f32,
+        fast_ms: f32,
+        slow_ms: f32,
+        mem_w: f32,
+        sr_safe: f32,
+    ) -> f32 {
+        let g_ol = (ratio.max(1.0) - 1.0_f32).max(0.0);
+        let k = knee_db.max(0.0);
+        let u = db_in + gr_prev - thresh_db;
+        let (f0, g_loc) = if k <= 1e-4 {
+            if u <= 0.0 {
+                (0.0_f32, 0.0_f32)
+            } else {
+                (-g_ol * u, g_ol)
+            }
+        } else if 2.0 * u <= -k {
+            (0.0_f32, 0.0_f32)
+        } else if 2.0 * u >= k {
+            (-g_ol * u, g_ol)
+        } else {
+            let x = u + 0.5 * k;
+            (-g_ol * (x * x) / (2.0 * k), g_ol * x / k)
+        };
+        let soak_drv = ((-gr_prev) / 18.0_f32).clamp(0.0, 1.0);
+        *soak_mem = a_soak * (*soak_mem) + (1.0 - a_soak) * soak_drv;
+        let alpha = if f0 < gr_prev {
+            a_atk
+        } else {
+            let rel_ms = fast_ms + (slow_ms - fast_ms) * (mem_w * (*soak_mem)).clamp(0.0, 1.0);
+            fast_exp(-1.0 / ((rel_ms * 0.001) * sr_safe))
+        };
+        let beta = 1.0_f32 - alpha;
+        let next = (alpha * gr_prev + beta * (f0 + g_loc * gr_prev)) / (1.0_f32 + beta * g_loc);
+        next.min(0.0_f32)
+    }
+
+    #[inline(always)]
     pub fn process_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
         let sr_safe = self.sr.max(8_000.0);
         let p = self.params;
@@ -903,25 +1052,65 @@ impl ProgramDynamicsEngine {
         let sig_l = self.la_l[la_rp];
         let sig_r = self.la_r[la_rp];
 
-        // 2. Sidechain tap (Feed-Forward taps current input; Feedback taps previous compressed output!)
-        let (tap_l, tap_r) = if p.feedback_topology {
-            (self.prev_wet_l, self.prev_wet_r)
+        // 1b. Optional 2-pole HF band split (Dolby-A / Air exciter or HF dynamic limiter)
+        let use_split = p.band_split_hz > 20.0_f32;
+        let (comp_in_l, comp_in_r, pass_low_l, pass_low_r, ff_tap_l, ff_tap_r) = if use_split {
+            let fc_bs = p.band_split_hz.clamp(80.0_f32, sr_safe * 0.42_f32);
+            let a_bs = fast_exp(-2.0_f32 * PI * fc_bs / sr_safe);
+            // Cascaded 2-pole zero-libm HPF on delayed audio path
+            let y1_l = a_bs * (self.bs_hp1_y_l + sig_l - self.bs_hp1_x_l);
+            self.bs_hp1_x_l = sig_l;
+            self.bs_hp1_y_l = y1_l;
+            let hi_l = a_bs * (self.bs_hp2_y_l + y1_l - self.bs_hp2_x_l);
+            self.bs_hp2_x_l = y1_l;
+            self.bs_hp2_y_l = hi_l;
+
+            let y1_r = a_bs * (self.bs_hp1_y_r + sig_r - self.bs_hp1_x_r);
+            self.bs_hp1_x_r = sig_r;
+            self.bs_hp1_y_r = y1_r;
+            let hi_r = a_bs * (self.bs_hp2_y_r + y1_r - self.bs_hp2_x_r);
+            self.bs_hp2_x_r = y1_r;
+            self.bs_hp2_y_r = hi_r;
+
+            (hi_l, hi_r, sig_l - hi_l, sig_r - hi_r, hi_l, hi_r)
         } else {
-            (in_l, in_r)
+            (sig_l, sig_r, 0.0_f32, 0.0_f32, in_l, in_r)
         };
 
-        let (det_in_l, det_in_r) = if p.sc_hpf_hz > 1.0 {
-            let a_hp = fast_exp(-2.0 * PI * p.sc_hpf_hz.min(1000.0) / sr_safe);
-            let yl = a_hp * (self.sc_y1_l + tap_l - self.sc_x1_l);
-            self.sc_x1_l = tap_l;
-            self.sc_y1_l = yl;
-            let yr = a_hp * (self.sc_y1_r + tap_r - self.sc_x1_r);
-            self.sc_x1_r = tap_r;
-            self.sc_y1_r = yr;
-            (yl.abs(), yr.abs())
+        // 2. Sidechain tap (Feed-Forward taps pre-lookahead input; Feedback taps post-lookahead audio
+        //    and applies exact closed-loop implicit feedback GR in step 3 without any 2:1 ratio ceiling)
+        let (mut sc_l, mut sc_r) = if p.feedback_topology {
+            (comp_in_l, comp_in_r)
         } else {
-            (tap_l.abs(), tap_r.abs())
+            (ff_tap_l, ff_tap_r)
         };
+
+        if p.sc_hpf_hz > 1.0 {
+            let a_hp = fast_exp(-2.0 * PI * p.sc_hpf_hz.min(1000.0) / sr_safe);
+            let yl = a_hp * (self.sc_y1_l + sc_l - self.sc_x1_l);
+            self.sc_x1_l = sc_l;
+            self.sc_y1_l = yl;
+            let yr = a_hp * (self.sc_y1_r + sc_r - self.sc_x1_r);
+            self.sc_x1_r = sc_r;
+            self.sc_y1_r = yr;
+            sc_l = yl;
+            sc_r = yr;
+        }
+
+        // Optional 1 kHz pivoted sidechain tilt shelf (`sc_tilt_db > 0` boosts HF sensitivity)
+        if p.sc_tilt_db.abs() > 0.05_f32 {
+            let tilt = p.sc_tilt_db.clamp(-24.0_f32, 24.0_f32);
+            let a_t = fast_exp(-2.0_f32 * PI * 1_000.0_f32 / sr_safe);
+            self.sc_tilt_lp_l = a_t * self.sc_tilt_lp_l + (1.0_f32 - a_t) * sc_l;
+            self.sc_tilt_lp_r = a_t * self.sc_tilt_lp_r + (1.0_f32 - a_t) * sc_r;
+            let g_hi = fast_exp(0.5_f32 * tilt * LN10_OVER_20);
+            let g_lo = fast_exp(-0.5_f32 * tilt * LN10_OVER_20);
+            sc_l = g_lo * self.sc_tilt_lp_l + g_hi * (sc_l - self.sc_tilt_lp_l);
+            sc_r = g_lo * self.sc_tilt_lp_r + g_hi * (sc_r - self.sc_tilt_lp_r);
+        }
+
+        let det_in_l = sc_l.abs();
+        let det_in_r = sc_r.abs();
 
         let linked = det_in_l.max(det_in_r);
         let link = p.stereo_link.clamp(0.0, 1.0);
@@ -930,8 +1119,6 @@ impl ProgramDynamicsEngine {
 
         let db_l = DB_PER_LOG2 * fast_log2_pos(eff_l.max(1e-7));
         let db_r = DB_PER_LOG2 * fast_log2_pos(eff_r.max(1e-7));
-        let tgt_l = Self::static_gr_db(db_l, p.threshold_db, p.ratio, p.knee_db);
-        let tgt_r = Self::static_gr_db(db_r, p.threshold_db, p.ratio, p.knee_db);
 
         // 3. Attack & 2-stage program-dependent release soak memory (~350 ms memory time constant)
         let a_atk = fast_exp(-1.0 / ((p.attack_ms.max(0.02) * 0.001) * sr_safe));
@@ -940,34 +1127,76 @@ impl ProgramDynamicsEngine {
         let slow_ms = p.rel_slow_ms.max(fast_ms);
         let mem_w = p.program_mem_weight.clamp(0.0, 1.0);
 
-        let soak_drv_l = ((-tgt_l) / 18.0_f32).clamp(0.0, 1.0);
-        self.soak_mem_l = a_soak * self.soak_mem_l + (1.0 - a_soak) * soak_drv_l;
-        let coeff_l = if tgt_l < self.gr_db_l {
-            a_atk
+        if p.feedback_topology {
+            self.gr_db_l = Self::step_feedback_gr(
+                db_l,
+                self.gr_db_l,
+                &mut self.soak_mem_l,
+                p.threshold_db,
+                p.ratio,
+                p.knee_db,
+                a_atk,
+                a_soak,
+                fast_ms,
+                slow_ms,
+                mem_w,
+                sr_safe,
+            );
+            self.gr_db_r = Self::step_feedback_gr(
+                db_r,
+                self.gr_db_r,
+                &mut self.soak_mem_r,
+                p.threshold_db,
+                p.ratio,
+                p.knee_db,
+                a_atk,
+                a_soak,
+                fast_ms,
+                slow_ms,
+                mem_w,
+                sr_safe,
+            );
         } else {
-            let rel_ms = fast_ms + (slow_ms - fast_ms) * (mem_w * self.soak_mem_l).clamp(0.0, 1.0);
-            fast_exp(-1.0 / ((rel_ms * 0.001) * sr_safe))
-        };
-        self.gr_db_l = coeff_l * self.gr_db_l + (1.0 - coeff_l) * tgt_l;
+            let tgt_l = Self::static_gr_db(db_l, p.threshold_db, p.ratio, p.knee_db);
+            let tgt_r = Self::static_gr_db(db_r, p.threshold_db, p.ratio, p.knee_db);
 
-        let soak_drv_r = ((-tgt_r) / 18.0_f32).clamp(0.0, 1.0);
-        self.soak_mem_r = a_soak * self.soak_mem_r + (1.0 - a_soak) * soak_drv_r;
-        let coeff_r = if tgt_r < self.gr_db_r {
-            a_atk
-        } else {
-            let rel_ms = fast_ms + (slow_ms - fast_ms) * (mem_w * self.soak_mem_r).clamp(0.0, 1.0);
-            fast_exp(-1.0 / ((rel_ms * 0.001) * sr_safe))
-        };
-        self.gr_db_r = coeff_r * self.gr_db_r + (1.0 - coeff_r) * tgt_r;
+            let soak_drv_l = ((-tgt_l) / 18.0_f32).clamp(0.0, 1.0);
+            self.soak_mem_l = a_soak * self.soak_mem_l + (1.0 - a_soak) * soak_drv_l;
+            let coeff_l = if tgt_l < self.gr_db_l {
+                a_atk
+            } else {
+                let rel_ms =
+                    fast_ms + (slow_ms - fast_ms) * (mem_w * self.soak_mem_l).clamp(0.0, 1.0);
+                fast_exp(-1.0 / ((rel_ms * 0.001) * sr_safe))
+            };
+            self.gr_db_l = coeff_l * self.gr_db_l + (1.0 - coeff_l) * tgt_l;
+
+            let soak_drv_r = ((-tgt_r) / 18.0_f32).clamp(0.0, 1.0);
+            self.soak_mem_r = a_soak * self.soak_mem_r + (1.0 - a_soak) * soak_drv_r;
+            let coeff_r = if tgt_r < self.gr_db_r {
+                a_atk
+            } else {
+                let rel_ms =
+                    fast_ms + (slow_ms - fast_ms) * (mem_w * self.soak_mem_r).clamp(0.0, 1.0);
+                fast_exp(-1.0 / ((rel_ms * 0.001) * sr_safe))
+            };
+            self.gr_db_r = coeff_r * self.gr_db_r + (1.0 - coeff_r) * tgt_r;
+        }
 
         // 4. Gain application + optional ADAA output transformer saturation + parallel mix
         let gain_l = fast_exp((self.gr_db_l + p.makeup_db) * LN10_OVER_20);
         let gain_r = fast_exp((self.gr_db_r + p.makeup_db) * LN10_OVER_20);
-        let raw_wet_l = sig_l * gain_l;
-        let raw_wet_r = sig_r * gain_r;
+        let comp_out_l = comp_in_l * gain_l;
+        let comp_out_r = comp_in_r * gain_r;
         // Feedback tap sees pre-makeup VCA/FET output so makeup_db doesn't self-oscillate feedback loop
-        self.prev_wet_l = sig_l * fast_exp(self.gr_db_l * LN10_OVER_20);
-        self.prev_wet_r = sig_r * fast_exp(self.gr_db_r * LN10_OVER_20);
+        self.prev_wet_l = comp_in_l * fast_exp(self.gr_db_l * LN10_OVER_20);
+        self.prev_wet_r = comp_in_r * fast_exp(self.gr_db_r * LN10_OVER_20);
+
+        let (raw_wet_l, raw_wet_r) = if use_split && !p.band_solo_wet {
+            (pass_low_l + comp_out_l, pass_low_r + comp_out_r)
+        } else {
+            (comp_out_l, comp_out_r)
+        };
 
         let (wet_l, wet_r) = if p.out_sat_rail < 20.0 && p.out_sat_rail > 1e-4 {
             (

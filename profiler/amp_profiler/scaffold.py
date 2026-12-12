@@ -51,6 +51,24 @@ _ENGINE_WRAPPER_META: dict[str, tuple[str, str, str, bool]] = {
         "Vst3SubCategory::Reverb",
         False,
     ),
+    "stereo_conv_reverb": (
+        "StereoConvReverbEngine",
+        "ClapFeature::Reverb",
+        "Vst3SubCategory::Reverb",
+        False,
+    ),
+    "console_eq": (
+        "ConsoleEqEngine",
+        "ClapFeature::Equalizer",
+        "Vst3SubCategory::Eq",
+        False,
+    ),
+    "signal_chain": (
+        "MultiStageSignalChain",
+        "ClapFeature::MultiEffects",
+        "Vst3SubCategory::Tools",
+        False,
+    ),
     "chorus_flanger": (
         "ChorusFlangerEngine",
         "ClapFeature::Chorus",
