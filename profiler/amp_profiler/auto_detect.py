@@ -491,7 +491,51 @@ def detect_device_type(
         reasons.append(f"Level-driven spectral centroid shift ({centroid_shift_hz:+.0f} Hz) with low THD ({thd_pct:.1f}%)")
         return DeviceDetectionResult("envelope_filter", "Envelope Filter / Auto-Wah", 0.88, onset, evidence, reasons)
 
-    # 3. Time-Varying Modulation (Tremolo, Phaser, Chorus/Flanger)
+    # 3. Time-Varying Modulation (Dual-Rotor Rotary Speaker, Tremolo, Phaser, Chorus/Flanger)
+    has_rotary_cues = (
+        "rotary" in plugin_name_l
+        or "leslie" in plugin_name_l
+        or (not is_multi_fx and "rotary speaker" in features)
+        or ("horn" in non_bypass_names and ("drum" in non_bypass_names or "rotor" in non_bypass_names))
+        or ("doppler" in non_bypass_names and ("horn" in non_bypass_names or "rotor" in non_bypass_names or "speaker" in non_bypass_names))
+    )
+    if has_rotary_cues:
+        reasons.append(f"Dual-rotor rotary speaker signature (am={am_depth:.2f}, fm_swing={fm_swing_samples:.1f}s)")
+        return DeviceDetectionResult("rotary_speaker", "Dual-Rotor Leslie Rotary Speaker", 0.94, onset, evidence, reasons)
+
+    if (
+        am_depth >= 0.16
+        and fm_swing_samples >= 3.5
+        and "chorus" not in plugin_name_l
+        and "flanger" not in plugin_name_l
+        and "phaser" not in plugin_name_l
+        and "vibe" not in plugin_name_l
+        and "tape" not in plugin_name_l
+        and "tremolo" not in plugin_name_l
+    ):
+        # Pure acoustic dual-rotor test: probe 220 Hz (drum) + 2600 Hz (horn) for independent rotor rates
+        from .rotary_profiler import _demod_band_rotor
+
+        n_rot = int(sr * 2.4) + onset
+        tr = np.arange(n_rot, dtype=np.float64) / float(sr)
+        rot_car = (0.06 * (np.cos(2.0 * math.pi * 220.0 * tr) + np.cos(2.0 * math.pi * 2600.0 * tr))).astype(np.float32)
+        backend.settle(full=True)
+        yr_l, yr_r = backend.render_stereo(rot_car, rot_car)
+        if onset > 0:
+            yr_l, yr_r = yr_l[onset:], yr_r[onset:]
+            tr_al = tr[: len(yr_l)]
+        else:
+            tr_al = tr
+        d_info = _demod_band_rotor(yr_l, yr_r, tr_al, 220.0, 0.06, sr)
+        h_info = _demod_band_rotor(yr_l, yr_r, tr_al, 2600.0, 0.06, sr)
+        evidence["rotary_drum_rate_hz"] = round(d_info["rate_hz"], 3)
+        evidence["rotary_horn_rate_hz"] = round(h_info["rate_hz"], 3)
+        if abs(h_info["rate_hz"] - d_info["rate_hz"]) >= 0.20 and h_info["am_depth"] >= 0.12 and d_info["am_depth"] >= 0.08:
+            reasons.append(
+                f"Dual-rotor acoustic AM+FM split (horn={h_info['rate_hz']:.2f} Hz, drum={d_info['rate_hz']:.2f} Hz)"
+            )
+            return DeviceDetectionResult("rotary_speaker", "Dual-Rotor Leslie Rotary Speaker", 0.93, onset, evidence, reasons)
+
     if "tremolo" in features or "tremolo" in plugin_name_l or (am_depth > 0.25 and fm_swing_samples < 3.0 and thd_pct < 8.0):
         reasons.append(f"Periodic AM modulation (depth={am_depth:.2f}, fm_swing={fm_swing_samples:.1f}s)")
         return DeviceDetectionResult("harmonic_trem", "Harmonic / Optical Tremolo", 0.90, onset, evidence, reasons)
@@ -816,6 +860,27 @@ def _assign_role(engine: str, p: ParamInfo, is_toggle: bool, impact: dict[str, f
         if "dry" in nl:
             return "dry_gain", "dry_gain"
         return "return_gain", "wet_gain"
+
+    if engine == "rotary_speaker":
+        if "horn" in nl and ("rate" in nl or "speed" in nl or "fast" in nl):
+            return "param_fit", "horn_rate_hz"
+        if ("drum" in nl or "rotor" in nl or "bass" in nl) and ("rate" in nl or "speed" in nl):
+            return "param_fit", "drum_rate_hz"
+        if "cross" in nl or "xover" in nl or "split" in nl:
+            return "param_fit", "crossover_hz"
+        if "doppler" in nl or "depth" in nl:
+            return "param_fit", "horn_doppler_samples"
+        if "trem" in nl or "am" in nl:
+            return "param_fit", "horn_am_depth"
+        if "drive" in nl or "gain" in nl or "amp" in nl:
+            return "param_fit", "preamp_drive"
+        if "width" in nl or "spread" in nl or "mic" in nl:
+            return "param_fit", "stereo_spread"
+        if "horn" in nl:
+            return "param_fit", "horn_level"
+        if "drum" in nl or "bass" in nl:
+            return "param_fit", "drum_level"
+        return "param_fit", "output_gain"
 
     if engine == "phaser":
         if "rate" in nl or "speed" in nl:

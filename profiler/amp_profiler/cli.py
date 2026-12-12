@@ -689,6 +689,7 @@ def _apply_cli_set_params(backend, set_params: list[str] | None) -> None:
 
 def cmd_profile_studio_fx_au(args: argparse.Namespace) -> int:
     """Profiles an installed macOS `aufx` Studio FX AudioUnit into Pure-Rust v2.1 weights."""
+    from .rotary_profiler import profile_rotary_speaker
     from .studio_fx_profiler import (
         profile_chorus_flanger,
         profile_fdn_reverb,
@@ -705,6 +706,7 @@ def cmd_profile_studio_fx_au(args: argparse.Namespace) -> int:
         "program_dynamics": profile_program_dynamics,
         "tape_machine": profile_tape_machine,
         "fuzz_rectifier": profile_fuzz_rectifier,
+        "rotary_speaker": profile_rotary_speaker,
     }
     au = MacOSAudioUnitBackend(args.type, args.subtype, args.mfg, sr=args.sr)
     _apply_cli_set_params(au, args.set_param)
@@ -905,6 +907,7 @@ def cmd_profile_synth_clap(args: argparse.Namespace) -> int:
 
 def cmd_profile_studio_fx_clap(args: argparse.Namespace) -> int:
     """Profiles any cross-platform `.clap` Studio FX plugin (Windows, Linux, macOS) into Pure-Rust v2.1 weights."""
+    from .rotary_profiler import profile_rotary_speaker
     from .studio_fx_profiler import (
         profile_chorus_flanger,
         profile_fdn_reverb,
@@ -921,6 +924,7 @@ def cmd_profile_studio_fx_clap(args: argparse.Namespace) -> int:
         "program_dynamics": profile_program_dynamics,
         "tape_machine": profile_tape_machine,
         "fuzz_rectifier": profile_fuzz_rectifier,
+        "rotary_speaker": profile_rotary_speaker,
     }
     cpath, pid, pidx = _resolve_clap_target(args.path, args.plugin_id, args.plugin_index)
     with ClapHostBackend(cpath, plugin_id=pid, plugin_index=pidx, sr=args.sr) as clap:
@@ -1312,7 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
     p_fclap.add_argument(
         "--fx-type",
         required=True,
-        choices=["chorus_flanger", "phaser", "fdn_reverb", "program_dynamics", "tape_machine", "fuzz_rectifier"],
+        choices=["chorus_flanger", "phaser", "fdn_reverb", "program_dynamics", "tape_machine", "fuzz_rectifier", "rotary_speaker"],
     )
     p_fclap.add_argument("--name", default=None, help="Optional display label for scorecard output")
     p_fclap.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE or 'Param Name=VALUE' pairs before capture")
@@ -1486,7 +1490,7 @@ def main(argv: list[str] | None = None) -> int:
     p_psfx.add_argument(
         "--fx-type",
         required=True,
-        choices=["chorus_flanger", "phaser", "fdn_reverb", "program_dynamics", "tape_machine", "fuzz_rectifier"],
+        choices=["chorus_flanger", "phaser", "fdn_reverb", "program_dynamics", "tape_machine", "fuzz_rectifier", "rotary_speaker"],
     )
     p_psfx.add_argument("--name", default=None, help="Optional display label for scorecard output")
     p_psfx.add_argument("--set-param", action="append", default=[], help="Optional PID=VALUE or 'Param Name=VALUE' pairs before capture")

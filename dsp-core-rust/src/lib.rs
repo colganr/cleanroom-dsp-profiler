@@ -38,6 +38,7 @@ pub mod harmonic_trem;
 pub mod nam_capture;
 pub mod pedal_core;
 pub mod reservoir;
+pub mod rotary_speaker;
 pub mod simd_ops;
 pub mod spring_reverb;
 pub mod stereo_conv_reverb;
@@ -1319,6 +1320,37 @@ pub unsafe extern "C" fn cleanroom_eval_console_eq(
     0
 }
 
+/// Evaluates `RotarySpeakerEngine` (`16`-float dual-rotor Leslie Doppler FM + AM + LR2 crossover).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `num_samples` `f32` values; `params_16` to `16` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_rotary_speaker(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_16: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null() || in_r.is_null() || params_16.is_null() || out_l.is_null() || out_r.is_null()
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let p = slice::from_raw_parts(params_16, rotary_speaker::ROTARY_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = rotary_speaker::RotarySpeakerEngine::new(sr);
+    eng.params = rotary_speaker::RotarySpeakerParams::from_slice_16(p);
+    eng.reset();
+    eng.process_block(xl, xr, ol, or_);
+    0
+}
+
 /// Evaluates `TubeSpineState::process_preamp` (Stage 1 + Stage 2 invertible pole-zero triode spine).
 ///
 /// # Safety
@@ -2404,5 +2436,75 @@ mod tests {
             max_abs = max_abs.max(y.abs());
         }
         assert!(max_abs > 0.2 && max_abs < 3.0, "max_abs={max_abs}");
+    }
+
+    #[test]
+    fn test_rotary_speaker_lr2_flatness_dual_rotor_and_zero_nan() {
+        use crate::rotary_speaker::{RotarySpeakerEngine, RotarySpeakerParams};
+
+        let sr = 48_000.0_f32;
+        // 1. Static LR2 crossover flatness check (0 Doppler, 0 AM, LPF open): |LP - HP| == 1 across frequencies
+        let mut flat = RotarySpeakerEngine::new(sr);
+        flat.params = RotarySpeakerParams {
+            preamp_drive: 1.0,
+            preamp_sat_rail: 100.0,
+            crossover_hz: 800.0,
+            horn_rate_hz: 0.0,
+            drum_rate_hz: 0.0,
+            horn_doppler_samples: 0.0,
+            drum_doppler_samples: 0.0,
+            horn_am_depth: 0.0,
+            drum_am_depth: 0.0,
+            horn_lpf_mod_hz: 20_000.0,
+            stereo_spread: 0.0,
+            horn_phase0: 0.0,
+            drum_phase0: 0.0,
+            horn_level: 1.0,
+            drum_level: 1.0,
+            output_gain: 1.0,
+        };
+        flat.reset();
+        for &freq in &[120.0_f32, 800.0, 4_000.0] {
+            flat.reset();
+            let mut e_in = 0.0_f64;
+            let mut e_out = 0.0_f64;
+            for i in 0..8192 {
+                let x = 0.25_f32 * (2.0 * std::f32::consts::PI * freq * (i as f32) / sr).sin();
+                let (yl, yr) = flat.process_sample(x, x);
+                assert!(yl.is_finite() && (yl - yr).abs() < 1e-6);
+                if i >= 4096 {
+                    e_in += (x as f64) * (x as f64);
+                    e_out += (yl as f64) * (yl as f64);
+                }
+            }
+            let gain_db = 10.0 * ((e_out + 1e-18) / (e_in + 1e-18)).log10();
+            assert!(
+                gain_db.abs() < 0.25,
+                "LR2 crossover must sum flat at {freq} Hz, got {gain_db:+.2} dB"
+            );
+        }
+
+        // 2. Active dual-rotor stereo Doppler + AM + tube drive must produce genuine L/R stereo decorrelation & zero NaN
+        let mut eng = RotarySpeakerEngine::new(sr);
+        eng.params.preamp_drive = 2.0;
+        eng.params.preamp_sat_rail = 0.65;
+        eng.reset();
+        let mut diff_e = 0.0_f64;
+        let mut sum_e = 0.0_f64;
+        for i in 0..16384 {
+            let t = (i as f32) / sr;
+            let x = 0.20 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                + 0.20 * (2.0 * std::f32::consts::PI * 2200.0 * t).sin();
+            let (yl, yr) = eng.process_sample(x, x);
+            assert!(yl.is_finite() && yr.is_finite());
+            if i >= 1024 {
+                diff_e += ((yl - yr) as f64).powi(2);
+                sum_e += ((yl + yr) as f64).powi(2);
+            }
+        }
+        assert!(
+            diff_e > sum_e * 0.02,
+            "Active dual-rotor rotary speaker must produce strong stereo decorrelation"
+        );
     }
 }

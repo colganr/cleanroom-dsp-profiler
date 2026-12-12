@@ -30,6 +30,7 @@ _DEFAULT_TAIL_SECONDS: dict[str, float] = {
     "spring_reverb": 4.0,
     "delay_bbd": 3.5,
     "chorus_flanger": 0.25,
+    "rotary_speaker": 0.10,
     "phaser": 0.15,
     "program_dynamics": 0.05,
     "console_eq": 0.02,
@@ -420,6 +421,53 @@ def build_default_controls(engine: str, base_array: np.ndarray) -> list[dict[str
                 "targets": [{"field": "output_gain", "mode": "set", "values": [0.0, 0.35, 0.80, 1.40, 2.20]}],
             },
         ]
+    if engine == "rotary_speaker":
+        return [
+            {
+                "id": "horn_rate",
+                "label": "Horn Rate",
+                "role": "param_fit",
+                "unit": "Hz",
+                "display_min": 0.4,
+                "display_max": 9.0,
+                "default_norm": 0.65,
+                "calibrated": False,
+                "targets": [{"field": "horn_rate_hz", "mode": "set", "values": [0.4, 1.2, 3.8, 6.2, 9.0]}],
+            },
+            {
+                "id": "drum_rate",
+                "label": "Drum Rate",
+                "role": "param_fit",
+                "unit": "Hz",
+                "display_min": 0.3,
+                "display_max": 8.0,
+                "default_norm": 0.60,
+                "calibrated": False,
+                "targets": [{"field": "drum_rate_hz", "mode": "set", "values": [0.3, 0.9, 3.2, 5.4, 8.0]}],
+            },
+            {
+                "id": "drive",
+                "label": "Drive",
+                "role": "param_fit",
+                "unit": "%",
+                "display_min": 0.0,
+                "display_max": 100.0,
+                "default_norm": 0.35,
+                "calibrated": False,
+                "targets": [{"field": "preamp_drive", "mode": "set", "values": [0.6, 1.0, 1.6, 2.8, 4.5]}],
+            },
+            {
+                "id": "output",
+                "label": "Output",
+                "role": "param_fit",
+                "unit": "%",
+                "display_min": 0.0,
+                "display_max": 100.0,
+                "default_norm": 0.50,
+                "calibrated": False,
+                "targets": [{"field": "output_gain", "mode": "set", "values": [0.0, 0.5, 1.0, 1.5, 2.0]}],
+            },
+        ]
     return []
 
 
@@ -500,6 +548,10 @@ def build_studio_fx_manifest(
             "spec_err_db": round(float(getattr(m, "spec_err_db", 0.0)), 3),
             "mr_stft_db": round(float(getattr(m, "mr_stft_db", 0.0)), 3),
         }
+    perc = base_capture.get("perceptual_metrics")
+    if isinstance(perc, dict):
+        ver_block["perceptual_similarity_pct"] = perc.get("perceptual_similarity_pct")
+        ver_block["perceptual_metrics"] = perc
     if sweep_checks:
         ver_block["sweep_checks"] = sweep_checks
 

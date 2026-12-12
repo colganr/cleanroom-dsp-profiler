@@ -39,6 +39,7 @@ from .linear_bode import (
     synthesize_min_phase_ir,
 )
 from .console_eq_profiler import profile_console_eq
+from .rotary_profiler import profile_rotary_speaker
 from .manifest import (
     build_amp_manifest,
     build_console_eq_manifest,
@@ -1073,6 +1074,7 @@ def _profile_studio_fx_interactive(
         "program_dynamics": profile_program_dynamics,
         "tape_machine": profile_tape_machine,
         "fuzz_rectifier": profile_fuzz_rectifier,
+        "rotary_speaker": profile_rotary_speaker,
     }
     fx_type = engine_name if engine_name in dispatch else "fdn_reverb"
     onset = det.onset_samples

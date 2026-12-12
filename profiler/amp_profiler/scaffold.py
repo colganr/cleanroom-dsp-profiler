@@ -63,6 +63,12 @@ _ENGINE_WRAPPER_META: dict[str, tuple[str, str, str, bool]] = {
         "Vst3SubCategory::Eq",
         False,
     ),
+    "rotary_speaker": (
+        "RotarySpeakerEngine",
+        "ClapFeature::AudioEffect",
+        "Vst3SubCategory::Modulation",
+        False,
+    ),
     "signal_chain": (
         "MultiStageSignalChain",
         "ClapFeature::MultiEffects",
