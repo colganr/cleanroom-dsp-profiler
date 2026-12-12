@@ -744,7 +744,7 @@ def _assign_role(engine: str, p: ParamInfo, is_toggle: bool, impact: dict[str, f
         # Physics-first disambiguation for `volume` / `master` / `master_gain` / `level`:
         # On real tube amps, `volume` and `master_gain` often drive nonlinear preamp or
         # power-tube saturation (or carry bright caps) rather than acting as linear post-gain.
-        if any(k in nl for k in ("master", "volume", "output", "level")):
+        if any(k in nl for k in ("master", "volume", "vol", "output", "level")):
             if is_nonlinear_or_tonal:
                 return "gain", None
             return "output_gain", "output_gain"

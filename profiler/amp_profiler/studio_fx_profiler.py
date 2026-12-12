@@ -127,6 +127,29 @@ def _read_hermite_4pt(buf: np.ndarray, wp: int, delay: float) -> float:
 # =============================================================================
 
 
+def _chorus_ensemble_pan_gains(nv: int, v: int, positive_lrc: bool) -> tuple[float, float]:
+    sqrt_half = 0.7071067811865476
+    cos_30 = 0.8660254037844386
+    if nv == 2:
+        return (1.0, 0.0) if v == 0 else (0.0, 1.0)
+    if nv == 3:
+        if positive_lrc:
+            return (1.0, 0.0) if v == 0 else ((0.0, 1.0) if v == 1 else (sqrt_half, sqrt_half))
+        return (1.0, 0.0) if v == 0 else ((sqrt_half, sqrt_half) if v == 1 else (0.0, 1.0))
+    if positive_lrc:
+        return ((1.0, 0.0), (0.0, 1.0), (cos_30, 0.5), (0.5, cos_30))[min(v, 3)]
+    return ((1.0, 0.0), (cos_30, 0.5), (0.5, cos_30), (0.0, 1.0))[min(v, 3)]
+
+
+def _eval_chorus_lfo_mod(phase: float, h2: float, tri_mix: float, two_pi: float) -> float:
+    sin_w = math.sin(two_pi * phase) + h2 * math.sin(two_pi * 2.0 * phase)
+    if tri_mix <= 1e-5:
+        return sin_w
+    pw = phase - math.floor(phase)
+    tri = (4.0 * pw - 1.0) if pw < 0.5 else (3.0 - 4.0 * pw)
+    return (1.0 - tri_mix) * sin_w + tri_mix * tri
+
+
 def eval_chorus_flanger_py(
     in_l: np.ndarray,
     in_r: np.ndarray,
@@ -134,7 +157,7 @@ def eval_chorus_flanger_py(
     sr: float = 48_000.0,
     init_phase: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pure-Python/NumPy reference evaluator matching `ChorusFlangerEngine` in `studio_fx.rs`."""
+    """Pure-Python/NumPy reference evaluator matching `ChorusFlangerEngine` (v1 11-param & v2 14-param) in `studio_fx.rs`."""
     xl = np.asarray(in_l, dtype=np.float32)
     xr = np.asarray(in_r, dtype=np.float32)
     n = min(len(xl), len(xr))
@@ -152,12 +175,39 @@ def eval_chorus_flanger_py(
     dry_g = float(p[8])
     wet_g = float(p[9])
     nv = min(max(int(round(float(p[10]))), 1), 4)
+    wet_hpf = float(p[11]) if len(p) >= 12 else 0.0
+    tri_mix = min(max(float(p[12]), 0.0), 1.0) if len(p) >= 13 else 0.0
+    ens_w = float(p[13]) if len(p) >= 14 else 0.0
     inv_nv = 1.0 / float(nv)
 
+    use_ens = (nv >= 2) and (abs(ens_w) > 1e-4)
+    pos_lrc = ens_w > 0.0
+    width = min(max(abs(ens_w), 0.0), 2.0)
+
     use_sat = 1e-4 < sat_rail < 20.0
+    use_hpf = wet_hpf > 15.0
     use_lpf = wet_lpf < sr_s * 0.44
-    a_lp = math.exp(-2.0 * math.pi * max(wet_lpf, 120.0) / sr_s) if use_lpf else 0.0
+    k_bw = math.sqrt(2.0)
+    if use_hpf:
+        g_hp = _fast_tan_svf_scalar(math.pi * min(max(wet_hpf, 15.0), 2500.0) / sr_s)
+        a1_hp = 1.0 / (1.0 + g_hp * (g_hp + k_bw))
+        a2_hp = g_hp * a1_hp
+        a3_hp = g_hp * a2_hp
+    else:
+        a1_hp = a2_hp = a3_hp = 0.0
+
+    if use_lpf and use_ens:
+        g_lp = _fast_tan_svf_scalar(math.pi * min(max(wet_lpf, 150.0), sr_s * 0.44) / sr_s)
+        a1_lp = 1.0 / (1.0 + g_lp * (g_lp + k_bw))
+        a2_lp = g_lp * a1_lp
+        a3_lp = g_lp * a2_lp
+        a_lp = 0.0
+    else:
+        a1_lp = a2_lp = a3_lp = 0.0
+        a_lp = math.exp(-2.0 * math.pi * max(wet_lpf, 120.0) / sr_s) if use_lpf else 0.0
+
     d_phase = lfo_rate / sr_s
+    pans = [_chorus_ensemble_pan_gains(nv, v, pos_lrc) for v in range(nv)] if use_ens else []
 
     buf_l = np.zeros(CHORUS_BUF_LEN, dtype=np.float32)
     buf_r = np.zeros(CHORUS_BUF_LEN, dtype=np.float32)
@@ -166,19 +216,23 @@ def eval_chorus_flanger_py(
 
     wp = 0
     lfo_phase = float(init_phase) - math.floor(float(init_phase))
-    fb_l = 0.0
-    fb_r = 0.0
-    lp_l = 0.0
-    lp_r = 0.0
-    adaa_l = 0.0
-    adaa_r = 0.0
+    fb_l = fb_r = 0.0
+    lp_l = lp_r = 0.0
+    hp_ic1_l = hp_ic2_l = hp_ic1_r = hp_ic2_r = 0.0
+    lp2_ic1_l = lp2_ic2_l = lp2_ic1_r = lp2_ic2_r = 0.0
+    adaa_l = adaa_r = 0.0
     two_pi = 2.0 * math.pi
 
     for i in range(n):
         il = float(xl[i])
         ir = float(xr[i])
-        wl = il + fb * fb_l
-        wr = ir + fb * fb_r
+        if use_ens:
+            m_in = 0.5 * (il + ir) + fb * (0.5 * (fb_l + fb_r))
+            wl = m_in
+            wr = m_in
+        else:
+            wl = il + fb * fb_l
+            wr = ir + fb * fb_r
         if use_sat:
             wl, adaa_l = _adaa_soft_sat_scalar(wl, adaa_l, sat_rail, sat_rail)
             wr, adaa_r = _adaa_soft_sat_scalar(wr, adaa_r, sat_rail, sat_rail)
@@ -189,25 +243,71 @@ def eval_chorus_flanger_py(
 
         wet_l = 0.0
         wet_r = 0.0
-        for v in range(nv):
-            v_off = float(v) * (0.5 * inv_nv)
-            ph_l = lfo_phase + v_off
-            ph_r = ph_l + st_off
-            mod_l = math.sin(two_pi * ph_l) + h2 * math.sin(two_pi * 2.0 * ph_l)
-            mod_r = math.sin(two_pi * ph_r) + h2 * math.sin(two_pi * 2.0 * ph_r)
-            dl = min(max(base_d + depth_d * mod_l, 1.0), float(CHORUS_BUF_LEN - 6))
-            dr = min(max(base_d + depth_d * mod_r, 1.0), float(CHORUS_BUF_LEN - 6))
-            wet_l += _read_hermite_4pt(buf_l, wp, dl)
-            wet_r += _read_hermite_4pt(buf_r, wp, dr)
+        if use_ens:
+            for v in range(nv):
+                ph_v = lfo_phase + float(v) * inv_nv
+                mod_v = _eval_chorus_lfo_mod(ph_v, h2, tri_mix, two_pi)
+                dv = min(max(base_d + depth_d * mod_v, 1.0), float(CHORUS_BUF_LEN - 6))
+                tap = _read_hermite_4pt(buf_l, wp, dv)
+                gl, gr = pans[v]
+                wet_l += gl * tap
+                wet_r += gr * tap
+        else:
+            for v in range(nv):
+                v_off = float(v) * (0.5 * inv_nv)
+                ph_l = lfo_phase + v_off
+                ph_r = ph_l + st_off
+                mod_l = _eval_chorus_lfo_mod(ph_l, h2, tri_mix, two_pi)
+                mod_r = _eval_chorus_lfo_mod(ph_r, h2, tri_mix, two_pi)
+                dl = min(max(base_d + depth_d * mod_l, 1.0), float(CHORUS_BUF_LEN - 6))
+                dr = min(max(base_d + depth_d * mod_r, 1.0), float(CHORUS_BUF_LEN - 6))
+                wet_l += _read_hermite_4pt(buf_l, wp, dl)
+                wet_r += _read_hermite_4pt(buf_r, wp, dr)
 
         wet_l *= inv_nv
         wet_r *= inv_nv
 
+        if use_hpf:
+            v3_l = wet_l - hp_ic2_l
+            v1_l = a1_hp * hp_ic1_l + a2_hp * v3_l
+            v2_l = hp_ic2_l + a2_hp * hp_ic1_l + a3_hp * v3_l
+            hp_ic1_l = 2.0 * v1_l - hp_ic1_l
+            hp_ic2_l = 2.0 * v2_l - hp_ic2_l
+            wet_l = wet_l - k_bw * v1_l - v2_l
+
+            v3_r = wet_r - hp_ic2_r
+            v1_r = a1_hp * hp_ic1_r + a2_hp * v3_r
+            v2_r = hp_ic2_r + a2_hp * hp_ic1_r + a3_hp * v3_r
+            hp_ic1_r = 2.0 * v1_r - hp_ic1_r
+            hp_ic2_r = 2.0 * v2_r - hp_ic2_r
+            wet_r = wet_r - k_bw * v1_r - v2_r
+
         if use_lpf:
-            lp_l = a_lp * lp_l + (1.0 - a_lp) * wet_l
-            lp_r = a_lp * lp_r + (1.0 - a_lp) * wet_r
-            wet_l = lp_l
-            wet_r = lp_r
+            if use_ens:
+                v3_l = wet_l - lp2_ic2_l
+                v1_l = a1_lp * lp2_ic1_l + a2_lp * v3_l
+                v2_l = lp2_ic2_l + a2_lp * lp2_ic1_l + a3_lp * v3_l
+                lp2_ic1_l = 2.0 * v1_l - lp2_ic1_l
+                lp2_ic2_l = 2.0 * v2_l - lp2_ic2_l
+                wet_l = v2_l
+
+                v3_r = wet_r - lp2_ic2_r
+                v1_r = a1_lp * lp2_ic1_r + a2_lp * v3_r
+                v2_r = lp2_ic2_r + a2_lp * lp2_ic1_r + a3_lp * v3_r
+                lp2_ic1_r = 2.0 * v1_r - lp2_ic1_r
+                lp2_ic2_r = 2.0 * v2_r - lp2_ic2_r
+                wet_r = v2_r
+            else:
+                lp_l = a_lp * lp_l + (1.0 - a_lp) * wet_l
+                lp_r = a_lp * lp_r + (1.0 - a_lp) * wet_r
+                wet_l = lp_l
+                wet_r = lp_r
+
+        if use_ens:
+            mid = 0.5 * (wet_l + wet_r)
+            side = 0.5 * (wet_l - wet_r) * width
+            wet_l = mid + side
+            wet_r = mid - side
 
         fb_l = wet_l
         fb_r = wet_r
@@ -1178,19 +1278,56 @@ def profile_chorus_flanger(
     """
     Black-box profiler for true-stereo BBD/tape chorus, ensemble, and flanger FX.
     """
-    # 1. Tap-0 dry impulse probe + first wet echo window
+    # 1. Tap-0 dry impulse probe + first wet echo window + isolated wet EQ (HPF/LPF) estimation
     imp_len = 4096 + onset
     imp = np.zeros(imp_len, dtype=np.float32)
     imp_amp = 0.25
     imp[256] = imp_amp
     backend.settle(full=True)
-    yi_l, _ = backend.render_stereo(imp, imp)
+    yi_l, yi_r = backend.render_stereo(imp, imp)
     s0 = 256 + onset
     dry_est = float(yi_l[s0]) / imp_amp
 
     wet_ir = yi_l[s0:].astype(np.float64) / imp_amp
     wet_ir[0] -= dry_est
+    wet_ir_r = yi_r[s0:].astype(np.float64) / imp_amp
+    wet_ir_r[0] -= dry_est
     imp_peak_idx = int(np.argmax(np.abs(wet_ir[2:2500]))) + 2
+
+    # Estimate initial wet_hpf_hz and wet_lpf_hz from the first isolated wet tap cluster
+    tot_ir_env = np.sqrt(wet_ir[:2500] ** 2 + wet_ir_r[:2500] ** 2)
+    tot_ir_env[:8] = 0.0
+    max_ir_env = float(np.max(tot_ir_env))
+    wet_hpf_est = 0.0
+    wet_lpf_est = 9_500.0
+    if max_ir_env > 0.02:
+        lead_idxs = np.where(tot_ir_env >= 0.35 * max_ir_env)[0]
+        first_pk = int(lead_idxs[0]) if len(lead_idxs) > 0 else imp_peak_idx
+        w0 = max(8, first_pk - 64)
+        w1 = min(len(wet_ir), first_pk + 128)
+        tap_l = wet_ir[w0:w1]
+        tap_r = wet_ir_r[w0:w1]
+        if len(tap_l) >= 32:
+            sp_tap = np.sqrt(0.5 * (np.abs(np.fft.rfft(tap_l, 4096)) ** 2 + np.abs(np.fft.rfft(tap_r, 4096)) ** 2))
+            f_tap = np.fft.rfftfreq(4096, d=1.0 / float(sr))
+            mid_mask = (f_tap >= 350.0) & (f_tap <= 1_400.0)
+            if np.any(mid_mask) and float(np.max(sp_tap[mid_mask])) > 1e-6:
+                ref_db = 20.0 * math.log10(float(np.median(sp_tap[mid_mask])) + 1e-12)
+                sp_db = 20.0 * np.log10(np.maximum(sp_tap, 1e-12)) - ref_db
+                idx_80 = int(np.argmin(np.abs(f_tap - 80.0)))
+                if sp_db[idx_80] < -2.2:
+                    lo_m = (f_tap >= 25.0) & (f_tap <= 500.0)
+                    lo_f = f_tap[lo_m]
+                    lo_d = sp_db[lo_m]
+                    wet_hpf_est = float(lo_f[int(np.argmin(np.abs(lo_d - (-3.0))))])
+                idx_10k = int(np.argmin(np.abs(f_tap - 10_000.0)))
+                if sp_db[idx_10k] < -2.5:
+                    hi_m = (f_tap >= 900.0) & (f_tap <= 19_000.0)
+                    hi_f = f_tap[hi_m]
+                    hi_d = sp_db[hi_m]
+                    wet_lpf_est = float(hi_f[int(np.argmin(np.abs(hi_d - (-3.0))))])
+                else:
+                    wet_lpf_est = 16_000.0
 
     # 2. Dual-tone (`1000 Hz` + `1020 Hz`, df = 20 Hz -> 2400-sample unambiguous delay) phase demod
     dur_probe = 3.8
@@ -1257,11 +1394,11 @@ def profile_chorus_flanger(
     wet_amp_1k = 2.0 * float(np.mean(np.abs(z1_l))) / 0.15
     wet_est = float(np.clip(wet_amp_1k, -1.4, 1.4)) if wet_ir[imp_peak_idx] >= 0 else -float(np.clip(wet_amp_1k, -1.4, 1.4))
 
-    # 1b. Sparse Impulse-Train Time-Domain Delay Tracker (immune to dry-bleed & 2pi phase wrapping!).
-    # Injects 24 impulses spaced 110 ms apart over 2.64 s and tracks the exact sub-sample wet peak
-    # `d_L(t_k)` and `d_R(t_k)` cleanly isolated from the tap-0 dry spike.
-    imp_step = int(round(0.11 * sr))
-    n_imps = 24
+    # 1b. Sparse Impulse-Train Time-Domain Delay & Multi-Voice Stereo Moment Tracker (immune to
+    # dry-bleed, 2pi phase wrapping, AND multi-voice 3x harmonic peak-jumping!).
+    # Injects 32 impulses spaced 120 ms apart over 3.84 s (capturing slow 0.25 Hz studio LFOs).
+    imp_step = int(round(0.12 * sr))
+    n_imps = 32
     n_tr = 256 + n_imps * imp_step + 2400 + onset
     train = np.zeros(n_tr, dtype=np.float32)
     for k in range(n_imps):
@@ -1274,7 +1411,14 @@ def profile_chorus_flanger(
     d_track_r = np.zeros(n_imps, dtype=np.float64)
     wet_pks_l = np.zeros(n_imps, dtype=np.float64)
     dry_pks_l = np.zeros(n_imps, dtype=np.float64)
+    diff_moment = np.zeros(n_imps, dtype=np.float64)
+    cent_tot = np.zeros(n_imps, dtype=np.float64)
+    tap_counts = np.zeros(n_imps, dtype=np.int32)
+    all_tap_positions: list[float] = []
     search_hi = min(2200, imp_step - 64)
+    idx_vec = np.arange(32, search_hi, dtype=np.float64)
+    avg_wet_psd = np.zeros(2049, dtype=np.float64)
+    n_psd_snaps = 0
     for k in range(n_imps):
         i0 = 256 + k * imp_step
         seg_l = yt_l[i0 : i0 + search_hi].astype(np.float64) / 0.25
@@ -1288,44 +1432,129 @@ def profile_chorus_flanger(
         d_track_r[k] = float(pr)
         wet_pks_l[k] = float(seg_l[pl])
 
+        el_sq = sl_w * sl_w
+        er_sq = sr_w * sr_w
+        etot = el_sq + er_sq
+        sum_e = float(np.sum(etot)) + 1e-12
+        if sum_e > 1e-5:
+            avg_wet_psd += 0.5 * (np.abs(np.fft.rfft(sl_w, 4096)) ** 2 + np.abs(np.fft.rfft(sr_w, 4096)) ** 2)
+            n_psd_snaps += 1
+        diff_moment[k] = float(np.sum(idx_vec * (el_sq - er_sq))) / sum_e
+        cent_tot[k] = float(np.sum(idx_vec * etot)) / sum_e
+
+        # Count distinct multi-voice tap peaks (>35% of snapshot max, separated by >=20 samples)
+        tot_amp = np.sqrt(etot)
+        pk_thr = max(0.35 * float(np.max(tot_amp)), 0.035)
+        loc_pks: list[int] = []
+        for j in range(1, len(tot_amp) - 1):
+            if tot_amp[j] >= pk_thr and tot_amp[j] >= tot_amp[j - 1] and tot_amp[j] >= tot_amp[j + 1]:
+                if not loc_pks or (j - loc_pks[-1]) >= 20:
+                    loc_pks.append(j)
+                elif tot_amp[j] > tot_amp[loc_pks[-1]]:
+                    loc_pks[-1] = j
+        tap_counts[k] = len(loc_pks)
+        for lp_i in loc_pks:
+            all_tap_positions.append(float(lp_i + 32))
+
+    med_taps = float(np.median(tap_counts))
+    is_multi_voice = med_taps >= 2.0 and len(all_tap_positions) >= n_imps
+
+    # Phase-invariant wet HPF / LPF estimate from 32-impulse cycle-averaged power spectrum
+    # (eliminates false comb-filter notches when two ensemble voices cross on impulse k=0!)
+    if n_psd_snaps >= 8:
+        sp_avg = np.sqrt(avg_wet_psd / float(n_psd_snaps))
+        f_tap = np.fft.rfftfreq(4096, d=1.0 / float(sr))
+        mid_mask = (f_tap >= 350.0) & (f_tap <= 1_400.0)
+        if np.any(mid_mask) and float(np.max(sp_avg[mid_mask])) > 1e-6:
+            ref_db = 20.0 * math.log10(float(np.median(sp_avg[mid_mask])) + 1e-12)
+            sp_db = 20.0 * np.log10(np.maximum(sp_avg, 1e-12)) - ref_db
+            idx_80 = int(np.argmin(np.abs(f_tap - 80.0)))
+            if sp_db[idx_80] < -2.2:
+                lo_m = (f_tap >= 25.0) & (f_tap <= 500.0)
+                lo_f = f_tap[lo_m]
+                lo_d = sp_db[lo_m]
+                wet_hpf_est = float(lo_f[int(np.argmin(np.abs(lo_d - (-3.0))))])
+            else:
+                wet_hpf_est = 0.0
+            idx_10k = int(np.argmin(np.abs(f_tap - 10_000.0)))
+            if sp_db[idx_10k] < -2.5:
+                hi_m = (f_tap >= 900.0) & (f_tap <= 19_000.0)
+                hi_f = f_tap[hi_m]
+                hi_d = sp_db[hi_m]
+                wet_lpf_est = float(hi_f[int(np.argmin(np.abs(hi_d - (-3.0))))])
+            else:
+                wet_lpf_est = 16_000.0
+
     track_valid = (
-        float(np.median(np.abs(wet_pks_l))) > 0.04
+        float(np.median(np.abs(wet_pks_l))) > 0.035
         and float(np.ptp(d_track_l)) >= 8.0
         and float(np.max(d_track_l)) < search_hi - 32
     )
+    lfo_cands: list[float] = [float(lfo_hz)]
     if track_valid:
-        base_d_tr = 0.5 * (float(np.max(d_track_l)) + float(np.min(d_track_l)))
-        depth_tr = 0.5 * (float(np.max(d_track_l)) - float(np.min(d_track_l)))
-        # Fit LFO rate cleanly via dense sinusoidal least-squares scan (0.08 .. 4.2 Hz) on `d_track_l`
         tk = np.arange(n_imps, dtype=np.float64) * (float(imp_step) / float(sr))
-        dl_c = d_track_l - np.mean(d_track_l)
-        dr_c = d_track_r - np.mean(d_track_r)
-        best_f_tr = 0.6
-        best_r2 = -1.0
-        best_ph_diff = 0.5
-        for f_try in np.linspace(0.08, 4.2, 420):
-            ang = 2.0 * math.pi * f_try * tk
-            A = np.column_stack([np.cos(ang), np.sin(ang)])
-            cl, _, _, _ = np.linalg.lstsq(A, dl_c, rcond=None)
-            pred = A @ cl
-            r2 = 1.0 - float(np.sum((dl_c - pred) ** 2)) / (float(np.sum(dl_c ** 2)) + 1e-9)
-            if r2 > best_r2:
-                best_r2 = r2
-                best_f_tr = float(f_try)
-                cr, _, _, _ = np.linalg.lstsq(A, dr_c, rcond=None)
-                ph_l = math.atan2(-float(cl[1]), float(cl[0]))
-                ph_r = math.atan2(-float(cr[1]), float(cr[0]))
-                best_ph_diff = float(((ph_r - ph_l) / (2.0 * math.pi)) % 1.0)
-        if best_r2 > 0.65:
-            base_d_est = base_d_tr
-            depth_est = max(depth_tr, 2.0)
-            lfo_hz = best_f_tr
-            st_phase_est = best_ph_diff
-            # Refine dry_est from full broadband RMS ratio so pre-emphasized BBD choruses don't under-shoot
+        if is_multi_voice:
+            arr_taps = np.asarray(all_tap_positions, dtype=np.float64)
+            p_lo = float(np.percentile(arr_taps, 2.0))
+            p_hi = float(np.percentile(arr_taps, 98.0))
+            base_d_est = 0.5 * (p_hi + p_lo)
+            depth_est = max(0.5 * (p_hi - p_lo), 4.0)
+            # Stereo-difference delay moment `L^2 - R^2` cancels centered voices and isolates
+            # the true 1x fundamental LFO rate without 3x harmonic peak-jumping!
+            sig_tr = diff_moment if float(np.std(diff_moment)) > 1.5 else cent_tot
+            sig_c = sig_tr - np.mean(sig_tr)
+            best_f_m = lfo_hz
+            best_r2_m = -1.0
+            for f_try in np.linspace(0.08, 4.2, 420):
+                ang = 2.0 * math.pi * f_try * tk
+                A = np.column_stack([np.cos(ang), np.sin(ang)])
+                cm, _, _, _ = np.linalg.lstsq(A, sig_c, rcond=None)
+                pred = A @ cm
+                r2 = 1.0 - float(np.sum((sig_c - pred) ** 2)) / (float(np.sum(sig_c ** 2)) + 1e-9)
+                if r2 > best_r2_m:
+                    best_r2_m = r2
+                    best_f_m = float(f_try)
+            if best_r2_m > 0.55:
+                lfo_hz = best_f_m
+                lfo_cands.insert(0, best_f_m)
             dry_est = max(dry_est, float(np.clip(abs(np.median(dry_pks_l)), 0.0, 2.0)))
+        else:
+            base_d_tr = 0.5 * (float(np.max(d_track_l)) + float(np.min(d_track_l)))
+            depth_tr = 0.5 * (float(np.max(d_track_l)) - float(np.min(d_track_l)))
+            dl_c = d_track_l - np.mean(d_track_l)
+            dr_c = d_track_r - np.mean(d_track_r)
+            best_f_tr = 0.6
+            best_r2 = -1.0
+            best_ph_diff = 0.5
+            for f_try in np.linspace(0.08, 4.2, 420):
+                ang = 2.0 * math.pi * f_try * tk
+                A = np.column_stack([np.cos(ang), np.sin(ang)])
+                cl, _, _, _ = np.linalg.lstsq(A, dl_c, rcond=None)
+                pred = A @ cl
+                r2 = 1.0 - float(np.sum((dl_c - pred) ** 2)) / (float(np.sum(dl_c ** 2)) + 1e-9)
+                if r2 > best_r2:
+                    best_r2 = r2
+                    best_f_tr = float(f_try)
+                    cr, _, _, _ = np.linalg.lstsq(A, dr_c, rcond=None)
+                    ph_l = math.atan2(-float(cl[1]), float(cl[0]))
+                    ph_r = math.atan2(-float(cr[1]), float(cr[0]))
+                    best_ph_diff = float(((ph_r - ph_l) / (2.0 * math.pi)) % 1.0)
+            if best_r2 > 0.65:
+                base_d_est = base_d_tr
+                depth_est = max(depth_tr, 2.0)
+                lfo_hz = best_f_tr
+                lfo_cands.insert(0, best_f_tr)
+                st_phase_est = best_ph_diff
+                dry_est = max(dry_est, float(np.clip(abs(np.median(dry_pks_l)), 0.0, 2.0)))
+
+    # Deduplicate LFO rate candidates (>0.03 Hz apart)
+    uniq_lfo_cands: list[float] = []
+    for fc in lfo_cands:
+        if all(abs(fc - u) > 0.03 for u in uniq_lfo_cands):
+            uniq_lfo_cands.append(fc)
 
     # 3. Calibration multi-tone + transient stereo render & Rust-FFI coordinate polish
-    free_running = _detect_free_running_lfo(backend, sr=sr)
+    _ = _detect_free_running_lfo(backend, sr=sr)
     cal_l, cal_r = synthesize_heldout_musical_stereo(sr=sr, duration_s=2.4, seed=7101)
     backend.settle(full=True)
     ref_cal_l, ref_cal_r = backend.render_stereo(cal_l, cal_r)
@@ -1336,6 +1565,7 @@ def profile_chorus_flanger(
         cal_r = cal_r[: len(ref_cal_r)]
 
     s_cal = min(2048, len(cal_l) // 6)
+    n_fast = min(int(sr * 1.4), len(cal_l))
     bounds = [
         (4.0, 2400.0),     # [0] base_delay_samples
         (0.0, 600.0),      # [1] depth_samples
@@ -1343,22 +1573,30 @@ def profile_chorus_flanger(
         (-0.40, 0.40),     # [3] lfo_harm2
         (0.0, 1.0),        # [4] stereo_phase_offset
         (-0.92, 0.92),     # [5] feedback
-        (800.0, 20000.0),  # [6] wet_lpf_hz
+        (400.0, 20000.0),  # [6] wet_lpf_hz
         (20.0, 100.0),     # [7] sat_rail
-        (0.0, 2.5),        # [8] dry_gain (supports +6 dB preamp chorus stages)
-        (-2.5, 2.5),       # [9] wet_gain
+        (0.0, 2.5),        # [8] dry_gain
+        (-5.5, 5.5),       # [9] wet_gain
         (1.0, 4.0),        # [10] voices
+        (0.0, 1200.0),     # [11] wet_hpf_hz (0 = bypass)
+        (0.0, 1.0),        # [12] lfo_tri_mix (0 = sine, 1 = symmetric triangle)
+        (-2.0, 2.0),       # [13] ensemble_width (0 = v1 dual-line; !=0 = full-cycle panned ensemble)
     ]
 
     cal_phase = [0.0]
 
-    def loss_fn(cand_11: np.ndarray) -> float:
-        ml, mr = eval_chorus_flanger(cal_l, cal_r, cand_11, sr=float(sr), init_phase=cal_phase[0])
+    def fast_loss_fn(cand_14: np.ndarray) -> float:
+        ml, mr = eval_chorus_flanger(cal_l[:n_fast], cal_r[:n_fast], cand_14, sr=float(sr), init_phase=cal_phase[0])
+        dl = ref_cal_l[s_cal:n_fast] - ml[s_cal:n_fast]
+        dr = ref_cal_r[s_cal:n_fast] - mr[s_cal:n_fast]
+        return float(np.mean(dl * dl) + np.mean(dr * dr))
+
+    def loss_fn(cand_14: np.ndarray) -> float:
+        ml, mr = eval_chorus_flanger(cal_l, cal_r, cand_14, sr=float(sr), init_phase=cal_phase[0])
         dl = ref_cal_l[s_cal:] - ml[s_cal:]
         dr = ref_cal_r[s_cal:] - mr[s_cal:]
         return float(np.mean(dl * dl) + np.mean(dr * dr))
 
-    # Measure true dry/wet scale from calibration RMS so preamp-boosted choruses start at the right gain
     rms_in = math.sqrt(float(np.mean(cal_l[s_cal:].astype(np.float64) ** 2)) + 1e-12)
     rms_out = math.sqrt(float(np.mean(ref_cal_l[s_cal:].astype(np.float64) ** 2)) + 1e-12)
     gain_ratio = rms_out / max(rms_in, 1e-6)
@@ -1366,51 +1604,111 @@ def profile_chorus_flanger(
     if gain_ratio > 1.15 and dry_est < gain_ratio * 0.65:
         dry_init_cands.append(min(gain_ratio * 0.72, 2.0))
 
+    best_by_sign: dict[float, tuple[float, np.ndarray]] = {}
+    init_phases = np.linspace(0.0, 1.0, 24 if is_multi_voice else 12, endpoint=False)
+    wet_signs: tuple[float, ...] = (1.0, -1.0)
+    ens_mag_est = 0.35
+    if track_valid and is_multi_voice:
+        # Measure true stereo ensemble width directly from mono-input impulse train Side/Mid RMS!
+        yt_mid = 0.5 * (yt_l.astype(np.float64) + yt_r.astype(np.float64))
+        yt_side = 0.5 * (yt_l.astype(np.float64) - yt_r.astype(np.float64))
+        rms_m = math.sqrt(float(np.mean(yt_mid * yt_mid)) + 1e-12)
+        rms_s = math.sqrt(float(np.mean(yt_side * yt_side)) + 1e-12)
+        ens_mag_est = float(np.clip(rms_s / max(0.58 * rms_m, 1e-6), 0.06, 1.4))
+
+    lpf_init = float(np.clip(wet_lpf_est, 1400.0, 18000.0))
+    hpf_init = float(np.clip(wet_hpf_est, 0.0, 600.0)) if wet_hpf_est > 22.0 else 0.0
+
+    topo_cands: list[tuple[float, float, float]] = [
+        (1.0, 0.0, 0.0),
+        (1.0, 1.0, 0.0),
+        (2.0, 0.0, 0.0),
+        (4.0, 0.0, 0.0),
+        (3.0, 1.0, 0.50),
+        (3.0, 1.0, -0.50),
+        (3.0, 0.0, 0.50),
+        (4.0, 1.0, 0.50),
+        (2.0, 1.0, 0.70),
+    ]
+    fb_cands = (0.0, 0.25, -0.25) if not is_multi_voice else (0.0, 0.22, -0.22)
+
+    best_by_sign: dict[float, tuple[float, np.ndarray]] = {}
+    for f_seed in uniq_lfo_cands[:2]:
+        for ph_try in init_phases:
+            cal_phase[0] = float(ph_try)
+            for nv_cand, tri_cand, ens_cand in topo_cands:
+                is_ens_c = nv_cand >= 2.0 and abs(ens_cand) > 1e-4
+                d_scale = 1.0 if (is_multi_voice or nv_cand == 1.0) else 1.25
+                for fb_init in fb_cands:
+                    for d_init in dry_init_cands:
+                        if is_ens_c:
+                            w_mag = max(gain_ratio * 1.65, abs(wet_est) * 1.4, 0.75)
+                        else:
+                            w_mag = max(abs(wet_est), d_init * 0.65 if track_valid else abs(wet_est))
+                        for w_sgn in wet_signs:
+                            p0 = np.array(
+                                [
+                                    base_d_est,
+                                    depth_est * d_scale,
+                                    f_seed,
+                                    0.0 if tri_cand >= 0.5 else harm2_est,
+                                    st_phase_est,
+                                    fb_init,
+                                    lpf_init,
+                                    100.0,
+                                    d_init,
+                                    w_sgn * min(w_mag, 3.6),
+                                    nv_cand,
+                                    hpf_init,
+                                    tri_cand,
+                                    ens_cand,
+                                ],
+                                dtype=np.float32,
+                            )
+                            val = fast_loss_fn(p0)
+                            prev = best_by_sign.get(w_sgn)
+                            if prev is None or val < prev[0]:
+                                best_by_sign[w_sgn] = (val, p0)
+
+    # Fine-sync LFO phase on the winning +wet_gain and -wet_gain seeds before picking winner
     best_p = None
     best_loss = float("inf")
-    best_cal_ph = 0.0
-    # Always align LFO starting phase (even on deterministic plugins, `settle()` advances the LFO
-    # and real hardware emulations rarely initialize at exact phase == 0.0!).
-    init_phases = np.linspace(0.0, 1.0, 8, endpoint=False)
-    wet_signs = (1.0, -1.0)
-    for ph_try in init_phases:
-        cal_phase[0] = float(ph_try)
-        for nv_cand in (1.0, 2.0, 4.0):
-            for fb_init in (0.0, 0.25, -0.25):
-                for d_init in dry_init_cands:
-                    w_mag = max(abs(wet_est), d_init * 0.65 if track_valid else abs(wet_est))
-                    for w_sgn in wet_signs:
-                        p0 = np.array(
-                            [
-                                base_d_est,
-                                depth_est * (1.0 if nv_cand == 1.0 else 1.25),
-                                lfo_hz,
-                                harm2_est,
-                                st_phase_est,
-                                fb_init,
-                                9_000.0,
-                                100.0,
-                                d_init,
-                                w_sgn * min(w_mag, 2.2),
-                                nv_cand,
-                            ],
-                            dtype=np.float32,
-                        )
-                        val = loss_fn(p0)
-                        if val < best_loss:
-                            best_loss = val
-                            best_p = p0
-                            best_cal_ph = float(ph_try)
+    for _, p_seed in best_by_sign.values():
+        ph_sync = _sync_lfo_phase_1d(eval_chorus_flanger, cal_l, cal_r, ref_cal_l, ref_cal_r, p_seed, float(sr), s_cal)
+        cal_phase[0] = ph_sync
+        full_val = loss_fn(p_seed)
+        if full_val < best_loss:
+            best_loss = full_val
+            best_p = p_seed
+
+    assert best_p is not None
+    is_ens_best = float(best_p[10]) >= 2.0 and abs(float(best_p[13])) > 1e-4
+    if not is_ens_best:
+        # Lock ensemble_width = 0.0 when classic dual-line topology won
+        bounds[13] = (0.0, 0.0)
+    elif float(best_p[13]) > 0.0:
+        bounds[13] = (0.02, 2.0)
+    else:
+        bounds[13] = (-2.0, -0.02)
+
     cal_phase[0] = _sync_lfo_phase_1d(eval_chorus_flanger, cal_l, cal_r, ref_cal_l, ref_cal_r, best_p, float(sr), s_cal)
 
-    active = [0, 1, 2, 3, 4, 5, 6, 8, 9]
-    scales = [18.0, 12.0, 0.04, 0.06, 0.05, 0.15, 2500.0, 0.05, 0.08]
+    if is_ens_best:
+        active = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 13]
+        scales = [28.0, 20.0, 0.035, 0.05, 0.12, 1800.0, 0.05, 0.25, 45.0, 0.20, 0.18]
+        fine_scales = [2.2, 1.8, 0.004, 0.012, 0.025, 320.0, 0.01, 0.03, 10.0, 0.04, 0.03]
+    else:
+        active = [0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12]
+        scales = [24.0, 16.0, 0.04, 0.06, 0.05, 0.15, 2500.0, 0.05, 0.08, 35.0, 0.15]
+        fine_scales = [2.0, 1.5, 0.005, 0.015, 0.008, 0.03, 500.0, 0.01, 0.015, 8.0, 0.03]
+
     best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, scales, n_rounds=6)
     cal_phase[0] = _sync_lfo_phase_1d(eval_chorus_flanger, cal_l, cal_r, ref_cal_l, ref_cal_r, best_p, float(sr), s_cal)
 
     # Fine polish pass
-    fine_scales = [2.0, 1.5, 0.005, 0.015, 0.008, 0.03, 500.0, 0.01, 0.015]
     best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, fine_scales, n_rounds=5)
+    if float(best_p[11]) <= 15.5:
+        best_p[11] = 0.0
 
     # 4. Strictly Held-Out Stereo Verification
     val_l, val_r = synthesize_heldout_musical_stereo(sr=sr, duration_s=2.6, seed=9101)
@@ -1423,12 +1721,13 @@ def profile_chorus_flanger(
         val_r = val_r[: len(ref_v_r)]
     val_ph = _sync_lfo_phase_1d(eval_chorus_flanger, val_l, val_r, ref_v_l, ref_v_r, best_p, float(sr), s_cal)
     est_v_l, est_v_r = eval_chorus_flanger(val_l, val_r, best_p, sr=float(sr), init_phase=val_ph)
-    metrics = _stereo_null_metrics(ref_v_l, ref_v_r, est_v_l, est_v_r, sr=sr, label="True-Stereo BBD Chorus/Flanger")
+    metrics = _stereo_null_metrics(ref_v_l, ref_v_r, est_v_l, est_v_r, sr=sr, label="True-Stereo BBD/Ensemble Chorus/Flanger")
 
     return {
         "fx_type": "chorus_flanger",
         "sr": int(sr),
-        "params_11": best_p,
+        "params_14": best_p,
+        "params_11": best_p[:11].copy(),
         "named_params": {
             "base_delay_samples": round(float(best_p[0]), 3),
             "depth_samples": round(float(best_p[1]), 3),
@@ -1441,6 +1740,9 @@ def profile_chorus_flanger(
             "dry_gain": round(float(best_p[8]), 4),
             "wet_gain": round(float(best_p[9]), 4),
             "voices": int(round(float(best_p[10]))),
+            "wet_hpf_hz": round(float(best_p[11]), 1),
+            "lfo_tri_mix": round(float(best_p[12]), 4),
+            "ensemble_width": round(float(best_p[13]), 4),
         },
         "held_out_metrics": metrics,
     }

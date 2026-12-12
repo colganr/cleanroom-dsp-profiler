@@ -934,7 +934,10 @@ def cmd_profile_studio_fx_clap(args: argparse.Namespace) -> int:
         if args.auto_onset:
             probed_onset, _ = clap.probe_onset_latency()
             # Guard 100%-wet time/modulation FX against mistaking an effect delay line for PDC latency
-            if args.fx_type in ("chorus_flanger", "fdn_reverb") and clap.latency_samples == 0 and probed_onset > 64:
+            if (
+                (args.fx_type in ("chorus_flanger", "fdn_reverb") and clap.latency_samples == 0 and probed_onset > 64)
+                or (args.fx_type == "rotary_speaker" and clap.latency_samples == 0)
+            ):
                 onset = 0
             else:
                 onset = probed_onset

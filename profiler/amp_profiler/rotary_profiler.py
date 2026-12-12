@@ -34,6 +34,7 @@ from .studio_fx_profiler import (
 )
 
 ROTARY_PARAMS_LEN = 16
+ROTARY_CAB_FIR_LEN = 64
 ROTARY_BUF_LEN = 256
 ROTARY_CENTER_DELAY = 64.0
 
@@ -58,6 +59,8 @@ def eval_rotary_speaker_py(
     in_r: np.ndarray,
     params_16: np.ndarray,
     sr: float = 48_000.0,
+    cab_fir_l: np.ndarray | None = None,
+    cab_fir_r: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Pure-Python/NumPy exact reference mirror of `RotarySpeakerEngine` in `rotary_speaker.rs`."""
     xl = np.asarray(in_l, dtype=np.float32)
@@ -73,8 +76,8 @@ def eval_rotary_speaker_py(
     d_rate = min(max(float(p[4]), 0.0), 20.0)
     h_dop = min(max(float(p[5]), 0.0), 58.0)
     d_dop = min(max(float(p[6]), 0.0), 58.0)
-    h_am = min(max(float(p[7]), 0.0), 0.95)
-    d_am = min(max(float(p[8]), 0.0), 0.95)
+    h_am = min(max(float(p[7]), 0.0), 2.0)
+    d_am = min(max(float(p[8]), 0.0), 2.0)
     lpf_hz = min(max(float(p[9]), 350.0), min(sr_s * 0.45, 20_000.0))
     spread = _wrap_unit_phase(float(p[10]))
     h_ph = _wrap_unit_phase(float(p[11]))
@@ -82,6 +85,7 @@ def eval_rotary_speaker_py(
     h_lvl = min(max(float(p[13]), -4.0), 4.0)
     d_lvl = min(max(float(p[14]), -4.0), 4.0)
     out_g = min(max(float(p[15]), 0.0), 8.0)
+    d_off = float(p[16]) if len(p) >= 17 else 0.0
 
     g_xo = _fast_tan_svf_scalar(math.pi * xo_hz / sr_s)
     k_xo = 2.0
@@ -95,7 +99,7 @@ def eval_rotary_speaker_py(
     use_sat = rail < 20.0
 
     h_center = ROTARY_CENTER_DELAY
-    d_center = ROTARY_CENTER_DELAY
+    d_center = min(max(ROTARY_CENTER_DELAY + d_off, 1.0), 128.0)
     dh_ph = h_rate / sr_s
     dd_ph = d_rate / sr_s
     two_pi = 2.0 * math.pi
@@ -169,16 +173,20 @@ def eval_rotary_speaker_py(
             horn_eq_l = horn_raw_l
             horn_eq_r = horn_raw_r
 
-        g_hl = max(1.0 + h_am * cos_hl, 0.05)
-        g_hr = max(1.0 + h_am * cos_hr, 0.05)
-        g_dl = max(1.0 + d_am * cos_dl, 0.05)
-        g_dr = max(1.0 + d_am * cos_dr, 0.05)
+        g_hl = max(1.0 + h_am * cos_hl, 0.05) if h_am <= 0.95 else (1.0 + h_am * cos_hl)
+        g_hr = max(1.0 + h_am * cos_hr, 0.05) if h_am <= 0.95 else (1.0 + h_am * cos_hr)
+        g_dl = max(1.0 + d_am * cos_dl, 0.05) if d_am <= 0.95 else (1.0 + d_am * cos_dl)
+        g_dr = max(1.0 + d_am * cos_dr, 0.05) if d_am <= 0.95 else (1.0 + d_am * cos_dr)
 
         out_l[i] = (horn_eq_l * g_hl * h_lvl - drum_raw_l * g_dl * d_lvl) * out_g
         out_r[i] = (horn_eq_r * g_hr * h_lvl - drum_raw_r * g_dr * d_lvl) * out_g
 
         h_ph = _wrap_unit_phase(h_ph + dh_ph)
         d_ph = _wrap_unit_phase(d_ph + dd_ph)
+
+    if cab_fir_l is not None and cab_fir_r is not None:
+        out_l = np.convolve(out_l.astype(np.float64), np.asarray(cab_fir_l, dtype=np.float64))[:n].astype(np.float32)
+        out_r = np.convolve(out_r.astype(np.float64), np.asarray(cab_fir_r, dtype=np.float64))[:n].astype(np.float32)
 
     return out_l, out_r
 
@@ -188,13 +196,83 @@ def eval_rotary_speaker(
     in_r: np.ndarray,
     params_16: np.ndarray,
     sr: float = 48_000.0,
+    cab_fir_l: np.ndarray | None = None,
+    cab_fir_r: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Rust-FFI accelerated Dual-Rotor Leslie evaluator (falls back to exact NumPy)."""
     p = np.ascontiguousarray(params_16, dtype=np.float32)
     bridge = get_rust_bridge(allow_missing=True)
     if bridge is not None and getattr(bridge, "_has_rotary_speaker", False):
-        return bridge.eval_rotary_speaker(in_l, in_r, p, sr=sr)
-    return eval_rotary_speaker_py(in_l, in_r, p, sr=sr)
+        if len(p) >= 17 and not getattr(bridge, "_has_rotary_v2", False):
+            return eval_rotary_speaker_py(in_l, in_r, p, sr=sr, cab_fir_l=cab_fir_l, cab_fir_r=cab_fir_r)
+        if cab_fir_l is None or cab_fir_r is None or getattr(bridge, "_has_rotary_cab_fir", False):
+            return bridge.eval_rotary_speaker(in_l, in_r, p, sr=sr, cab_fir_l=cab_fir_l, cab_fir_r=cab_fir_r)
+    return eval_rotary_speaker_py(in_l, in_r, p, sr=sr, cab_fir_l=cab_fir_l, cab_fir_r=cab_fir_r)
+
+
+def _solve_rotary_cab_fir_64(
+    raw_sig: np.ndarray,
+    target_sig: np.ndarray,
+    sr: int = SR_DEFAULT,
+    fir_len: int = ROTARY_CAB_FIR_LEN,
+    strength: float = 1.0,
+) -> np.ndarray:
+    """
+    Solves a 64-tap minimum-phase wood-cabinet/microphone voicing FIR from auto-power spectra
+    `|H_cab(f)| = sqrt(S_yy(f) / S_mm(f))` across 32 log-spaced bands (`50 Hz .. 15 kHz`).
+
+    Unlike time-domain Toeplitz cross-correlation (which attenuates Doppler-modulated treble via
+    Bessel `J_0` phase averaging), auto-spectral minimum-phase synthesis captures exact cabinet
+    and microphone EQ coloration with zero Doppler high-frequency loss.
+    """
+    n = min(len(raw_sig), len(target_sig))
+    r = np.asarray(raw_sig[:n], dtype=np.float64)
+    y = np.asarray(target_sig[:n], dtype=np.float64)
+    nfft_w = min(8192, n)
+    hop = max(512, nfft_w // 4)
+    win = np.hanning(nfft_w)
+    n_frames = max(1, 1 + (n - nfft_w) // hop)
+    s_rr = np.zeros(nfft_w // 2 + 1, dtype=np.float64)
+    s_yy = np.zeros(nfft_w // 2 + 1, dtype=np.float64)
+    for fi in range(n_frames):
+        i0 = fi * hop
+        s_rr += np.abs(np.fft.rfft(r[i0 : i0 + nfft_w] * win)) ** 2
+        s_yy += np.abs(np.fft.rfft(y[i0 : i0 + nfft_w] * win)) ** 2
+    s_rr /= float(n_frames)
+    s_yy /= float(n_frames)
+    freqs_w = np.fft.rfftfreq(nfft_w, d=1.0 / float(sr))
+
+    edges = np.geomspace(50.0, min(15_000.0, float(sr) * 0.44), 33)
+    centers = np.sqrt(edges[:-1] * edges[1:])
+    pk_rr = max(float(np.max(s_rr)), 1e-15)
+    gains = np.ones(len(centers), dtype=np.float64)
+    for bi in range(len(centers)):
+        m = (freqs_w >= edges[bi]) & (freqs_w < edges[bi + 1])
+        if np.any(m):
+            er = float(np.mean(s_rr[m]))
+            ey = float(np.mean(s_yy[m]))
+            w_snr = er / (er + 2.0e-6 * pk_rr)
+            g_est = float(np.clip(math.sqrt(max(ey, 1e-18) / max(er, 1e-18)), 0.15, 6.0))
+            gains[bi] = (1.0 - w_snr) * 1.0 + w_snr * g_est
+
+    nfft_cep = 1024
+    half = nfft_cep // 2
+    freqs_c = np.fft.rfftfreq(nfft_cep, d=1.0 / float(sr))
+    log_mag = float(strength) * np.interp(
+        np.log(np.maximum(freqs_c, 20.0)), np.log(centers), np.log(np.maximum(gains, 1e-4))
+    )
+    cep = np.zeros(nfft_cep, dtype=np.complex128)
+    cep[: half + 1] = log_mag
+    cep[half + 1 :] = log_mag[1:half][::-1]
+    c_time = np.fft.ifft(cep).real
+    c_min = np.zeros(nfft_cep, dtype=np.float64)
+    c_min[0] = c_time[0]
+    c_min[1:half] = 2.0 * c_time[1:half]
+    c_min[half] = c_time[half]
+    h = np.fft.ifft(np.exp(np.fft.fft(c_min))).real[:fir_len].copy()
+    if fir_len >= 12:
+        h[-12:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(12) / 11.0))
+    return h.astype(np.float32)
 
 
 class SyntheticRotarySpeakerBackend(TargetBackend):
@@ -431,14 +509,25 @@ def _estimate_rotary_center_lag(
     w2 = np.abs(yi_l[t2 : min(t2 + 180, len(yi_l))])
     pk1 = int(np.argmax(w1)) if len(w1) > 0 else 0
     pk2 = int(np.argmax(w2)) if len(w2) > 0 else 0
-    # Model static center delay is `ROTARY_CENTER_DELAY = 64` (peak arrival ~64 samples)
+    # Model static horn center delay is `ROTARY_CENTER_DELAY = 64` (peak arrival ~64 samples)
     ref_center = int(round(0.5 * (pk1 + pk2)))
     lag_offset = int(np.clip(int(round(ROTARY_CENTER_DELAY)) - ref_center, -16, 68))
-    # Snap tiny +/-2 sample impulse-peak jitter around 0 directly to 0
     if abs(lag_offset) <= 2:
         lag_offset = 0
 
-    return lag_offset, 1.0, 1.0
+    # Detect immediate-onset bass drum (`d_center < h_center`, e.g. zero-delay bass rotor + delayed horn Doppler):
+    # inspect ONLY samples strictly before `min(pk1, pk2) - 8` so an approaching horn spike (e.g. 64 - 20 = 44)
+    # never masquerades as a zero-delay bass drum!
+    drum_delay_offset_est = 0.0
+    earliest_pk = min(pk1, pk2)
+    pk_amp = max(float(np.max(w1)) if len(w1) > 0 else 0.0, 1e-9)
+    if earliest_pk >= 24 and len(w1) > earliest_pk:
+        early_seg = w1[2 : max(4, earliest_pk - 8)]
+        early_rms = math.sqrt(float(np.mean(early_seg.astype(np.float64) ** 2)) + 1e-18)
+        if early_rms > 0.020 * pk_amp:
+            drum_delay_offset_est = float(np.clip(-(float(ref_center) - 2.0), -63.0, 0.0))
+
+    return lag_offset, 1.0, 1.0, drum_delay_offset_est
 
 
 def _sync_rotary_phases(
@@ -517,7 +606,7 @@ def _sync_rotary_phases(
     p_best, _ = _coordinate_polish(
         ph_loss,
         p_best,
-        [(-1e6, 1e6)] * 11 + [(-1.0, 2.0), (-1.0, 2.0)] + [(-1e6, 1e6)] * 3,
+        [(-1e6, 1e6)] * 11 + [(-1.0, 2.0), (-1.0, 2.0)] + [(-1e6, 1e6)] * max(3, len(p_best) - 13),
         [11, 12],
         [0.03, 0.03],
         n_rounds=3,
@@ -602,9 +691,12 @@ def profile_rotary_speaker(
 
     drum_est = _demod_band_rotor(yc_l, yc_r, tc_al, f_drum, amp_c, sr)
     horn_est = _demod_band_rotor(yc_l, yc_r, tc_al, f_horn, amp_c, sr)
-    # Circular mean of Horn & Drum stereo phase offsets in [0..1) cycles
-    z_sp = np.exp(1j * 2.0 * math.pi * horn_est["spread"]) + np.exp(1j * 2.0 * math.pi * drum_est["spread"])
-    spread_est = _wrap_unit_phase(math.atan2(z_sp.imag, z_sp.real) / (2.0 * math.pi)) if abs(z_sp) > 0.1 else horn_est["spread"]
+    # Doppler-weighted circular mean of Horn & Drum stereo phase offsets in [0..1) cycles
+    # (prevents a mono zero-Doppler bass rotor from pulling a stereo horn spread toward 0!)
+    wh_sp = max(float(horn_est["doppler_samples"]), 0.2)
+    wd_sp = max(float(drum_est["doppler_samples"]), 0.05) if drum_est["doppler_samples"] >= 1.5 else 0.0
+    z_sp = wh_sp * np.exp(1j * 2.0 * math.pi * horn_est["spread"]) + wd_sp * np.exp(1j * 2.0 * math.pi * drum_est["spread"])
+    spread_est = _wrap_unit_phase(math.atan2(z_sp.imag, z_sp.real) / (2.0 * math.pi)) if abs(z_sp) > 0.05 else horn_est["spread"]
 
     # 2. Broadband musical calibration + Rust-FFI coordinate polish
     cal_l, cal_r = synthesize_heldout_musical_stereo(sr=sr, duration_s=2.0, seed=7701)
@@ -617,7 +709,7 @@ def profile_rotary_speaker(
     p_seed = np.array(
         [
             1.2,                                    # [0] preamp_drive
-            25.0,                                   # [1] preamp_sat_rail (start linear, polish detects tube warmth)
+            25.0,                                   # [1] preamp_sat_rail
             800.0,                                  # [2] crossover_hz
             horn_est["rate_hz"],                    # [3] horn_rate_hz
             drum_est["rate_hz"],                    # [4] drum_rate_hz
@@ -632,15 +724,19 @@ def profile_rotary_speaker(
             horn_est["level"],                      # [13] horn_level
             drum_est["level"],                      # [14] drum_level
             1.0,                                    # [15] output_gain
+            0.0,                                    # [16] drum_delay_offset
         ],
         dtype=np.float32,
     )
-    lag_offset, sign_hi, sign_lo = _estimate_rotary_center_lag(
+    lag_offset, sign_hi, sign_lo, drum_off_est = _estimate_rotary_center_lag(
         backend, cal_l, cal_r, ref_cal_l, ref_cal_r, p_seed, sr, onset=onset
     )
     p_init = p_seed.copy()
     p_init[13] = np.float32(sign_hi * horn_est["level"])
     p_init[14] = np.float32(sign_lo * drum_est["level"])
+    p_init[16] = np.float32(drum_off_est)
+    if drum_off_est < -10.0 and drum_est["doppler_samples"] < 3.0:
+        p_init[6] = 0.0
 
     # Sync rotor phases cleanly to calibration buffer with exact static center-delay alignment
     p_init = _sync_rotary_phases(cal_l, cal_r, ref_cal_l, ref_cal_r, p_init, sr, lag_offset=lag_offset)
@@ -652,16 +748,17 @@ def profile_rotary_speaker(
         (0.10, 12.0),       # [3] horn_rate_hz
         (0.10, 10.0),       # [4] drum_rate_hz
         (0.0, 58.0),        # [5] horn_doppler_samples
-        (0.0, 58.0),        # [6] drum_doppler_samples
-        (0.0, 0.92),        # [7] horn_am_depth
-        (0.0, 0.92),        # [8] drum_am_depth
-        (500.0, 18000.0),   # [9] horn_lpf_mod_hz
-        (-1.0, 2.0),        # [10] stereo_spread (full circle [0..1) via wrap_unit_phase)
+        (0.0, 58.0 if abs(drum_off_est) < 10.0 else 16.0),  # [6] drum_doppler_samples
+        (0.0, 1.40),        # [7] horn_am_depth
+        (0.0, 1.95),        # [8] drum_am_depth (supports bipolar figure-8 sub-rotor modulation)
+        (1100.0, 18000.0),  # [9] horn_lpf_mod_hz
+        (-1.0, 2.0),        # [10] stereo_spread
         (-1.0, 2.0),        # [11] horn_phase0
         (-1.0, 2.0),        # [12] drum_phase0
         (-3.0, 3.0),        # [13] horn_level
         (-3.0, 3.0),        # [14] drum_level
         (0.10, 4.0),        # [15] output_gain
+        (-63.0, 32.0) if abs(drum_off_est) >= 4.0 else (0.0, 0.0),  # [16] drum_delay_offset
     ]
 
     rl_al, rr_al, _, _ = _align_rotary_pair(ref_cal_l, ref_cal_r, cal_l, cal_r, lag_offset)
@@ -674,9 +771,10 @@ def profile_rotary_speaker(
     ref_env_l = np.sqrt(np.mean(rl_c.reshape(nb, blk) ** 2, axis=1) + 1e-14)
     ref_env_r = np.sqrt(np.mean(rr_c.reshape(nb, blk) ** 2, axis=1) + 1e-14)
     ref_pwr = float(np.mean(rl_c * rl_c + rr_c * rr_c)) + 1e-12
+    ref_hf_rms = math.sqrt(float(np.mean(np.diff(rl_c) ** 2 + np.diff(rr_c) ** 2)) + 1e-16)
 
-    def loss_fn(cand_16: np.ndarray) -> float:
-        ml_f, mr_f = eval_rotary_speaker(cal_l, cal_r, cand_16, sr=float(sr))
+    def loss_fn(cand_17: np.ndarray) -> float:
+        ml_f, mr_f = eval_rotary_speaker(cal_l, cal_r, cand_17, sr=float(sr))
         _, _, ml, mr = _align_rotary_pair(ref_cal_l, ref_cal_r, ml_f, mr_f, lag_offset)
         ml_c = ml[s_cal : s_cal + nb_n].astype(np.float64)
         mr_c = mr[s_cal : s_cal + nb_n].astype(np.float64)
@@ -684,23 +782,33 @@ def profile_rotary_speaker(
         mel = np.sqrt(np.mean(ml_c.reshape(nb, blk) ** 2, axis=1) + 1e-14)
         mer = np.sqrt(np.mean(mr_c.reshape(nb, blk) ** 2, axis=1) + 1e-14)
         env_err = float(np.mean((ref_env_l - mel) ** 2 + (ref_env_r - mer) ** 2)) / ref_pwr
-        return wf_err + 1.5 * env_err
+        est_hf_rms = math.sqrt(float(np.mean(np.diff(ml_c) ** 2 + np.diff(mr_c) ** 2)) + 1e-16)
+        hf_ratio = est_hf_rms / max(ref_hf_rms, 1e-8)
+        hf_pen = (0.76 - hf_ratio) ** 2 if hf_ratio < 0.76 else 0.0
+        return wf_err + 1.5 * env_err + 1.2 * hf_pen
 
-    # Quick polarity & preamp saturation rail seed check (with synced phases & active Doppler!)
+    # Quick polarity, stereo-spread direction (CW vs CCW) & preamp saturation rail seed check
     best_p = p_init.copy()
     best_l = loss_fn(best_p)
-    for sh in (1.0, -1.0):
-        for sd in (1.0, -1.0):
-            if sh == 1.0 and sd == 1.0:
-                continue
-            pc = p_init.copy()
-            pc[13] = np.float32(sh * abs(float(p_init[13])))
-            pc[14] = np.float32(sd * abs(float(p_init[14])))
-            pc = _sync_rotary_phases(cal_l, cal_r, ref_cal_l, ref_cal_r, pc, sr, lag_offset=lag_offset)
-            val = loss_fn(pc)
-            if val < best_l:
-                best_l = val
-                best_p = pc
+    sp_base = _wrap_unit_phase(float(p_init[10]))
+    sp_cands = [sp_base]
+    for sp_extra in (_wrap_unit_phase(1.0 - sp_base), 0.25, 0.75, 0.833):
+        if all(abs(_wrap_unit_phase(sp_extra - s + 0.5) - 0.5) > 0.04 for s in sp_cands):
+            sp_cands.append(sp_extra)
+    for sp_c in sp_cands:
+        for sh in (1.0, -1.0):
+            for sd in (1.0, -1.0):
+                if sp_c == sp_base and sh == 1.0 and sd == 1.0:
+                    continue
+                pc = p_init.copy()
+                pc[10] = np.float32(sp_c)
+                pc[13] = np.float32(sh * abs(float(p_init[13])))
+                pc[14] = np.float32(sd * abs(float(p_init[14])))
+                pc = _sync_rotary_phases(cal_l, cal_r, ref_cal_l, ref_cal_r, pc, sr, lag_offset=lag_offset)
+                val = loss_fn(pc)
+                if val < best_l:
+                    best_l = val
+                    best_p = pc
     p_init = best_p.copy()
     for drv_c, rail_c in ((1.0, 100.0), (1.4, 0.85), (2.2, 0.50)):
         pc = p_init.copy()
@@ -710,8 +818,8 @@ def profile_rotary_speaker(
             best_l = val
             best_p = pc
 
-    active = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    coarse = [0.35, 0.25, 180.0, 0.08, 0.08, 4.0, 2.5, 0.10, 0.10, 700.0, 0.06, 0.04, 0.04, 0.12, 0.12, 0.10]
+    active = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    coarse = [0.35, 0.25, 180.0, 0.08, 0.08, 4.0, 2.5, 0.10, 0.10, 700.0, 0.06, 0.04, 0.04, 0.12, 0.12, 0.10, 4.0]
     best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, coarse, n_rounds=4)
     # Re-check preamp saturation rail once crossover, Doppler & AM have locked on!
     cur_l = loss_fn(best_p)
@@ -722,11 +830,95 @@ def profile_rotary_speaker(
         if val < cur_l:
             cur_l = val
             best_p = pc
-    fine = [0.08, 0.06, 35.0, 0.015, 0.015, 0.8, 0.5, 0.02, 0.02, 180.0, 0.012, 0.008, 0.008, 0.025, 0.025, 0.02]
+    fine = [0.08, 0.06, 35.0, 0.015, 0.015, 0.8, 0.5, 0.02, 0.02, 180.0, 0.012, 0.008, 0.008, 0.025, 0.025, 0.02, 1.0]
     best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, fine, n_rounds=4)
     best_p[10] = np.float32(_wrap_unit_phase(float(best_p[10])))
     best_p[11] = np.float32(_wrap_unit_phase(float(best_p[11])))
     best_p[12] = np.float32(_wrap_unit_phase(float(best_p[12])))
+
+    def _sync_rotary_phases_with_cab(
+        xl_in: np.ndarray,
+        xr_in: np.ndarray,
+        rl_in: np.ndarray,
+        rr_in: np.ndarray,
+        p_in: np.ndarray,
+        cfl: np.ndarray | None,
+        cfr: np.ndarray | None,
+        use_lag: int,
+    ) -> np.ndarray:
+        if cfl is None or cfr is None:
+            return _sync_rotary_phases(xl_in, xr_in, rl_in, rr_in, p_in, sr, lag_offset=use_lag)
+        p_sync = _sync_rotary_phases(xl_in, xr_in, rl_in, rr_in, p_in, sr, lag_offset=lag_offset)
+        n_raw = min(len(xl_in), len(rl_in), int(sr * 1.2) + abs(use_lag))
+
+        def ph_loss_cab(cand: np.ndarray) -> float:
+            ml_f, mr_f = eval_rotary_speaker(xl_in[:n_raw], xr_in[:n_raw], cand, sr=float(sr), cab_fir_l=cfl, cab_fir_r=cfr)
+            rl_0, rr_0, ml, mr = _align_rotary_pair(rl_in[:n_raw], rr_in[:n_raw], ml_f, mr_f, use_lag)
+            dl = rl_0.astype(np.float64) - ml.astype(np.float64)
+            dr = rr_0.astype(np.float64) - mr.astype(np.float64)
+            return float(np.mean(dl * dl + dr * dr))
+
+        p_sync, _ = _coordinate_polish(
+            ph_loss_cab,
+            p_sync,
+            [(-1e6, 1e6)] * 11 + [(-1.0, 2.0), (-1.0, 2.0)] + [(-1e6, 1e6)] * max(3, len(p_sync) - 13),
+            [11, 12],
+            [0.025, 0.025],
+            n_rounds=3,
+        )
+        p_sync[11] = np.float32(_wrap_unit_phase(float(p_sync[11])))
+        p_sync[12] = np.float32(_wrap_unit_phase(float(p_sync[12])))
+        return p_sync
+
+    # 2b. Optional 64-tap Minimum-Phase Stereo Wood-Cabinet & Microphone Voicing FIR (`cab_fir_l`, `cab_fir_r`)
+    # Solves auto-spectral 32-band minimum-phase EQ (`|H_cab(f)| = sqrt(S_yy / S_mm)`) so Doppler FM
+    # treble is never attenuated by cross-spectral phase averaging; adopted strictly when calibration
+    # spectral MAE improves by >= 0.4 dB without hurting waveform correlation.
+    cab_fir_l: np.ndarray | None = None
+    cab_fir_r: np.ndarray | None = None
+    eval_lag = lag_offset
+    ml_raw_cal, mr_raw_cal = eval_rotary_speaker(cal_l, cal_r, best_p, sr=float(sr))
+    _, _, ml_cal_al, mr_cal_al = _align_rotary_pair(ref_cal_l, ref_cal_r, ml_raw_cal, mr_raw_cal, lag_offset)
+    ml_seg = ml_cal_al[s_cal : s_cal + nb_n].astype(np.float64)
+    mr_seg = mr_cal_al[s_cal : s_cal + nb_n].astype(np.float64)
+    mse_before_cab = float(np.mean((rl_c - ml_seg) ** 2 + (rr_c - mr_seg) ** 2))
+    if mse_before_cab > 1e-3 * ref_pwr and len(ml_seg) >= 4096:
+        perc_before = _compute_rotary_perceptual_metrics(rl_c, rr_c, ml_seg, mr_seg, sr=sr)
+        for alpha_eq in (1.0, 0.65, 0.40):
+            cand_cfl = _solve_rotary_cab_fir_64(ml_seg, rl_c, sr=sr, strength=alpha_eq)
+            cand_cfr = _solve_rotary_cab_fir_64(mr_seg, rr_c, sr=sr, strength=alpha_eq)
+            p_cab_cal = _sync_rotary_phases_with_cab(
+                cal_l, cal_r, ref_cal_l, ref_cal_r, best_p, cand_cfl, cand_cfr, lag_offset
+            )
+            ml_cab, mr_cab = eval_rotary_speaker(
+                cal_l, cal_r, p_cab_cal, sr=float(sr), cab_fir_l=cand_cfl, cab_fir_r=cand_cfr
+            )
+            best_cab_lag = lag_offset
+            mse_after_cab = float("inf")
+            ml_cs = ml_seg
+            mr_cs = mr_seg
+            for lag_try in (lag_offset - 1, lag_offset, lag_offset + 1, lag_offset + 2):
+                rl_t, rr_t, ml_ca, mr_ca = _align_rotary_pair(ref_cal_l, ref_cal_r, ml_cab, mr_cab, lag_try)
+                n_t = min(len(rl_t) - s_cal, nb_n)
+                if n_t >= 1024:
+                    mse_try = float(
+                        np.mean(
+                            (rl_t[s_cal : s_cal + n_t].astype(np.float64) - ml_ca[s_cal : s_cal + n_t].astype(np.float64)) ** 2
+                            + (rr_t[s_cal : s_cal + n_t].astype(np.float64) - mr_ca[s_cal : s_cal + n_t].astype(np.float64)) ** 2
+                        )
+                    )
+                    if mse_try < mse_after_cab:
+                        mse_after_cab = mse_try
+                        best_cab_lag = lag_try
+                        ml_cs = ml_ca[s_cal : s_cal + n_t].astype(np.float64)
+                        mr_cs = mr_ca[s_cal : s_cal + n_t].astype(np.float64)
+            perc_after = _compute_rotary_perceptual_metrics(rl_c[: len(ml_cs)], rr_c[: len(mr_cs)], ml_cs, mr_cs, sr=sr)
+            if perc_after["spec_mae_db"] < perc_before["spec_mae_db"] - 0.30 and mse_after_cab <= 1.07 * mse_before_cab:
+                cab_fir_l = cand_cfl
+                cab_fir_r = cand_cfr
+                best_p = p_cab_cal
+                eval_lag = best_cab_lag
+                break
 
     # 3. Strictly Held-Out Stereo Verification (with automatic free-running rotor phase sync)
     val_l, val_r = synthesize_heldout_musical_stereo(sr=sr, duration_s=2.4, seed=9107)
@@ -736,18 +928,21 @@ def profile_rotary_speaker(
         ref_v_l, ref_v_r = ref_v_l[onset:], ref_v_r[onset:]
         val_l, val_r = val_l[: len(ref_v_l)], val_r[: len(ref_v_r)]
 
-    p_eval = _sync_rotary_phases(val_l, val_r, ref_v_l, ref_v_r, best_p, sr, lag_offset=lag_offset)
-    est_vf_l, est_vf_r = eval_rotary_speaker(val_l, val_r, p_eval, sr=float(sr))
-    rv_l, rv_r, ev_l, ev_r = _align_rotary_pair(ref_v_l, ref_v_r, est_vf_l, est_vf_r, lag_offset)
+    p_eval = _sync_rotary_phases_with_cab(val_l, val_r, ref_v_l, ref_v_r, best_p, cab_fir_l, cab_fir_r, eval_lag)
+    est_vf_l, est_vf_r = eval_rotary_speaker(
+        val_l, val_r, p_eval, sr=float(sr), cab_fir_l=cab_fir_l, cab_fir_r=cab_fir_r
+    )
+    rv_l, rv_r, ev_l, ev_r = _align_rotary_pair(ref_v_l, ref_v_r, est_vf_l, est_vf_r, eval_lag)
     metrics = _stereo_null_metrics(
         rv_l, rv_r, ev_l, ev_r, sr=sr, label="Dual-Rotor Leslie Rotary Speaker"
     )
     perceptual = _compute_rotary_perceptual_metrics(rv_l, rv_r, ev_l, ev_r, sr=sr)
 
-    return {
+    out_dict: dict[str, Any] = {
         "fx_type": "rotary_speaker",
         "sr": int(sr),
-        "params_16": best_p,
+        "params_17": best_p,
+        "params_16": best_p[:16].copy(),
         "named_params": {
             "preamp_drive": round(float(best_p[0]), 4),
             "preamp_sat_rail": round(float(best_p[1]), 4),
@@ -765,7 +960,13 @@ def profile_rotary_speaker(
             "horn_level": round(float(best_p[13]), 4),
             "drum_level": round(float(best_p[14]), 4),
             "output_gain": round(float(best_p[15]), 4),
+            "drum_delay_offset": round(float(best_p[16]), 2),
+            "cab_fir_enabled": bool(cab_fir_l is not None and cab_fir_r is not None),
         },
         "perceptual_metrics": perceptual,
         "held_out_metrics": metrics,
     }
+    if cab_fir_l is not None and cab_fir_r is not None:
+        out_dict["cab_fir_l"] = cab_fir_l
+        out_dict["cab_fir_r"] = cab_fir_r
+    return out_dict

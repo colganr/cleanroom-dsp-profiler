@@ -31,20 +31,24 @@ use std::f32::consts::PI;
 const CHORUS_BUF_LEN: usize = 4096;
 pub const MAX_CHORUS_VOICES: usize = 4;
 pub const CHORUS_PARAMS_LEN: usize = 11;
+pub const CHORUS_PARAMS_V2_LEN: usize = 14;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ChorusFlangerParams {
     pub base_delay_samples: f32,  // [0]: 4.0 .. 2400.0
     pub depth_samples: f32,       // [1]: 0.0 .. 600.0
     pub lfo_rate_hz: f32,         // [2]: 0.02 .. 15.0
-    pub lfo_harm2: f32,           // [3]: -0.40 .. +0.40 (LFO waveform asymmetry/triangle skew)
+    pub lfo_harm2: f32,           // [3]: -0.40 .. +0.40 (LFO waveform asymmetry/saw skew)
     pub stereo_phase_offset: f32, // [4]: 0.0 .. 1.0 (0.5 = 180 deg Boss CE-1/Juno stereo)
     pub feedback: f32,            // [5]: -0.95 .. +0.95
     pub wet_lpf_hz: f32,          // [6]: 500.0 .. 22000.0
     pub sat_rail: f32,            // [7]: >= 20.0 = linear, < 20.0 = 1st-order ADAA BBD rail
-    pub dry_gain: f32,            // [8]: 0.0 .. 1.5
-    pub wet_gain: f32,            // [9]: -1.5 .. +1.5
+    pub dry_gain: f32,            // [8]: 0.0 .. 2.5
+    pub wet_gain: f32,            // [9]: -2.5 .. +2.5
     pub voices: usize,            // [10]: 1 ..= 4
+    pub wet_hpf_hz: f32,          // [11]: <= 15.0 = bypass, > 15.0 = 2-pole Butterworth TPT SVF HPF
+    pub lfo_tri_mix: f32,         // [12]: 0.0 = sine (+ harm2), 1.0 = symmetric analog triangle LFO
+    pub ensemble_width: f32, // [13]: 0.0 = v1 dual-line; != 0.0 = full-cycle stereo-panned ensemble (sign = LRC vs LCR, |w| = M/S width)
 }
 
 impl Default for ChorusFlangerParams {
@@ -61,6 +65,9 @@ impl Default for ChorusFlangerParams {
             dry_gain: 0.75,
             wet_gain: 0.65,
             voices: 1,
+            wet_hpf_hz: 0.0,
+            lfo_tri_mix: 0.0,
+            ensemble_width: 0.0,
         }
     }
 }
@@ -82,6 +89,67 @@ impl ChorusFlangerParams {
             dry_gain: p[8],
             wet_gain: p[9],
             voices: (p[10].round().clamp(1.0, MAX_CHORUS_VOICES as f32)) as usize,
+            wet_hpf_hz: 0.0,
+            lfo_tri_mix: 0.0,
+            ensemble_width: 0.0,
+        }
+    }
+
+    pub fn from_slice_14(p: &[f32]) -> Self {
+        if p.len() < CHORUS_PARAMS_V2_LEN {
+            return Self::from_slice_11(p);
+        }
+        let mut out = Self::from_slice_11(p);
+        out.wet_hpf_hz = p[11];
+        out.lfo_tri_mix = p[12];
+        out.ensemble_width = p[13];
+        out
+    }
+}
+
+#[inline(always)]
+fn chorus_ensemble_pan_gains(nv: usize, v: usize, positive_lrc: bool) -> (f32, f32) {
+    const SQRT_HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const COS_30: f32 = 0.866_025_4_f32;
+    match nv {
+        2 => {
+            if v == 0 {
+                (1.0, 0.0)
+            } else {
+                (0.0, 1.0)
+            }
+        }
+        3 => {
+            if positive_lrc {
+                match v {
+                    0 => (1.0, 0.0),
+                    1 => (0.0, 1.0),
+                    _ => (SQRT_HALF, SQRT_HALF),
+                }
+            } else {
+                match v {
+                    0 => (1.0, 0.0),
+                    1 => (SQRT_HALF, SQRT_HALF),
+                    _ => (0.0, 1.0),
+                }
+            }
+        }
+        _ => {
+            if positive_lrc {
+                match v {
+                    0 => (1.0, 0.0),
+                    1 => (0.0, 1.0),
+                    2 => (COS_30, 0.5),
+                    _ => (0.5, COS_30),
+                }
+            } else {
+                match v {
+                    0 => (1.0, 0.0),
+                    1 => (COS_30, 0.5),
+                    2 => (0.5, COS_30),
+                    _ => (0.0, 1.0),
+                }
+            }
         }
     }
 }
@@ -97,6 +165,14 @@ pub struct ChorusFlangerEngine {
     fb_r: f32,
     lp_l: f32,
     lp_r: f32,
+    hp_ic1_l: f32,
+    hp_ic2_l: f32,
+    hp_ic1_r: f32,
+    hp_ic2_r: f32,
+    lp2_ic1_l: f32,
+    lp2_ic2_l: f32,
+    lp2_ic1_r: f32,
+    lp2_ic2_r: f32,
     adaa_l: f32,
     adaa_r: f32,
 }
@@ -114,6 +190,14 @@ impl ChorusFlangerEngine {
             fb_r: 0.0,
             lp_l: 0.0,
             lp_r: 0.0,
+            hp_ic1_l: 0.0,
+            hp_ic2_l: 0.0,
+            hp_ic1_r: 0.0,
+            hp_ic2_r: 0.0,
+            lp2_ic1_l: 0.0,
+            lp2_ic2_l: 0.0,
+            lp2_ic1_r: 0.0,
+            lp2_ic2_r: 0.0,
             adaa_l: 0.0,
             adaa_r: 0.0,
         }
@@ -128,6 +212,14 @@ impl ChorusFlangerEngine {
         self.fb_r = 0.0;
         self.lp_l = 0.0;
         self.lp_r = 0.0;
+        self.hp_ic1_l = 0.0;
+        self.hp_ic2_l = 0.0;
+        self.hp_ic1_r = 0.0;
+        self.hp_ic2_r = 0.0;
+        self.lp2_ic1_l = 0.0;
+        self.lp2_ic2_l = 0.0;
+        self.lp2_ic1_r = 0.0;
+        self.lp2_ic2_r = 0.0;
         self.adaa_l = 0.0;
         self.adaa_r = 0.0;
     }
@@ -138,13 +230,36 @@ impl ChorusFlangerEngine {
     }
 
     #[inline(always)]
+    fn eval_lfo_mod(phase: f32, h2: f32, tri_mix: f32) -> f32 {
+        let sin_w = fast_sin_2pi(phase) + h2 * fast_sin_2pi(2.0 * phase);
+        if tri_mix <= 1.0e-5 {
+            return sin_w;
+        }
+        let pw = phase - phase.floor();
+        let tri = if pw < 0.5_f32 {
+            4.0_f32 * pw - 1.0_f32
+        } else {
+            3.0_f32 - 4.0_f32 * pw
+        };
+        (1.0_f32 - tri_mix) * sin_w + tri_mix * tri
+    }
+
+    #[inline(always)]
     pub fn process_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
         let sr_safe = self.sr.max(8_000.0);
         let p = self.params;
         let fb = p.feedback.clamp(-0.96, 0.96);
+        let nv = p.voices.clamp(1, MAX_CHORUS_VOICES);
+        let inv_nv = 1.0_f32 / (nv as f32);
+        let use_ensemble = nv >= 2 && p.ensemble_width.abs() > 1.0e-4;
+        let tri_mix = p.lfo_tri_mix.clamp(0.0, 1.0);
 
-        let mut write_l = in_l + fb * self.fb_l;
-        let mut write_r = in_r + fb * self.fb_r;
+        let (mut write_l, mut write_r) = if use_ensemble {
+            let m_in = 0.5_f32 * (in_l + in_r) + fb * (0.5_f32 * (self.fb_l + self.fb_r));
+            (m_in, m_in)
+        } else {
+            (in_l + fb * self.fb_l, in_r + fb * self.fb_r)
+        };
         if p.sat_rail < 20.0 && p.sat_rail > 1e-4 {
             write_l = adaa_soft_sat_sample(write_l, &mut self.adaa_l, p.sat_rail, p.sat_rail);
             write_r = adaa_soft_sat_sample(write_r, &mut self.adaa_r, p.sat_rail, p.sat_rail);
@@ -154,36 +269,102 @@ impl ChorusFlangerEngine {
         self.buf_l[self.wp] = write_l;
         self.buf_r[self.wp] = write_r;
 
-        let nv = p.voices.clamp(1, MAX_CHORUS_VOICES);
-        let inv_nv = 1.0_f32 / (nv as f32);
         let base_d = p.base_delay_samples.clamp(1.0, (CHORUS_BUF_LEN - 8) as f32);
         let depth_d = p.depth_samples.clamp(0.0, (CHORUS_BUF_LEN / 2) as f32);
         let h2 = p.lfo_harm2.clamp(-0.5, 0.5);
 
         let mut wet_l = 0.0_f32;
         let mut wet_r = 0.0_f32;
-        for v in 0..nv {
-            let v_off = (v as f32) * (0.5_f32 * inv_nv);
-            let ph_l = self.lfo_phase + v_off;
-            let ph_r = ph_l + p.stereo_phase_offset;
-            let mod_l = fast_sin_2pi(ph_l) + h2 * fast_sin_2pi(2.0 * ph_l);
-            let mod_r = fast_sin_2pi(ph_r) + h2 * fast_sin_2pi(2.0 * ph_r);
-            let d_l = (base_d + depth_d * mod_l).clamp(1.0, (CHORUS_BUF_LEN - 6) as f32);
-            let d_r = (base_d + depth_d * mod_r).clamp(1.0, (CHORUS_BUF_LEN - 6) as f32);
-            wet_l += read_hermite_4pt(&self.buf_l, self.wp, d_l);
-            wet_r += read_hermite_4pt(&self.buf_r, self.wp, d_r);
+        if use_ensemble {
+            let pos_lrc = p.ensemble_width > 0.0;
+            for v in 0..nv {
+                let ph_v = self.lfo_phase + (v as f32) * inv_nv;
+                let mod_v = Self::eval_lfo_mod(ph_v, h2, tri_mix);
+                let d_v = (base_d + depth_d * mod_v).clamp(1.0, (CHORUS_BUF_LEN - 6) as f32);
+                let tap = read_hermite_4pt(&self.buf_l, self.wp, d_v);
+                let (gl, gr) = chorus_ensemble_pan_gains(nv, v, pos_lrc);
+                wet_l += gl * tap;
+                wet_r += gr * tap;
+            }
+        } else {
+            for v in 0..nv {
+                let v_off = (v as f32) * (0.5_f32 * inv_nv);
+                let ph_l = self.lfo_phase + v_off;
+                let ph_r = ph_l + p.stereo_phase_offset;
+                let mod_l = Self::eval_lfo_mod(ph_l, h2, tri_mix);
+                let mod_r = Self::eval_lfo_mod(ph_r, h2, tri_mix);
+                let d_l = (base_d + depth_d * mod_l).clamp(1.0, (CHORUS_BUF_LEN - 6) as f32);
+                let d_r = (base_d + depth_d * mod_r).clamp(1.0, (CHORUS_BUF_LEN - 6) as f32);
+                wet_l += read_hermite_4pt(&self.buf_l, self.wp, d_l);
+                wet_r += read_hermite_4pt(&self.buf_r, self.wp, d_r);
+            }
         }
         wet_l *= inv_nv;
         wet_r *= inv_nv;
 
-        // BBD clock anti-alias 1-pole low-pass filter
-        if p.wet_lpf_hz < sr_safe * 0.44 {
-            let a_lp = fast_exp(-2.0 * PI * p.wet_lpf_hz.max(120.0) / sr_safe);
-            self.lp_l = a_lp * self.lp_l + (1.0 - a_lp) * wet_l;
-            self.lp_r = a_lp * self.lp_r + (1.0 - a_lp) * wet_r;
-            wet_l = self.lp_l;
-            wet_r = self.lp_r;
+        // Optional 2-pole Butterworth TPT SVF wet high-pass filter (EQ Low Cut)
+        const K_BW: f32 = std::f32::consts::SQRT_2;
+        if p.wet_hpf_hz > 15.0 {
+            let fc_hp = p.wet_hpf_hz.clamp(15.0, 2_500.0);
+            let g_hp = fast_tan_svf(PI * fc_hp / sr_safe);
+            let a1 = 1.0_f32 / (1.0_f32 + g_hp * (g_hp + K_BW));
+            let a2 = g_hp * a1;
+            let a3 = g_hp * a2;
+
+            let v3_l = wet_l - self.hp_ic2_l;
+            let v1_l = a1 * self.hp_ic1_l + a2 * v3_l;
+            let v2_l = self.hp_ic2_l + a2 * self.hp_ic1_l + a3 * v3_l;
+            self.hp_ic1_l = 2.0_f32 * v1_l - self.hp_ic1_l;
+            self.hp_ic2_l = 2.0_f32 * v2_l - self.hp_ic2_l;
+            wet_l = wet_l - K_BW * v1_l - v2_l;
+
+            let v3_r = wet_r - self.hp_ic2_r;
+            let v1_r = a1 * self.hp_ic1_r + a2 * v3_r;
+            let v2_r = self.hp_ic2_r + a2 * self.hp_ic1_r + a3 * v3_r;
+            self.hp_ic1_r = 2.0_f32 * v1_r - self.hp_ic1_r;
+            self.hp_ic2_r = 2.0_f32 * v2_r - self.hp_ic2_r;
+            wet_r = wet_r - K_BW * v1_r - v2_r;
         }
+
+        // Wet low-pass filter (2-pole TPT SVF in ensemble studio mode; 1-pole BBD anti-alias in v1 mode)
+        if p.wet_lpf_hz < sr_safe * 0.44 {
+            if use_ensemble {
+                let fc_lp = p.wet_lpf_hz.clamp(150.0, sr_safe * 0.44);
+                let g_lp = fast_tan_svf(PI * fc_lp / sr_safe);
+                let a1 = 1.0_f32 / (1.0_f32 + g_lp * (g_lp + K_BW));
+                let a2 = g_lp * a1;
+                let a3 = g_lp * a2;
+
+                let v3_l = wet_l - self.lp2_ic2_l;
+                let v1_l = a1 * self.lp2_ic1_l + a2 * v3_l;
+                let v2_l = self.lp2_ic2_l + a2 * self.lp2_ic1_l + a3 * v3_l;
+                self.lp2_ic1_l = 2.0_f32 * v1_l - self.lp2_ic1_l;
+                self.lp2_ic2_l = 2.0_f32 * v2_l - self.lp2_ic2_l;
+                wet_l = v2_l;
+
+                let v3_r = wet_r - self.lp2_ic2_r;
+                let v1_r = a1 * self.lp2_ic1_r + a2 * v3_r;
+                let v2_r = self.lp2_ic2_r + a2 * self.lp2_ic1_r + a3 * v3_r;
+                self.lp2_ic1_r = 2.0_f32 * v1_r - self.lp2_ic1_r;
+                self.lp2_ic2_r = 2.0_f32 * v2_r - self.lp2_ic2_r;
+                wet_r = v2_r;
+            } else {
+                let a_lp = fast_exp(-2.0 * PI * p.wet_lpf_hz.max(120.0) / sr_safe);
+                self.lp_l = a_lp * self.lp_l + (1.0 - a_lp) * wet_l;
+                self.lp_r = a_lp * self.lp_r + (1.0 - a_lp) * wet_r;
+                wet_l = self.lp_l;
+                wet_r = self.lp_r;
+            }
+        }
+
+        if use_ensemble {
+            let width = p.ensemble_width.abs().clamp(0.0, 2.0);
+            let mid = 0.5_f32 * (wet_l + wet_r);
+            let side = 0.5_f32 * (wet_l - wet_r) * width;
+            wet_l = mid + side;
+            wet_r = mid - side;
+        }
+
         self.fb_l = wet_l;
         self.fb_r = wet_r;
 

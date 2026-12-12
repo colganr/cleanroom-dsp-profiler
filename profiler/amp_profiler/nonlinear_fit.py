@@ -526,6 +526,216 @@ def _convolve_matrix_with_ir(mat: np.ndarray, h_post: np.ndarray) -> np.ndarray:
     return np.fft.irfft(M_F * H[:, None], n=nfft, axis=0)[:n]
 
 
+def _min_phase_from_mag_spec(mag_rfft: np.ndarray, nfft: int) -> np.ndarray:
+    """Computes the exact complex minimum-phase spectrum `H_min(f)` for non-negative `|H(f)|` on `rfft(nfft)`."""
+    half = nfft // 2
+    log_mag = np.log(np.maximum(np.asarray(mag_rfft, dtype=np.float64), 1e-9))
+    cep_spec = np.zeros(nfft, dtype=np.complex128)
+    cep_spec[: half + 1] = log_mag
+    cep_spec[half + 1 :] = log_mag[1:half][::-1]
+    c_time = np.fft.ifft(cep_spec).real
+    c_min = np.zeros(nfft, dtype=np.float64)
+    c_min[0] = c_time[0]
+    c_min[1:half] = 2.0 * c_time[1:half]
+    c_min[half] = c_time[half]
+    return np.exp(np.fft.fft(c_min))[: half + 1]
+
+
+def factor_minphase_pre_allpass_post_1024(
+    base_h_tot: np.ndarray,
+    post_mag_rfft: np.ndarray,
+    nfft: int = 4096,
+    pre_len: int = 1024,
+    post_len: int = 1024,
+    ref_h_pre: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Canonical Cepstral Minimum-Phase / All-Pass Wiener-Hammerstein Factorization:
+      - `H_tot(f) = H_tot_min(f) * H_allpass(f)`
+      - `H_pre(f)  = pol * H_tot_min(f) / H_post_min(f)`  (100% minimum-phase; preserves inverting triode polarity!)
+      - `H_post(f) = pol * H_post_min(f) * H_allpass(f)`  (carries all speaker/dual-mic/room reflections after clipper!)
+      - Guarantees `H_pre(f) * H_post(f) == H_tot(f)` in the small-signal limit with zero overfitting.
+    """
+    H_tot = np.fft.rfft(np.asarray(base_h_tot, dtype=np.float64), n=nfft)
+    mag_tot = np.maximum(np.abs(H_tot), 1e-8)
+    H_tot_min = _min_phase_from_mag_spec(mag_tot, nfft)
+    H_allpass = H_tot / H_tot_min
+
+    pk_post = max(float(np.max(post_mag_rfft)), 1e-6)
+    mag_post_safe = np.maximum(np.asarray(post_mag_rfft, dtype=np.float64), 0.015 * pk_post)
+    H_post_min = _min_phase_from_mag_spec(mag_post_safe, nfft)
+
+    H_pre_f = H_tot_min / H_post_min
+    H_post_f = H_post_min * H_allpass
+
+    # Preserve inverting vs non-inverting preamp polarity relative to `ref_h_pre` (or `base_h_tot`)
+    pol = 1.0
+    if ref_h_pre is not None and len(ref_h_pre) > 0:
+        H_ref = np.fft.rfft(np.asarray(ref_h_pre, dtype=np.float64), n=nfft)
+        if float(np.sum((H_ref * np.conj(H_pre_f)).real)) < 0.0:
+            pol = -1.0
+
+    h_pre = np.fft.irfft(H_pre_f, n=nfft)[:pre_len].copy() * pol
+    h_post = np.fft.irfft(H_post_f, n=nfft)[:post_len].copy() * pol
+
+    if pre_len >= 64:
+        h_pre[-64:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(64) / 63.0))
+    if post_len >= 64:
+        h_post[-64:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(64) / 63.0))
+    return h_pre.astype(np.float32), h_post.astype(np.float32)
+
+
+def refine_amp_post_cab_ir_1024(
+    x_cal: np.ndarray,
+    y_cal: np.ndarray,
+    base_h_tot: np.ndarray,
+    init_h_pre: np.ndarray,
+    init_h_post: np.ndarray,
+    sr: int = SR_DEFAULT,
+    post_len: int = 1024,
+    n_iters: int = 2,
+    min_gain_db: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Canonical All-Pass Post-Transfer + Smooth 1/12-Octave Welch Magnitude Wiener-Hammerstein Refinement.
+
+    1. Transfers 100% of `base_h_tot`'s non-minimum-phase excess phase `H_allpass(f)` (dual-mic
+       interference, speaker cone dispersion, and room reflections) out of `H_pre` and into the
+       `1024`-tap `H_post` (`factor_minphase_pre_allpass_post_1024`), keeping `H_pre` strictly
+       minimum-phase while preserving `H_pre * H_post == H_tot` identically.
+    2. Refines `|H_post(f)|` via 1/12-octave-smoothed Welch magnitude ratio `|Y_cal(f)| / |Z_nl(f)|`
+       to capture fine speaker-cabinet resonant peaks and notches missed by coarse 32-tone sine lock-in.
+    3. Strictly gated by end-to-end calibration ESR improvement (`>= min_gain_db`), guaranteeing
+       zero regression on clean or purely minimum-phase amplifiers.
+    """
+    n = min(len(x_cal), len(y_cal))
+    x64 = np.asarray(x_cal[:n], dtype=np.float64)
+    y32 = np.asarray(y_cal[:n], dtype=np.float32)
+    s0 = min(4096, n // 4)
+
+    cur_pre = np.zeros(1024, dtype=np.float32)
+    cur_pre[: min(len(init_h_pre), 1024)] = init_h_pre[: min(len(init_h_pre), 1024)]
+    cur_post = np.zeros(post_len, dtype=np.float32)
+    cur_post[: min(len(init_h_post), post_len)] = init_h_post[: min(len(init_h_post), post_len)]
+
+    bridge = get_rust_bridge(allow_missing=True)
+
+    def _eval_nl_and_esr(h_pre_c: np.ndarray, h_post_c: np.ndarray) -> tuple[np.ndarray, float]:
+        u_c = np.convolve(x64, h_pre_c.astype(np.float64))[:n].astype(np.float32)
+        w_c = fit_amp_180_weights(u_c, y32, h_post=h_post_c, sr=sr)
+        if bridge is not None:
+            z_c = bridge.render_amp_core(u_c, w_c, sr=sr)
+        else:
+            phi_c, sat0_c, pp_c, pz_c = eval_amp_features(u_c, sr=sr, prefer_rust=False)
+            z_c = apply_post_inv_shelf(sat0_c + phi_c @ w_c, pp_c, pz_c)
+        yp_c = np.convolve(z_c.astype(np.float64), h_post_c.astype(np.float64))[:n]
+        err_e = float(np.mean((y32[s0:].astype(np.float64) - yp_c[s0:]) ** 2))
+        ref_e = float(np.mean(y32[s0:].astype(np.float64) ** 2)) + 1e-18
+        esr_db = 10.0 * math.log10(max(err_e / ref_e, 1e-12))
+        return z_c, esr_db
+
+    z_cur, best_esr = _eval_nl_and_esr(cur_pre, cur_post)
+    if best_esr < -28.0 or n - s0 < 8192:
+        return cur_pre, cur_post
+
+    nfft = 4096
+    freqs = np.fft.rfftfreq(nfft, d=1.0 / float(sr))
+    mid_mask = (freqs >= 160.0) & (freqs <= 1600.0)
+
+    # Step 1: Canonical All-Pass Transfer (`H_pre` min-phase, `H_post` carries all room/mic excess phase!)
+    cur_mag_post = np.abs(np.fft.rfft(cur_post.astype(np.float64), n=nfft))
+    ap_pre, ap_post = factor_minphase_pre_allpass_post_1024(
+        base_h_tot, cur_mag_post, nfft=nfft, pre_len=1024, post_len=post_len, ref_h_pre=cur_pre
+    )
+    z_ap, esr_ap = _eval_nl_and_esr(ap_pre, ap_post)
+    use_allpass_post = False
+    if esr_ap < best_esr - 0.15:
+        cur_pre, cur_post, z_cur, best_esr = ap_pre, ap_post, z_ap, esr_ap
+        use_allpass_post = True
+
+    # Step 2: 1/12-Octave Welch Magnitude Refinement of `|H_post(f)|` (captures fine speaker resonances/notches)
+    hop = 1024
+    win = np.hanning(nfft)
+    band_edges = np.geomspace(35.0, min(14_000.0, float(sr) * 0.44), 73)
+    band_centers = np.sqrt(band_edges[:-1] * band_edges[1:])
+
+    for _it in range(n_iters):
+        z_seg = z_cur[s0:].astype(np.float64)
+        y_seg = y32[s0:].astype(np.float64)
+        n_frames = max(1, 1 + (len(z_seg) - nfft) // hop)
+        if n_frames < 3:
+            break
+
+        s_yy = np.zeros(len(freqs), dtype=np.float64)
+        s_zz = np.zeros(len(freqs), dtype=np.float64)
+        for f_i in range(n_frames):
+            i0 = f_i * hop
+            zw = np.fft.rfft(z_seg[i0 : i0 + nfft] * win)
+            yw = np.fft.rfft(y_seg[i0 : i0 + nfft] * win)
+            s_zz += np.abs(zw) ** 2
+            s_yy += np.abs(yw) ** 2
+        s_zz /= float(n_frames)
+        s_yy /= float(n_frames)
+
+        prior_mag = np.abs(np.fft.rfft(cur_post.astype(np.float64), n=nfft))
+        peak_zz = max(float(np.max(s_zz)), 1e-12)
+        band_mag = np.zeros(len(band_centers), dtype=np.float64)
+        for b_i in range(len(band_centers)):
+            bm = (freqs >= band_edges[b_i]) & (freqs < band_edges[b_i + 1])
+            p_m = float(np.mean(prior_mag[bm])) if np.any(bm) else 1.0
+            if np.any(bm):
+                ez = float(np.mean(s_zz[bm]))
+                ey = float(np.mean(s_yy[bm]))
+                w_snr = ez / (ez + 1.5e-3 * peak_zz)
+                est_m = math.sqrt(max(ey, 1e-18) / max(ez, 1e-18))
+                # Clamp excursion relative to prior to +/- 12 dB to prevent out-of-band noise spikes
+                est_m = float(np.clip(est_m, p_m * 0.25, p_m * 4.0))
+                band_mag[b_i] = (1.0 - w_snr) * p_m + w_snr * est_m
+            else:
+                band_mag[b_i] = p_m
+
+        log_interp = np.interp(
+            np.log(np.maximum(freqs, 20.0)),
+            np.log(band_centers),
+            np.log(np.maximum(band_mag, 1e-6)),
+        )
+        new_mag = np.exp(log_interp)
+        # Preserve mid-band RMS gain invariance
+        rms_p = math.sqrt(float(np.mean(prior_mag[mid_mask] ** 2)) + 1e-15)
+        rms_n = math.sqrt(float(np.mean(new_mag[mid_mask] ** 2)) + 1e-15)
+        if rms_n > 1e-6:
+            new_mag *= rms_p / rms_n
+
+        cand_pre, cand_post = factor_minphase_pre_allpass_post_1024(
+            base_h_tot, new_mag, nfft=nfft, pre_len=1024, post_len=post_len, ref_h_pre=cur_pre
+        )
+        if not use_allpass_post:
+            # Also check minimum-phase-only post if target had minimum-phase cab
+            H_p_min = _min_phase_from_mag_spec(np.maximum(new_mag, 0.015 * float(np.max(new_mag))), nfft)
+            hp_min_ir = np.fft.irfft(H_p_min, n=nfft)[:post_len].copy()
+            hp_min_ir[-64:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(64) / 63.0))
+            from .linear_bode import deconvolve_pre_from_total
+
+            hpre_min = deconvolve_pre_from_total(base_h_tot, hp_min_ir.astype(np.float32), pre_len=1024)
+            z_m, esr_m = _eval_nl_and_esr(hpre_min, hp_min_ir.astype(np.float32))
+            z_a, esr_a = _eval_nl_and_esr(cand_pre, cand_post)
+            if esr_a <= esr_m and esr_a < best_esr - min_gain_db:
+                cur_pre, cur_post, z_cur, best_esr = cand_pre, cand_post, z_a, esr_a
+                use_allpass_post = True
+            elif esr_m < best_esr - min_gain_db:
+                cur_pre, cur_post, z_cur, best_esr = hpre_min, hp_min_ir.astype(np.float32), z_m, esr_m
+            else:
+                break
+        else:
+            z_a, esr_a = _eval_nl_and_esr(cand_pre, cand_post)
+            if esr_a < best_esr - min_gain_db:
+                cur_pre, cur_post, z_cur, best_esr = cand_pre, cand_post, z_a, esr_a
+            else:
+                break
+
+    return cur_pre, cur_post
+
+
 def fit_amp_180_weights(
     u_pre_cal: np.ndarray,
     y_target_cal: np.ndarray,

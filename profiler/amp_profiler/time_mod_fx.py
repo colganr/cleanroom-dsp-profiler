@@ -300,6 +300,53 @@ def profile_harmonic_tremolo(
 # 3. ANALOG BBD & STUDIO DIGITAL DELAY (TIMING, EXTRA LOOP OFFSET, TOEPLITZ, BBD SAT)
 # =============================================================================
 
+def _settle_delay_slew(
+    backend: TargetBackend,
+    sr: int,
+    dry_pk: int = 256,
+    max_wait_s: float = 3.6,
+) -> None:
+    """
+    Adaptively flushes delay-time parameter smoothers (from 0 ms digital delays up to 3.0 s
+    tape-capstan / studio read-head inertia) until the echo tap position is stationary to <=1 sample.
+    """
+    backend.settle(full=True)
+    probe_n = min(max(int(0.85 * sr), 8192), int(1.2 * sr))
+    probe = np.zeros(probe_n, dtype=np.float32)
+    p0 = min(256, probe_n // 8)
+    probe[p0] = 0.04
+    s0 = min(dry_pk, probe_n // 4)
+    silence_chunk = np.zeros(int(0.45 * sr), dtype=np.float32)
+
+    y_prev = backend.render_mono(probe)
+    w_prev = y_prev[s0 + 16 :]
+    pk_prev = int(np.argmax(np.abs(w_prev)))
+    amp_prev = float(np.abs(w_prev[pk_prev])) if len(w_prev) > 0 else 0.0
+
+    steps = max(1, int(round(max_wait_s / 0.45)))
+    for step_i in range(steps):
+        if step_i == 0:
+            _ = backend.render_mono(np.zeros(int(0.12 * sr), dtype=np.float32))
+        else:
+            _ = backend.render_mono(silence_chunk)
+        y_cur = backend.render_mono(probe)
+        w_cur = y_cur[s0 + 16 :]
+        pk_cur = int(np.argmax(np.abs(w_cur)))
+        amp_cur = float(np.abs(w_cur[pk_cur])) if len(w_cur) > 0 else 0.0
+        if amp_cur > 1e-4 and amp_prev > 1e-4 and abs(pk_cur - pk_prev) <= 1:
+            break
+        if amp_cur <= 1e-4 and amp_prev <= 1e-4 and step_i >= 1:
+            # Delay time exceeds the 1.2 s fast-probe window; flush clean silence without probe echoes
+            _ = backend.render_mono(np.zeros(int(2.8 * sr), dtype=np.float32))
+            backend.settle(full=True)
+            return
+        pk_prev, amp_prev = pk_cur, amp_cur
+
+    # Clear the tiny probe echo from the delay buffer
+    _ = backend.render_mono(np.zeros(int(0.95 * sr), dtype=np.float32))
+    backend.settle(full=True)
+
+
 def profile_delay_bbd(
     backend: TargetBackend,
     pid_time: int,
@@ -307,24 +354,35 @@ def profile_delay_bbd(
     pid_mix: int,
     pid_tone_hardness: int | None = None,
     onset: int = 0,
-    fir_len: int = 64,
+    fir_len: int = 128,
     n_steps: int = 11,
     sr: int = SR_DEFAULT,
+    linked_time_pids: list[int] | None = None,
 ) -> dict:
     """
-    Profiles an analog BBD or digital delay:
-      - Discovers exact Delay Time law (`delay_samples`) and hidden `loop_extra_delay` (`R1->R2` - `Dry->R1`)
-      - Captures `64`-tap Base Wet reconstruction FIR and Toeplitz-deconvolved Loop/Hardness FIRs
-      - Maps Feedback gain curve (`fb_gain`)
+    Profiles an analog BBD or studio digital delay:
+      - Links optional stereo twin time controls (`linked_time_pids`, e.g. `Delay Time Right`)
+      - Flushes read-head delay-time smoothers before firing measurement impulses
+      - Discovers exact causal Delay Time law (`delay_samples`) and `loop_extra_delay` (`R1->R2` - `Dry->R1`)
+      - Captures `fir_len`-tap Base Wet reconstruction FIR (`wet_base_fir` at `Mix=1, FB=0`) and
+        Toeplitz-deconvolved Loop/Hardness FIRs (`loop_firs`)
+      - Maps Feedback gain curve (`fb_gain`, supporting both linear and dB-tapered feedback knobs)
     """
     pre_pad = 256
+    twin_pids = [int(p) for p in (linked_time_pids or []) if int(p) != int(pid_time)]
+
+    def _set_time_norm(u: float) -> None:
+        backend.set_param_norm(pid_time, float(u))
+        for lp in twin_pids:
+            backend.set_param_norm(lp, float(u))
+
     # 1. Measure dry amplitude at Mix = 0
-    backend.set_param(pid_mix, 0.0)
-    backend.set_param(pid_feedback, 0.0)
-    backend.set_param(pid_time, 0.25)
+    backend.set_param_norm(pid_mix, 0.0)
+    backend.set_param_norm(pid_feedback, 0.0)
+    _set_time_norm(0.25)
     if pid_tone_hardness is not None:
-        backend.set_param(pid_tone_hardness, 1.0)
-    backend.settle(full=False)
+        backend.set_param_norm(pid_tone_hardness, 1.0)
+    backend.settle(full=True)
 
     imp_short = np.zeros(4096, dtype=np.float32)
     imp_short[pre_pad] = 0.1
@@ -334,85 +392,158 @@ def profile_delay_bbd(
     if abs(dry_amp) < 1e-6:
         dry_pk = int(np.argmax(np.abs(y_dry)))
         dry_amp = float(y_dry[dry_pk]) / 0.1
+    if abs(dry_amp) < 1e-6:
+        dry_amp = 1.0
 
-    # 2. Measure R1 and R2 echo timings to discover exact Delay Time + Extra Loop Delay Offset
-    backend.set_param(pid_mix, 1.0)
-    backend.set_param(pid_feedback, 0.55)
-    backend.set_param(pid_time, 0.20)
-    backend.settle(full=False)
-
-    imp_long = np.zeros(int(1.5 * sr), dtype=np.float32)
-    imp_long[pre_pad] = 0.05
-    y_fb = backend.render_mono(imp_long).astype(np.float64) / (0.05 * dry_amp)
-
-    search_r1 = y_fb[dry_pk + 64 :]
-    r1_rel = int(np.argmax(np.abs(search_r1))) + 64
-    r1_abs = dry_pk + r1_rel
-    # Find causal start of R1 within 16 samples before peak (or peak-aligned tap)
-    r1_pk_val = abs(float(y_fb[r1_abs]))
-    search_r2_start = r1_abs + max(64, r1_rel // 2)
-    search_r2 = y_fb[search_r2_start : min(len(y_fb), r1_abs + r1_rel + 256)]
-    r2_abs = search_r2_start + int(np.argmax(np.abs(search_r2)))
-    loop_extra_delay = int((r2_abs - r1_abs) - r1_rel)
-
-    # 3. Sweep Delay Time law across `n_steps`
-    backend.set_param(pid_feedback, 0.0)
-    delay_samples = np.zeros(n_steps, dtype=np.float32)
-    for idx, t_val in enumerate(np.linspace(0.0, 1.0, n_steps)):
-        backend.set_param(pid_time, float(t_val))
-        backend.settle(full=False)
-        yt = backend.render_mono(imp_long).astype(np.float64)
-        pk_t = int(np.argmax(np.abs(yt[dry_pk + 32 :]))) + 32
-        delay_samples[idx] = float(pk_t)
-
-    # 4. Capture Base Wet FIR at ref time = 0.20, FB = 0, Tone/Hardness = 1.0
-    backend.set_param(pid_time, 0.20)
-    backend.set_param(pid_feedback, 0.0)
+    # 2. Auto-detect neutral zero-feedback setting (`0.0` unipolar vs `0.5` bipolar `[-100%..+100%]`)
+    backend.set_param_norm(pid_mix, 1.0)
+    _set_time_norm(0.20)
     if pid_tone_hardness is not None:
-        backend.set_param(pid_tone_hardness, 1.0)
-    backend.settle(full=False)
-    y_r1 = backend.render_mono(imp_long[: dry_pk + r1_rel + 1024]).astype(np.float64) / (0.05 * dry_amp)
-    # Causal start of R1 (first tap > 0.1% of peak within 16 samples before peak)
-    win_pre = y_r1[max(0, r1_abs - 16) : r1_abs + 1]
-    lead_off = int(np.argmax(np.abs(win_pre) > r1_pk_val * 1e-3))
-    r1_start = max(0, r1_abs - 16) + lead_off
-    wet_base_fir = y_r1[r1_start : r1_start + fir_len].copy().astype(np.float32)
-    wet_base_fir[-8:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(8) / 7.0))
+        backend.set_param_norm(pid_tone_hardness, 1.0)
+    _settle_delay_slew(backend, sr, dry_pk=dry_pk)
+
+    imp_long = np.zeros(int(2.2 * sr), dtype=np.float32)
+    imp_amp = 0.05
+    imp_long[pre_pad] = imp_amp
+
+    backend.set_param_norm(pid_feedback, 0.0)
+    backend.settle(full=True)
+    y_fb0 = backend.render_mono(imp_long[: int(1.2 * sr)]).astype(np.float64) / imp_amp
+    e_fb0 = float(np.sum(y_fb0[dry_pk + 32 :] ** 2))
+
+    backend.set_param_norm(pid_feedback, 0.5)
+    backend.settle(full=True)
+    y_fb5 = backend.render_mono(imp_long[: int(1.2 * sr)]).astype(np.float64) / imp_amp
+    e_fb5 = float(np.sum(y_fb5[dry_pk + 32 :] ** 2))
+
+    zero_fb_norm = 0.5 if (e_fb0 > e_fb5 * 2.5 and e_fb5 > 1e-9) else 0.0
+    active_fb_norm = 0.80
+
+    # 3. Capture isolated first echo R1 at Mix = 1.0, FB = zero_fb_norm, Time = 0.20
+    backend.set_param_norm(pid_feedback, zero_fb_norm)
+    backend.settle(full=True)
+    y_r1 = backend.render_mono(imp_long).astype(np.float64) / imp_amp
+    search_r1 = y_r1[dry_pk + 32 :]
+    r1_pk_rel = int(np.argmax(np.abs(search_r1))) + 32
+    r1_abs = dry_pk + r1_pk_rel
+    r1_pk_val = max(abs(float(y_r1[r1_abs])), 1e-9)
+
+    # Causal onset of R1 (2% of peak within 24 samples before peak; 0 offset for Dirac/minimum-phase)
+    win_pre = y_r1[max(dry_pk + 1, r1_abs - 24) : r1_abs + 1]
+    above = np.where(np.abs(win_pre) >= r1_pk_val * 0.02)[0]
+    r1_start = (max(dry_pk + 1, r1_abs - 24) + int(above[0])) if len(above) > 0 else r1_abs
+    lead_off = max(0, r1_abs - r1_start)
+    d0_ref = max(1, r1_start - dry_pk)
+
+    wet_base_fir = np.zeros(fir_len, dtype=np.float32)
+    avail_r1 = min(fir_len, max(0, len(y_r1) - r1_start))
+    if avail_r1 > 0:
+        wet_base_fir[:avail_r1] = y_r1[r1_start : r1_start + avail_r1].astype(np.float32)
+    if fir_len >= 8:
+        wet_base_fir[-8:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(8) / 7.0))
+
+    # 4. Measure R2 at active feedback (`FB = 0.80`) -> `loop_extra_delay` & feedback loop FIR
+    backend.set_param_norm(pid_feedback, active_fb_norm)
+    backend.settle(full=True)
+    y_fb = backend.render_mono(imp_long).astype(np.float64) / imp_amp
+
+    search_r2_start = r1_abs + max(48, int(0.60 * r1_pk_rel))
+    search_r2_end = min(len(y_fb), r1_abs + int(1.45 * r1_pk_rel) + 256)
+    if search_r2_end > search_r2_start + 16:
+        search_r2 = y_fb[search_r2_start:search_r2_end]
+        r2_abs = search_r2_start + int(np.argmax(np.abs(search_r2)))
+        raw_extra = int((r2_abs - r1_abs) - r1_pk_rel)
+        # Filter dispersion on bandpass echoes can shift `conv(H, H)` peak by 1..lead_off+3 samples;
+        # keep `loop_extra_delay = 0` so causal `loop_fir` absorbs fractional dispersion cleanly,
+        # while preserving true hardware extra loop delays (e.g. 24-sample BBD offset where lead_off == 0).
+        if lead_off > 0 and abs(raw_extra) <= lead_off + 4:
+            loop_extra_delay = 0
+        else:
+            loop_extra_delay = max(0, raw_extra)
+    else:
+        loop_extra_delay = 0
 
     # 5. Capture Loop / Hardness FIRs via causal Toeplitz deconvolution
     loop_firs = np.zeros((n_steps, fir_len), dtype=np.float32)
     loop_firs[:, 0] = 1.0
     loop_corrs: list[float] = []
+    win_deconv = max(512, fir_len * 4)
     if pid_tone_hardness is not None:
-        ref_r1 = y_r1[r1_start : r1_start + 512]
+        backend.set_param_norm(pid_feedback, zero_fb_norm)
+        ref_r1 = y_r1[r1_start : r1_start + win_deconv]
         for idx, h_val in enumerate(np.linspace(0.0, 1.0, n_steps)):
-            backend.set_param(pid_tone_hardness, float(h_val))
-            backend.settle(full=False)
-            yh = backend.render_mono(imp_long[: r1_start + 512]).astype(np.float64) / (0.05 * dry_amp)
-            h_fir, c_fir = _solve_causal_toeplitz_fir(ref_r1, yh[r1_start : r1_start + 512], fir_len=fir_len)
+            backend.set_param_norm(pid_tone_hardness, float(h_val))
+            backend.settle(full=True)
+            yh = backend.render_mono(imp_long[: min(len(imp_long), r1_start + win_deconv + 64)]).astype(np.float64) / imp_amp
+            h_fir, c_fir = _solve_causal_toeplitz_fir(ref_r1, yh[r1_start : r1_start + len(ref_r1)], fir_len=fir_len)
             loop_firs[idx] = h_fir
             loop_corrs.append(c_fir)
-        backend.set_param(pid_tone_hardness, 1.0)
+        backend.set_param_norm(pid_tone_hardness, 1.0)
     else:
-        # Deconvolve R2 from R1 at FB = 0.55 to extract the feedback loop filter directly
-        r1_win = y_fb[r1_start : r1_start + 512]
-        r2_start = r1_start + r1_rel + loop_extra_delay
-        r2_win = y_fb[r2_start : r2_start + 512]
+        r1_win = y_fb[r1_start : r1_start + win_deconv]
+        r2_start = r1_start + d0_ref + loop_extra_delay
+        r2_win = y_fb[r2_start : r2_start + len(r1_win)]
+        n_w = min(len(r1_win), len(r2_win))
+        r1_win, r2_win = r1_win[:n_w], r2_win[:n_w]
         fb_norm = max(float(np.linalg.norm(r2_win) / (np.linalg.norm(r1_win) + 1e-12)), 1e-6)
-        h_loop, c_loop = _solve_causal_toeplitz_fir(r1_win, r2_win / fb_norm, fir_len=fir_len)
-        loop_firs[:] = h_loop
-        loop_corrs.append(c_loop)
+        if fb_norm > 0.015 and n_w >= fir_len:
+            h_loop, c_loop = _solve_causal_toeplitz_fir(r1_win, r2_win / fb_norm, fir_len=fir_len)
+            # Normalize `h_loop` so `||conv(r1_win, h_loop)|| == ||r1_win||`, keeping scalar feedback_gain exact
+            pred_r2 = np.convolve(r1_win, h_loop.astype(np.float64))[:n_w]
+            g_norm = float(np.linalg.norm(pred_r2) / (np.linalg.norm(r1_win) + 1e-12))
+            if g_norm > 1e-3:
+                h_loop = (h_loop / g_norm).astype(np.float32)
+            loop_firs[:] = h_loop
+            loop_corrs.append(c_loop)
 
-    # 6. Sweep Feedback Gain law (||R2|| / ||R1||)
+    # 6. Sweep Feedback Gain law (`||R2|| / ||R1||`, before sweeping Time so `d0_ref` stays stationary!)
     fb_gain = np.zeros(n_steps, dtype=np.float32)
-    r2_start = r1_start + r1_rel + loop_extra_delay
+    r2_start = r1_start + d0_ref + loop_extra_delay
+    h_loop_ref = loop_firs[0].astype(np.float64)
     for idx, fb_v in enumerate(np.linspace(0.0, 1.0, n_steps)):
-        backend.set_param(pid_feedback, float(fb_v))
-        backend.settle(full=False)
-        yf = backend.render_mono(imp_long[: r2_start + 512]).astype(np.float64) / (0.05 * dry_amp)
-        n1 = float(np.linalg.norm(yf[r1_start : r1_start + 512])) + 1e-12
-        n2 = float(np.linalg.norm(yf[r2_start : r2_start + 512]))
-        fb_gain[idx] = float(n2 / n1)
+        backend.set_param_norm(pid_feedback, float(fb_v))
+        backend.settle(full=True)
+        n_need = min(len(imp_long), r2_start + win_deconv + 64)
+        yf = backend.render_mono(imp_long[:n_need]).astype(np.float64) / imp_amp
+        w1 = yf[r1_start : r1_start + win_deconv]
+        w2 = yf[r2_start : r2_start + len(w1)]
+        nw = min(len(w1), len(w2))
+        if nw > 16:
+            w1, w2 = w1[:nw], w2[:nw]
+            pred_shape = np.convolve(w1, h_loop_ref)[:nw]
+            denom = float(np.dot(pred_shape, pred_shape)) + 1e-12
+            g_proj = float(np.dot(w2, pred_shape)) / denom
+            g_mag = float(np.linalg.norm(w2) / (np.linalg.norm(pred_shape) + 1e-12))
+            fb_gain[idx] = float((1.0 if g_proj >= -1e-4 else -1.0) * g_mag)
+
+    # 7. Sweep Delay Time law across `n_steps` with adaptive delay-smoother convergence at every step
+    backend.set_param_norm(pid_feedback, zero_fb_norm)
+    delay_samples = np.zeros(n_steps, dtype=np.float32)
+    imp_ultra: np.ndarray | None = None
+    for idx, t_val in enumerate(np.linspace(0.0, 1.0, n_steps)):
+        _set_time_norm(float(t_val))
+        _settle_delay_slew(backend, sr, dry_pk=dry_pk)
+        yt = backend.render_mono(imp_long).astype(np.float64) / imp_amp
+        win_t = yt[dry_pk + 16 :]
+        pk_rel = int(np.argmax(np.abs(win_t)))
+        if float(np.abs(win_t[pk_rel])) < r1_pk_val * 0.08:
+            # Delay time exceeds 2.2 s (e.g. 4-10 s studio delays): flush & probe with 10.5 s window
+            _ = backend.render_mono(np.zeros(int(2.5 * sr), dtype=np.float32))
+            if imp_ultra is None:
+                imp_ultra = np.zeros(int(10.6 * sr), dtype=np.float32)
+                imp_ultra[pre_pad] = imp_amp
+            yt_u = backend.render_mono(imp_ultra).astype(np.float64) / imp_amp
+            win_u = yt_u[dry_pk + 16 :]
+            pk_u = int(np.argmax(np.abs(win_u)))
+            if float(np.abs(win_u[pk_u])) >= r1_pk_val * 0.05:
+                pk_t = pk_u + 16
+            else:
+                pk_t = pk_rel + 16
+            _ = backend.render_mono(np.zeros(int(2.0 * sr), dtype=np.float32))
+        else:
+            pk_t = pk_rel + 16
+        # Subtract `lead_off` so `delay_samples + peak(wet_base_fir) == pk_t` identically!
+        delay_samples[idx] = max(1.0, float(pk_t - lead_off))
 
     return {
         "dry_gain": float(dry_amp),
@@ -421,6 +552,8 @@ def profile_delay_bbd(
         "wet_base_fir": wet_base_fir,
         "loop_firs": loop_firs,
         "fb_gain": fb_gain,
+        "zero_fb_norm": float(zero_fb_norm),
+        "lead_off": int(lead_off),
         "loop_min_corr_pct": round(min(loop_corrs), 4) if loop_corrs else 100.0,
     }
 
