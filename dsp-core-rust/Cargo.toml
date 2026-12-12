@@ -1,6 +1,6 @@
 [package]
 name = "cleanroom-dsp"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room, zero-allocation Pure-Rust DSP core & cross-platform CLAP 1.2 headless host (macOS/Windows/Linux) for amps, pedals, cabs, true-stereo 2x2 convolution, console EQ, dual-rotor Leslie rotary speakers, studio FX, multi-stage signal chains, and polyphonic synthesizers."

@@ -6,8 +6,8 @@
 //! - Optional **C^1-continuous dual-tap crossfade** on live delay-time changes (eliminates clicks
 //!   and zipper noise during DAW automation while staying bit-exact when delay time is stationary).
 //! - Exact **Extra Loop Delay Offset** (`loop_extra_delay`, e.g., 24-33 samples between R1 & R2).
-//! - `64`-tap SIMD-accelerated Base Wet / Anti-Alias Reconstruction FIR (`wet_base_fir`).
-//! - `64`-tap SIMD-accelerated Feedback / Hardness / Clock-Aperture Loop FIR (`loop_fir`).
+//! - `128`-tap SIMD-accelerated Base Wet / Anti-Alias Reconstruction FIR (`wet_base_fir`).
+//! - `128`-tap SIMD-accelerated Feedback / Hardness / Clock-Aperture Loop FIR (`loop_fir`).
 //! - Optional **NE570 `2:1` Compressor -> 1st-Order ADAA BBD Bucket Rail -> `1:2` Expander**
 //!   loop-stable compander (`bbd_compander_enabled`, `v1.2+`) AND/OR **30-Channel Zero-Slope
 //!   BBD Bucket-Rail Saturation Core** (`bbd_sat_enabled`).
@@ -16,7 +16,7 @@ use crate::amp_core::soft_sat_sample;
 use crate::simd_ops::{adaa_soft_sat_sample, dot_f32, fast_exp, fast_powf_pos, read_hermite_4pt};
 use std::f32::consts::PI;
 
-pub const DELAY_FIR_LEN: usize = 64;
+pub const DELAY_FIR_LEN: usize = 128;
 pub const BBD_SAT_BRANCHES: usize = 6;
 pub const BBD_SAT_CHANNELS: usize = 30; // 6 branches x 5 dilations [0, 1, 2, 4, 8]
 const BBD_RING_LEN: usize = 16;

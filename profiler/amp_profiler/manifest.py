@@ -507,6 +507,16 @@ def build_studio_fx_manifest(
             arr = np.concatenate([p14, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
     elif fx_type == "tape_machine" and "params_13" in base_capture:
         arr = np.asarray(base_capture["params_13"], dtype=np.float32)
+    elif fx_type == "chorus_flanger" and "params_14" in base_capture:
+        arr = np.asarray(base_capture["params_14"], dtype=np.float32)
+    elif fx_type == "chorus_flanger" and "params_11" in base_capture:
+        p11 = np.asarray(base_capture["params_11"], dtype=np.float32)
+        arr = np.concatenate([p11, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
+    elif fx_type == "rotary_speaker" and "params_17" in base_capture:
+        arr = np.asarray(base_capture["params_17"], dtype=np.float32)
+    elif fx_type == "rotary_speaker" and "params_16" in base_capture:
+        p16 = np.asarray(base_capture["params_16"], dtype=np.float32)
+        arr = np.concatenate([p16, np.array([0.0], dtype=np.float32)])
     else:
         arr_key = next(k for k in base_capture if k.startswith("params_"))
         arr = np.asarray(base_capture[arr_key], dtype=np.float32)
@@ -524,6 +534,10 @@ def build_studio_fx_manifest(
         named["sc_tilt_db"] = round(float(arr[14]), 2)
         named["band_split_hz"] = round(float(arr[15]), 1)
         named["band_solo_wet"] = bool(float(arr[16]) >= 0.5)
+    if fx_type == "chorus_flanger" and len(arr) >= 14:
+        named["wet_hpf_hz"] = round(float(arr[11]), 1)
+        named["lfo_tri_mix"] = round(float(arr[12]), 4)
+        named["ensemble_width"] = round(float(arr[13]), 4)
 
     ctrl_list: list[dict[str, Any]] = []
     if controls:
@@ -586,6 +600,14 @@ def build_studio_fx_manifest(
         "base_params": {
             "named": named,
             "array": [round(float(v), 6) for v in arr],
+            **(
+                {
+                    "cab_fir_l": [round(float(v), 7) for v in np.asarray(base_capture["cab_fir_l"], dtype=np.float32)],
+                    "cab_fir_r": [round(float(v), 7) for v in np.asarray(base_capture["cab_fir_r"], dtype=np.float32)],
+                }
+                if ("cab_fir_l" in base_capture and "cab_fir_r" in base_capture)
+                else {}
+            ),
         },
         "controls": ctrl_list,
         "verification": ver_block,

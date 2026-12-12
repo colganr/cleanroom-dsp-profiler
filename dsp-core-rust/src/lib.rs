@@ -56,9 +56,9 @@ use simd_ops::{dot_f32, interpolate_bracketed, DenormalGuard};
 use std::slice;
 
 pub const HEAD_IR_LEN: usize = 1024;
-pub const POST_IR_LEN: usize = 64;
+pub const POST_IR_LEN: usize = 1024;
 
-/// Complete Wiener-Hammerstein Amplifier Head: `H_pre (1024-tap) -> 180-ch Bloom/Sag/KONE -> H_post (64-tap)`.
+/// Complete Wiener-Hammerstein Amplifier Head: `H_pre (1024-tap) -> 180-ch Bloom/Sag/KONE -> H_post (1024-tap)`.
 pub struct WienerHammersteinAmp {
     pub sr: f32,
     pub enabled: bool,
@@ -161,7 +161,7 @@ impl WienerHammersteinAmp {
             post_delta_db_64,
             self.sr,
             1.0,
-            12,
+            64,
             &mut self.active_post_ir,
         );
     }
@@ -850,6 +850,65 @@ pub unsafe extern "C" fn cleanroom_eval_chorus_flanger(
     cleanroom_eval_chorus_flanger_phased(in_l, in_r, n, sr, 0.0, params_11, out_l, out_r)
 }
 
+/// Evaluates `ChorusFlangerEngine` v2 (`params_14`: wet HPF, triangle LFO, panned ensemble) with `init_phase`.
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_14` to `14` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_chorus_flanger_v2_phased(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    init_phase: f32,
+    params_14: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_14.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_14, studio_fx::CHORUS_PARAMS_V2_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::ChorusFlangerEngine::new(sr);
+    eng.params = studio_fx::ChorusFlangerParams::from_slice_14(p);
+    eng.set_lfo_phase(init_phase);
+    for i in 0..n {
+        let (l, r) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
+/// Evaluates `ChorusFlangerEngine` v2 (`params_14`) from default `init_phase = 0.0`.
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_14` to `14` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_chorus_flanger_v2(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_14: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    cleanroom_eval_chorus_flanger_v2_phased(in_l, in_r, n, sr, 0.0, params_14, out_l, out_r)
+}
+
 /// Evaluates `PhaserEngine` across `n` stereo samples (`params_11`) with explicit `init_phase`.
 ///
 /// # Safety
@@ -1334,6 +1393,36 @@ pub unsafe extern "C" fn cleanroom_eval_rotary_speaker(
     out_l: *mut f32,
     out_r: *mut f32,
 ) -> i32 {
+    cleanroom_eval_rotary_speaker_with_cab_fir(
+        in_l,
+        in_r,
+        num_samples,
+        sr,
+        params_16,
+        std::ptr::null(),
+        std::ptr::null(),
+        out_l,
+        out_r,
+    )
+}
+
+/// Evaluates `RotarySpeakerEngine` with optional 64-tap stereo wood-cabinet coloration FIRs (`cab_fir_l`, `cab_fir_r`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `num_samples` `f32` values; `params_16` to `16` `f32`s.
+/// - If non-null, `cab_fir_l` and `cab_fir_r` must each point to `64` (`ROTARY_CAB_FIR_LEN`) `f32` values.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_rotary_speaker_with_cab_fir(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_16: *const f32,
+    cab_fir_l: *const f32,
+    cab_fir_r: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
     if in_l.is_null() || in_r.is_null() || params_16.is_null() || out_l.is_null() || out_r.is_null()
     {
         return -1;
@@ -1346,6 +1435,54 @@ pub unsafe extern "C" fn cleanroom_eval_rotary_speaker(
     let or_ = slice::from_raw_parts_mut(out_r, num_samples);
     let mut eng = rotary_speaker::RotarySpeakerEngine::new(sr);
     eng.params = rotary_speaker::RotarySpeakerParams::from_slice_16(p);
+    if !cab_fir_l.is_null() && !cab_fir_r.is_null() {
+        let fl = slice::from_raw_parts(cab_fir_l, rotary_speaker::ROTARY_CAB_FIR_LEN);
+        let fr = slice::from_raw_parts(cab_fir_r, rotary_speaker::ROTARY_CAB_FIR_LEN);
+        eng.cab_fir_l.copy_from_slice(fl);
+        eng.cab_fir_r.copy_from_slice(fr);
+        eng.cab_fir_enabled = true;
+    }
+    eng.reset();
+    eng.process_block(xl, xr, ol, or_);
+    0
+}
+
+/// Evaluates `RotarySpeakerEngine` v2 (`17` params including `drum_delay_offset` + optional 64-tap stereo `cab_fir`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `num_samples` `f32` values; `params_17` to `17` `f32`s.
+/// - If non-null, `cab_fir_l` and `cab_fir_r` must each point to `64` `f32` values.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_rotary_speaker_v2(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_17: *const f32,
+    cab_fir_l: *const f32,
+    cab_fir_r: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null() || in_r.is_null() || params_17.is_null() || out_l.is_null() || out_r.is_null()
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let p = slice::from_raw_parts(params_17, rotary_speaker::ROTARY_PARAMS_V2_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = rotary_speaker::RotarySpeakerEngine::new(sr);
+    eng.params = rotary_speaker::RotarySpeakerParams::from_slice_17(p);
+    if !cab_fir_l.is_null() && !cab_fir_r.is_null() {
+        let fl = slice::from_raw_parts(cab_fir_l, rotary_speaker::ROTARY_CAB_FIR_LEN);
+        let fr = slice::from_raw_parts(cab_fir_r, rotary_speaker::ROTARY_CAB_FIR_LEN);
+        eng.cab_fir_l.copy_from_slice(fl);
+        eng.cab_fir_r.copy_from_slice(fr);
+        eng.cab_fir_enabled = true;
+    }
     eng.reset();
     eng.process_block(xl, xr, ol, or_);
     0
@@ -2462,6 +2599,7 @@ mod tests {
             horn_level: 1.0,
             drum_level: 1.0,
             output_gain: 1.0,
+            drum_delay_offset: 0.0,
         };
         flat.reset();
         for &freq in &[120.0_f32, 800.0, 4_000.0] {

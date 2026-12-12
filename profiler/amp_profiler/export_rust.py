@@ -173,6 +173,11 @@ def export_studio_fx_rust_weights(
         elif fx_type == "program_dynamics" and "params_17" in cap:
             arr_key = "params_17"
             ctor_hint = "ProgramDynamicsParams::from_slice_17"
+        elif fx_type == "chorus_flanger" and "params_14" in cap:
+            p14 = np.asarray(cap["params_14"], dtype=np.float32)
+            if len(p14) >= 14 and (float(p14[11]) > 15.0 or abs(float(p14[12])) > 1e-4 or abs(float(p14[13])) > 1e-4):
+                arr_key = "params_14"
+                ctor_hint = "ChorusFlangerParams::from_slice_14"
         vec = np.asarray(cap[arr_key], dtype=np.float32)
         const_name = f"{prefix}_{fx_type.upper()}_PARAMS"
         lines.append(f"// Load via `cleanroom_dsp::studio_fx::{ctor_hint}(&{const_name})`")
@@ -260,8 +265,8 @@ _ENGINE_RUST_META: dict[str, tuple[str, str, int, list[tuple[str, str]]]] = {
     ),
     "chorus_flanger": (
         "ChorusFlangerParams",
-        "from_slice_11",
-        11,
+        "from_slice_14",
+        14,
         [
             ("base_delay_samples", "f32"),
             ("depth_samples", "f32"),
@@ -274,6 +279,9 @@ _ENGINE_RUST_META: dict[str, tuple[str, str, int, list[tuple[str, str]]]] = {
             ("dry_gain", "f32"),
             ("wet_gain", "f32"),
             ("voices", "usize"),
+            ("wet_hpf_hz", "f32"),
+            ("lfo_tri_mix", "f32"),
+            ("ensemble_width", "f32"),
         ],
     ),
     "phaser": (
@@ -357,8 +365,8 @@ _ENGINE_RUST_META: dict[str, tuple[str, str, int, list[tuple[str, str]]]] = {
     ),
     "rotary_speaker": (
         "RotarySpeakerParams",
-        "from_slice_16",
-        16,
+        "from_slice_17",
+        17,
         [
             ("preamp_drive", "f32"),
             ("preamp_sat_rail", "f32"),
@@ -376,6 +384,7 @@ _ENGINE_RUST_META: dict[str, tuple[str, str, int, list[tuple[str, str]]]] = {
             ("horn_level", "f32"),
             ("drum_level", "f32"),
             ("output_gain", "f32"),
+            ("drum_delay_offset", "f32"),
         ],
     ),
 }
@@ -426,6 +435,10 @@ def export_interactive_studio_fx_rust_weights(
         base_arr = np.concatenate([base_arr, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
     elif engine == "tape_machine" and len(base_arr) == 12:
         base_arr = np.concatenate([base_arr, np.array([20.0], dtype=np.float32)])
+    elif engine == "chorus_flanger" and len(base_arr) == 11:
+        base_arr = np.concatenate([base_arr, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
+    elif engine == "rotary_speaker" and len(base_arr) == 16:
+        base_arr = np.concatenate([base_arr, np.array([0.0], dtype=np.float32)])
     if len(base_arr) != expected_len:
         raise ValueError(f"Expected {expected_len} base params for {engine}, got {len(base_arr)}")
 
@@ -507,6 +520,32 @@ def export_interactive_studio_fx_rust_weights(
         if is_stereo
         else "        let y = self.inner.process_sample(0.5 * (in_l + in_r));\n        (y, y)"
     )
+    rot_cab_l = manifest["base_params"].get("cab_fir_l") if engine == "rotary_speaker" else None
+    rot_cab_r = manifest["base_params"].get("cab_fir_r") if engine == "rotary_speaker" else None
+    has_rot_cab = rot_cab_l is not None and rot_cab_r is not None
+    if has_rot_cab:
+        cfl_arr = np.zeros(64, dtype=np.float32)
+        cfr_arr = np.zeros(64, dtype=np.float32)
+        rl_in = np.asarray(rot_cab_l, dtype=np.float32)
+        rr_in = np.asarray(rot_cab_r, dtype=np.float32)
+        cfl_arr[: min(len(rl_in), 64)] = rl_in[: min(len(rl_in), 64)]
+        cfr_arr[: min(len(rr_in), 64)] = rr_in[: min(len(rr_in), 64)]
+        lines.extend(
+            [
+                "",
+                f"pub const {prefix}_CAB_FIR_L: [f32; 64] = [{_fmt_f32_row(cfl_arr)}];",
+                f"pub const {prefix}_CAB_FIR_R: [f32; 64] = [{_fmt_f32_row(cfr_arr)}];",
+            ]
+        )
+
+    init_extra: list[str] = []
+    if has_rot_cab:
+        init_extra = [
+            f"        inner.cab_fir_l = {prefix}_CAB_FIR_L;",
+            f"        inner.cab_fir_r = {prefix}_CAB_FIR_R;",
+            "        inner.cab_fir_enabled = true;",
+        ]
+
     lines.extend(
         [
             "",
@@ -519,6 +558,7 @@ def export_interactive_studio_fx_rust_weights(
             "    pub fn new(sr: f32) -> Self {",
             f"        let mut inner = {eng_struct}::new(sr);",
             f"        inner.params = {struct_name}::{ctor_name}(&{prefix}_BASE_PARAMS);",
+            *init_extra,
             "        Self { inner }",
             "    }",
             "",
@@ -557,8 +597,12 @@ def export_interactive_amp_rust_weights(
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     bp = manifest["base_params"]
-    base_pre = np.asarray(bp["base_pre_ir"], dtype=np.float32)
-    base_post = np.asarray(bp["base_post_ir"], dtype=np.float32)
+    raw_pre = np.asarray(bp["base_pre_ir"], dtype=np.float32)
+    base_pre = np.zeros(1024, dtype=np.float32)
+    base_pre[: min(len(raw_pre), 1024)] = raw_pre[: min(len(raw_pre), 1024)]
+    raw_post = np.asarray(bp["base_post_ir"], dtype=np.float32)
+    base_post = np.zeros(1024, dtype=np.float32)
+    base_post[: min(len(raw_post), 1024)] = raw_post[: min(len(raw_post), 1024)]
     brackets = np.asarray(bp["gain_brackets"], dtype=np.float32)
     weights = np.asarray(bp["weights_by_bracket"], dtype=np.float32)
     if weights.ndim == 1:
@@ -972,8 +1016,10 @@ def export_interactive_delay_rust_weights(
     p.parent.mkdir(parents=True, exist_ok=True)
     bp = manifest["base_params"]
     base_sr = float(manifest.get("sample_rate", 48_000))
-    loop_extra = int(bp.get("loop_extra_delay", 0))
-    wet_base_fir = np.asarray(bp["wet_base_fir"], dtype=np.float32)
+    loop_extra = max(0, int(bp.get("loop_extra_delay", 0)))
+    raw_wb = np.asarray(bp["wet_base_fir"], dtype=np.float32)
+    wet_base_fir = np.zeros(128, dtype=np.float32)
+    wet_base_fir[: min(len(raw_wb), 128)] = raw_wb[: min(len(raw_wb), 128)]
     base_delay = float(bp.get("base_delay_samples", 4800.0))
     base_fb = float(bp.get("base_feedback_gain", 0.35))
     base_dry = float(bp.get("base_dry_gain", 1.0))
@@ -1016,7 +1062,9 @@ def export_interactive_delay_rust_weights(
         for tgt in ctrl.get("targets", []):
             field = str(tgt.get("field", ""))
             if field == "loop_fir" and "values_2d" in tgt:
-                arr2 = np.asarray(tgt["values_2d"], dtype=np.float32)
+                raw2 = np.asarray(tgt["values_2d"], dtype=np.float32)
+                arr2 = np.zeros((raw2.shape[0], 128), dtype=np.float32)
+                arr2[:, : min(raw2.shape[1], 128)] = raw2[:, : min(raw2.shape[1], 128)]
                 cname = f"{prefix}_KNOB_{cid_ident}_LOOP_FIRS"
                 tgt["lut_const"] = cname
                 lines.append(f"pub const {cname}: [[f32; DELAY_FIR_LEN]; {arr2.shape[0]}] = [")

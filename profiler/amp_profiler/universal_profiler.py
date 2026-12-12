@@ -61,6 +61,7 @@ from .nonlinear_fit import (
     fit_amp_180_weights,
     fit_pedal_126_weights,
     fit_tube_spine_18,
+    refine_amp_post_cab_ir_1024,
 )
 from .rust_bridge import get_rust_bridge
 from .stimulus import SR_DEFAULT, build_15s_composite_stimulus
@@ -73,7 +74,7 @@ from .studio_fx_profiler import (
     profile_tape_machine,
 )
 from .synth_profiler import profile_synth_patch, verify_synth_capture
-from .time_mod_fx import profile_delay_bbd
+from .time_mod_fx import _settle_delay_slew, profile_delay_bbd
 from .verify import compute_null_metrics
 
 
@@ -284,11 +285,11 @@ def _profile_amp_interactive(
     saved = {c.pid: float(backend.get_param(c.pid)) for c in discovered}
     knots = np.linspace(0.0, 1.0, max(3, sweep_steps))
 
-    # 1. Base operating point linear factorization (H_pre, H_post)
+    # 1. Base operating point linear factorization (H_pre, H_post) — 1024-tap pre & 1024-tap post cab/room
     backend.settle(full=True)
     base_h_tot = capture_bipolar_ir(backend, ir_len=1024, onset=onset, imp_amp=1e-4)
     base_bode = ir_to_bode64(base_h_tot, sr=sr)
-    base_h_post = measure_post_ir_hard_sat(backend, post_len=64, drive_amp=0.35, n_tones=24, sr=sr)
+    base_h_post = measure_post_ir_hard_sat(backend, post_len=1024, drive_amp=0.35, n_tones=32, sr=sr)
     base_h_pre = deconvolve_pre_from_total(base_h_tot, base_h_post, pre_len=1024)
     base_rms_512 = math.sqrt(float(np.mean(base_h_tot[:512].astype(np.float64) ** 2)) + 1e-18)
 
@@ -321,6 +322,19 @@ def _profile_amp_interactive(
         if esr_pc < esr_p0 - 0.5:
             base_h_pre = hp_pre_c
             base_h_post = hp_post_c
+
+    # 1c. 2-Pass Alternating Wiener-Hammerstein 1024-Tap Post-Clipping Speaker/Room Deconvolution.
+    # Moves fine speaker-cabinet comb notches & non-minimum-phase mic/room reflections out of H_pre
+    # and into the 1024-tap H_post (strictly gated by >= 0.35 dB calibration ESR improvement).
+    base_h_pre, base_h_post = refine_amp_post_cab_ir_1024(
+        stim[s_cal],
+        y_cal_probe,
+        base_h_tot=base_h_tot,
+        init_h_pre=base_h_pre,
+        init_h_post=base_h_post,
+        sr=sr,
+        post_len=1024,
+    )
 
     gain_ctrl = next((c for c in discovered if c.role == "gain"), None)
     switch_ctrls = [c for c in discovered if c.role == "pre_switch"][:4]
@@ -488,7 +502,7 @@ def _profile_amp_interactive(
         # Snap nearest bracket to exact `base_gain_norm` (when within 0.12) so the base
         # operating point has zero bracket-interpolation residual!
         b_norm = float(gain_ctrl.default_norm)
-        if 0.08 <= b_norm <= 0.98 and gain_brackets:
+        if 0.0 <= b_norm <= 1.0 and gain_brackets:
             near_i = int(np.argmin([abs(g - b_norm) for g in gain_brackets]))
             if abs(gain_brackets[near_i] - b_norm) <= 0.12:
                 gain_brackets[near_i] = round(b_norm, 4)
@@ -630,7 +644,7 @@ def _profile_amp_interactive(
 
         y_ho_combo = _render_aligned_mono(backend, stim[s_ho], onset)
         h_pre_c = synthesize_min_phase_ir(base_h_pre, pre_delta, sr=sr, out_len=1024, fade_len=64)
-        h_post_c = synthesize_min_phase_ir(base_h_post, post_delta, sr=sr, out_len=64, fade_len=12)
+        h_post_c = synthesize_min_phase_ir(base_h_post, post_delta, sr=sr, out_len=1024, fade_len=64)
         g_c = combo_norms.get(gain_ctrl.control_id, 0.5) if gain_ctrl is not None else 0.5
         w_c = _interp_bracketed(gain_brackets, weights_by_bracket, g_c)
         y_pred_combo = _eval_amp_model_py(
@@ -895,6 +909,39 @@ def _profile_pedal_interactive(
     )
 
 
+def _find_stereo_twin_delay_pids(backend: TargetBackend, c_time: DiscoveredControl) -> list[int]:
+    """Finds stereo twin delay-time controls (e.g. `Delay Time Right` paired with `Delay Time Left`)."""
+    name_lo = c_time.source_name.lower()
+    swaps = [("left", "right"), ("right", "left"), ("time l", "time r"), ("time r", "time l"), ("delay l", "delay r"), ("delay r", "delay l")]
+    cand_names: set[str] = set()
+    for a, b in swaps:
+        if a in name_lo:
+            cand_names.add(name_lo.replace(a, b))
+    if not cand_names:
+        return []
+    twins: list[int] = []
+    for p in backend.list_parameters():
+        if p.pid != c_time.pid and p.name.lower() in cand_names:
+            twins.append(int(p.pid))
+    return twins
+
+
+def _shift_fractional_1d(sig: np.ndarray, delay_samp: float) -> np.ndarray:
+    """Zero-padded linear/fractional causal delay shift of length `len(sig)`."""
+    n = len(sig)
+    out = np.zeros(n, dtype=np.float64)
+    if delay_samp <= 0.0:
+        return sig.astype(np.float64).copy()
+    d_i = int(math.floor(delay_samp))
+    frac = float(delay_samp) - float(d_i)
+    if d_i >= n:
+        return out
+    out[d_i:] += (1.0 - frac) * sig[: n - d_i]
+    if frac > 1e-6 and d_i + 1 < n:
+        out[d_i + 1 :] += frac * sig[: n - d_i - 1]
+    return out
+
+
 def _profile_delay_interactive(
     backend: TargetBackend,
     plugin_name: str,
@@ -904,6 +951,8 @@ def _profile_delay_interactive(
     sweep_steps: int,
 ) -> dict[str, Any]:
     onset = det.onset_samples
+    all_params = backend.list_parameters()
+    saved_all = {p.pid: float(backend.get_param(p.pid)) for p in all_params}
     saved = {c.pid: float(backend.get_param(c.pid)) for c in discovered}
     knots = np.linspace(0.0, 1.0, max(5, sweep_steps))
 
@@ -919,6 +968,8 @@ def _profile_delay_interactive(
         )
         return _profile_studio_fx_interactive(backend, plugin_name, det, fdn_disc, sr, sweep_steps, "fdn_reverb")
 
+    twin_time_pids = _find_stereo_twin_delay_pids(backend, c_time)
+
     r_dly = profile_delay_bbd(
         backend,
         c_time.pid,
@@ -928,41 +979,56 @@ def _profile_delay_interactive(
         onset=onset,
         n_steps=len(knots),
         sr=sr,
+        linked_time_pids=twin_time_pids,
     )
 
-    # Measure Mix dry/wet taper LUT cleanly at the plugin's actual base delay time
-    # (never hardcode c_time=0.20, which on inverted tape-speed knobs can push echoes outside the window!)
+    # Restore all parameters and adaptively flush delay-time smoothers back to exact base delay!
+    for pid_k, val_k in saved_all.items():
+        backend.set_param(pid_k, val_k)
+    _settle_delay_slew(backend, sr, dry_pk=256 + onset)
+
+    # Measure Mix dry/wet taper LUT cleanly at the plugin's actual settled base delay time
+    # using inner-product projection against `wet_base_fir` (immune to bandpass peak smearing!)
     dry_lut: list[float] = []
-    wet_raw: list[float] = []
+    wet_lut: list[float] = []
     pre_pad = 256
-    base_d_est = max(64.0, float(eval_lut_py(list(r_dly["delay_samples"]), c_time.default_norm)))
-    win_tail = max(int(0.65 * sr), int(base_d_est) + int(0.15 * sr))
-    imp = np.zeros(pre_pad + onset + win_tail, dtype=np.float32)
+    zero_fb_norm = float(r_dly.get("zero_fb_norm", 0.0))
+    lead_off = int(r_dly.get("lead_off", 0))
+    wet_base_fir = np.asarray(r_dly["wet_base_fir"], dtype=np.float64)
+    wb_energy = float(np.dot(wet_base_fir, wet_base_fir)) + 1e-12
+
+    # Measure exact settled base delay directly at `saved[c_time.pid]` with zero feedback
+    backend.set_param_norm(c_fb.pid, zero_fb_norm)
+    backend.set_param_norm(c_mix.pid, 1.0)
+    backend.settle(full=True)
+    win_probe = min(int(2.5 * sr), max(int(0.85 * sr), int(eval_lut_py(list(r_dly["delay_samples"]), c_time.default_norm)) + int(0.25 * sr)))
+    imp = np.zeros(pre_pad + onset + win_probe, dtype=np.float32)
     imp[pre_pad] = 0.08
     dry_pk = pre_pad + onset
-
-    backend.set_param(c_time.pid, saved[c_time.pid])
-    backend.set_param_norm(c_fb.pid, 0.0)
-    if c_tone is not None:
-        backend.set_param(c_tone.pid, saved[c_tone.pid])
+    y_base_m1 = backend.render_mono(imp).astype(np.float64) / 0.08
+    pk_base = int(np.argmax(np.abs(y_base_m1[dry_pk + 16 :]))) + 16
+    exact_base_delay = max(1.0, float(pk_base - lead_off))
+    d_base_i = int(round(exact_base_delay))
 
     for u in knots:
         backend.set_param_norm(c_mix.pid, float(u))
         backend.settle(full=True)
-        ym = backend.render_mono(imp).astype(np.float64) / 0.08
-        dry_lut.append(round(max(0.0, float(np.max(np.abs(ym[dry_pk : dry_pk + 32])))), 5))
-        wet_pk = float(np.max(np.abs(ym[dry_pk + 64 :])))
-        wet_raw.append(max(0.0, wet_pk))
+        ym = backend.render_mono(imp[: min(len(imp), dry_pk + d_base_i + len(wet_base_fir) + 256)]).astype(np.float64) / 0.08
+        dry_lut.append(round(max(0.0, float(np.max(np.abs(ym[dry_pk : dry_pk + 16])))), 5))
+        echo_seg = ym[dry_pk + d_base_i : dry_pk + d_base_i + len(wet_base_fir)]
+        if len(echo_seg) == len(wet_base_fir) and wb_energy > 1e-9:
+            w_proj = float(np.dot(echo_seg, wet_base_fir)) / wb_energy
+            wet_lut.append(round(float(np.clip(w_proj, 0.0, 4.0)), 5))
+        else:
+            wet_pk = float(np.max(np.abs(ym[dry_pk + 32 :])))
+            fir_pk = max(float(np.max(np.abs(wet_base_fir))), 1e-4)
+            wet_lut.append(round(float(np.clip(wet_pk / fir_pk, 0.0, 4.0)), 5))
 
-    # Scale wet_lut relative to the base loop FIR peak so `wet_gain * h_loop` matches true echo amplitude
-    loop_firs_ref = np.asarray(r_dly["loop_firs"], dtype=np.float64)
-    fir_pk = max(float(np.max(np.abs(loop_firs_ref[0]))) if len(loop_firs_ref) > 0 else 1.0, 1e-4)
-    wet_lut = [round(float(np.clip(w / fir_pk, 0.0, 4.0)), 5) for w in wet_raw]
+    for pid_k, val_k in saved_all.items():
+        backend.set_param(pid_k, val_k)
+    _settle_delay_slew(backend, sr, dry_pk=256 + onset, max_wait_s=1.2)
 
-    for c in discovered:
-        backend.set_param(c.pid, saved[c.pid])
-    backend.settle(full=True)
-
+    r_dly["base_delay_samples"] = exact_base_delay
     r_dly["base_dry_gain"] = eval_lut_py(dry_lut, c_mix.default_norm)
     r_dly["base_wet_gain"] = eval_lut_py(wet_lut, c_mix.default_norm)
 
@@ -981,13 +1047,13 @@ def _profile_delay_interactive(
             "calibrated": True,
             "targets": [],
         }
-        if c.pid == c_time.pid:
+        if c.pid == c_time.pid or c.pid in twin_time_pids:
             entry["targets"].append(
                 {"field": "delay_samples", "mode": "set", "values": [round(float(v), 2) for v in r_dly["delay_samples"]]}
             )
         elif c.pid == c_fb.pid:
             entry["targets"].append(
-                {"field": "feedback_gain", "mode": "set", "values": [round(float(np.clip(v, 0.0, 0.96)), 5) for v in r_dly["fb_gain"]]}
+                {"field": "feedback_gain", "mode": "set", "values": [round(float(np.clip(v, -0.96, 0.96)), 5) for v in r_dly["fb_gain"]]}
             )
         elif c.pid == c_mix.pid:
             entry["targets"].append({"field": "dry_gain", "mode": "set", "values": dry_lut})
@@ -1003,34 +1069,33 @@ def _profile_delay_interactive(
         if entry["targets"]:
             manifest_controls.append(entry)
 
-    # Strictly held-out verification at base operating point
+    # Strictly held-out verification at base operating point matching `DelayBbdEngine` in `delay_bbd.rs`
     stim_d, slices_d = build_15s_composite_stimulus(sr=sr)
     x_ho_d = stim_d[slice(*slices_d["heldout_test"])][: int(sr * 3.0)]
     backend.settle(full=True)
     y_ho_d = _render_aligned_mono(backend, x_ho_d, onset)
-    base_d_samp = max(1.0, float(eval_lut_py(list(r_dly["delay_samples"]), c_time.default_norm)))
-    base_fb = float(np.clip(eval_lut_py(list(r_dly["fb_gain"]), c_fb.default_norm), 0.0, 0.96))
+    base_d_samp = float(exact_base_delay)
+    base_fb = float(np.clip(eval_lut_py(list(r_dly["fb_gain"]), c_fb.default_norm), -0.96, 0.96))
     base_dry = float(r_dly["base_dry_gain"])
     base_wet = float(r_dly["base_wet_gain"])
     loop_firs = np.asarray(r_dly["loop_firs"], dtype=np.float64)
     fir_idx = int(round(c_tone.default_norm * (len(loop_firs) - 1))) if (c_tone is not None and len(loop_firs) > 1) else 0
     h_loop = loop_firs[min(max(fir_idx, 0), len(loop_firs) - 1)] if len(loop_firs) > 0 else np.array([1.0], dtype=np.float64)
-    # Simulate linear + feedback BBD delay line (`y = dry*x + wet*y_tap`, feedback through `h_loop`)
+
+    # Exact `DelayBbdEngine` echo train: `R1 = conv(x, wet_base_fir)` at `D`, `R_{k+1} = fb * conv(R_k, h_loop)` at `+D + d_extra`
     n_ho_d = len(x_ho_d)
-    d_int = int(round(base_d_samp))
-    d_extra = int(r_dly.get("loop_extra_delay", 0))
-    # Iterative multi-tap convolution for feedback loop (fast, exact to 1e-6 for |fb| <= 0.96)
+    d_extra = float(max(0, int(r_dly.get("loop_extra_delay", 0))))
     y_tap = np.zeros(n_ho_d, dtype=np.float64)
-    tap_sig = np.convolve(x_ho_d.astype(np.float64), h_loop)[:n_ho_d]
-    cur_delay = d_int
+    tap_sig = np.convolve(x_ho_d.astype(np.float64), wet_base_fir)[:n_ho_d]
+    cur_delay = base_d_samp
     cur_g = 1.0
     for _echo in range(24):
-        if cur_delay >= n_ho_d or cur_g < 1e-4:
+        if cur_delay >= n_ho_d - 2 or abs(cur_g) < 1e-4:
             break
-        y_tap[cur_delay:] += cur_g * tap_sig[: n_ho_d - cur_delay]
-        cur_delay += d_int + d_extra
+        y_tap += cur_g * _shift_fractional_1d(tap_sig, cur_delay)
+        cur_delay += base_d_samp + d_extra
         cur_g *= base_fb
-        if cur_g >= 1e-4 and cur_delay < n_ho_d:
+        if abs(cur_g) >= 1e-4 and cur_delay < n_ho_d - 2:
             tap_sig = np.convolve(tap_sig, h_loop)[:n_ho_d]
     y_pred_d = (base_dry * x_ho_d.astype(np.float64) + base_wet * y_tap).astype(np.float32)
     m_dly = compute_null_metrics(y_ho_d, y_pred_d, sr=sr, label=f"{plugin_name} (Delay Held-Out)")

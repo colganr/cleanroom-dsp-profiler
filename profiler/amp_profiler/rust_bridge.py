@@ -182,6 +182,20 @@ class RustDspBridge:
                 self.lib.cleanroom_eval_rotary_speaker.argtypes = stereo_sig
                 self.lib.cleanroom_eval_rotary_speaker.restype = ctypes.c_int
 
+            self._has_rotary_cab_fir = hasattr(self.lib, "cleanroom_eval_rotary_speaker_with_cab_fir")
+            if self._has_rotary_cab_fir:
+                self.lib.cleanroom_eval_rotary_speaker_with_cab_fir.argtypes = [
+                    _FP, _FP, ctypes.c_size_t, ctypes.c_float, _FP, _FP, _FP, _FP, _FP
+                ]
+                self.lib.cleanroom_eval_rotary_speaker_with_cab_fir.restype = ctypes.c_int
+
+            self._has_rotary_v2 = hasattr(self.lib, "cleanroom_eval_rotary_speaker_v2")
+            if self._has_rotary_v2:
+                self.lib.cleanroom_eval_rotary_speaker_v2.argtypes = [
+                    _FP, _FP, ctypes.c_size_t, ctypes.c_float, _FP, _FP, _FP, _FP, _FP
+                ]
+                self.lib.cleanroom_eval_rotary_speaker_v2.restype = ctypes.c_int
+
             self._has_tube_spine = hasattr(self.lib, "cleanroom_eval_tube_spine_preamp")
             if self._has_tube_spine:
                 spine_sig = [_FP, ctypes.c_size_t, ctypes.c_float, _FP, _FP]
@@ -191,11 +205,20 @@ class RustDspBridge:
                 self.lib.cleanroom_eval_tube_spine_power.restype = ctypes.c_int
 
             phased_sig = [_FP, _FP, ctypes.c_size_t, ctypes.c_float, ctypes.c_float, _FP, _FP, _FP]
-            for fn_name in ("cleanroom_eval_chorus_flanger_phased", "cleanroom_eval_phaser_phased"):
+            for fn_name in (
+                "cleanroom_eval_chorus_flanger_phased",
+                "cleanroom_eval_chorus_flanger_v2_phased",
+                "cleanroom_eval_phaser_phased",
+            ):
                 if hasattr(self.lib, fn_name):
                     fn = getattr(self.lib, fn_name)
                     fn.argtypes = phased_sig
                     fn.restype = ctypes.c_int
+
+            self._has_chorus_v2 = hasattr(self.lib, "cleanroom_eval_chorus_flanger_v2_phased")
+            if hasattr(self.lib, "cleanroom_eval_chorus_flanger_v2"):
+                self.lib.cleanroom_eval_chorus_flanger_v2.argtypes = stereo_sig
+                self.lib.cleanroom_eval_chorus_flanger_v2.restype = ctypes.c_int
 
             self.lib.cleanroom_eval_fuzz_rectifier.argtypes = [
                 _FP, ctypes.c_size_t, ctypes.c_float, _FP, _FP,
@@ -555,10 +578,26 @@ class RustDspBridge:
         sr: float = 48_000.0,
         init_phase: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray]:
+        p = np.ascontiguousarray(params_11, dtype=np.float32)
+        if len(p) >= 14:
+            if not getattr(self, "_has_chorus_v2", False):
+                raise AttributeError("Compiled cleanroom_dsp missing cleanroom_eval_chorus_flanger_v2_phased")
+            xl = np.ascontiguousarray(in_l, dtype=np.float32)
+            xr = np.ascontiguousarray(in_r, dtype=np.float32)
+            p14 = np.ascontiguousarray(p[:14], dtype=np.float32)
+            n = min(len(xl), len(xr))
+            ol = np.zeros(n, dtype=np.float32)
+            or_ = np.zeros(n, dtype=np.float32)
+            rc = self.lib.cleanroom_eval_chorus_flanger_v2_phased(
+                xl.ctypes.data_as(_FP), xr.ctypes.data_as(_FP), n, float(sr), float(init_phase),
+                p14.ctypes.data_as(_FP), ol.ctypes.data_as(_FP), or_.ctypes.data_as(_FP),
+            )
+            if rc != 0:
+                raise RuntimeError(f"cleanroom_eval_chorus_flanger_v2_phased failed with code {rc}")
+            return ol, or_
         if abs(float(init_phase)) > 1e-9 and hasattr(self.lib, "cleanroom_eval_chorus_flanger_phased"):
             xl = np.ascontiguousarray(in_l, dtype=np.float32)
             xr = np.ascontiguousarray(in_r, dtype=np.float32)
-            p = np.ascontiguousarray(params_11, dtype=np.float32)
             n = min(len(xl), len(xr))
             ol = np.zeros(n, dtype=np.float32)
             or_ = np.zeros(n, dtype=np.float32)
@@ -569,7 +608,7 @@ class RustDspBridge:
             if rc != 0:
                 raise RuntimeError(f"cleanroom_eval_chorus_flanger_phased failed with code {rc}")
             return ol, or_
-        return self._call_stereo_v21("cleanroom_eval_chorus_flanger", 11, in_l, in_r, params_11, sr)
+        return self._call_stereo_v21("cleanroom_eval_chorus_flanger", 11, in_l, in_r, p, sr)
 
     def eval_phaser(
         self,
@@ -703,11 +742,64 @@ class RustDspBridge:
         return self._call_stereo_v21("cleanroom_eval_tape_machine", 12, in_l, in_r, p[:12], sr)
 
     def eval_rotary_speaker(
-        self, in_l: np.ndarray, in_r: np.ndarray, params_16: np.ndarray, sr: float = 48_000.0
+        self,
+        in_l: np.ndarray,
+        in_r: np.ndarray,
+        params_16: np.ndarray,
+        sr: float = 48_000.0,
+        cab_fir_l: np.ndarray | None = None,
+        cab_fir_r: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         if not getattr(self, "_has_rotary_speaker", False):
             raise AttributeError("Compiled cleanroom_dsp predates v3.1 (missing cleanroom_eval_rotary_speaker).")
         p = np.ascontiguousarray(params_16, dtype=np.float32)
+        if len(p) >= 17 and getattr(self, "_has_rotary_v2", False):
+            xl = np.ascontiguousarray(in_l, dtype=np.float32)
+            xr = np.ascontiguousarray(in_r, dtype=np.float32)
+            fl_ptr = _FP()
+            fr_ptr = _FP()
+            if cab_fir_l is not None and cab_fir_r is not None:
+                fl = np.ascontiguousarray(cab_fir_l[:64], dtype=np.float32)
+                fr = np.ascontiguousarray(cab_fir_r[:64], dtype=np.float32)
+                if len(fl) < 64:
+                    fl = np.pad(fl, (0, 64 - len(fl)))
+                if len(fr) < 64:
+                    fr = np.pad(fr, (0, 64 - len(fr)))
+                fl_ptr = fl.ctypes.data_as(_FP)
+                fr_ptr = fr.ctypes.data_as(_FP)
+            n = min(len(xl), len(xr))
+            ol = np.zeros(n, dtype=np.float32)
+            or_ = np.zeros(n, dtype=np.float32)
+            p17 = np.ascontiguousarray(p[:17], dtype=np.float32)
+            rc = self.lib.cleanroom_eval_rotary_speaker_v2(
+                xl.ctypes.data_as(_FP), xr.ctypes.data_as(_FP), n, float(sr),
+                p17.ctypes.data_as(_FP), fl_ptr, fr_ptr,
+                ol.ctypes.data_as(_FP), or_.ctypes.data_as(_FP),
+            )
+            if rc != 0:
+                raise RuntimeError(f"cleanroom_eval_rotary_speaker_v2 failed with code {rc}")
+            return ol, or_
+        if cab_fir_l is not None and cab_fir_r is not None and getattr(self, "_has_rotary_cab_fir", False):
+            xl = np.ascontiguousarray(in_l, dtype=np.float32)
+            xr = np.ascontiguousarray(in_r, dtype=np.float32)
+            fl = np.ascontiguousarray(cab_fir_l[:64], dtype=np.float32)
+            fr = np.ascontiguousarray(cab_fir_r[:64], dtype=np.float32)
+            if len(fl) < 64:
+                fl = np.pad(fl, (0, 64 - len(fl)))
+            if len(fr) < 64:
+                fr = np.pad(fr, (0, 64 - len(fr)))
+            n = min(len(xl), len(xr))
+            ol = np.zeros(n, dtype=np.float32)
+            or_ = np.zeros(n, dtype=np.float32)
+            p16 = np.ascontiguousarray(p[:16], dtype=np.float32)
+            rc = self.lib.cleanroom_eval_rotary_speaker_with_cab_fir(
+                xl.ctypes.data_as(_FP), xr.ctypes.data_as(_FP), n, float(sr),
+                p16.ctypes.data_as(_FP), fl.ctypes.data_as(_FP), fr.ctypes.data_as(_FP),
+                ol.ctypes.data_as(_FP), or_.ctypes.data_as(_FP),
+            )
+            if rc != 0:
+                raise RuntimeError(f"cleanroom_eval_rotary_speaker_with_cab_fir failed with code {rc}")
+            return ol, or_
         return self._call_stereo_v21("cleanroom_eval_rotary_speaker", 16, in_l, in_r, p[:16], sr)
 
     def eval_fuzz_rectifier(

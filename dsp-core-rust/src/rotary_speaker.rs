@@ -28,10 +28,13 @@
 //! - `[15]` `output_gain` (`0.0 .. 4.0`, default `1.0`)
 
 use crate::simd_ops::{
-    adaa_soft_sat_sample, fast_cos_2pi, fast_exp, fast_tan_svf, read_hermite_4pt, DenormalGuard,
+    adaa_soft_sat_sample, dot_f32, fast_cos_2pi, fast_exp, fast_tan_svf, read_hermite_4pt,
+    DenormalGuard,
 };
 
 pub const ROTARY_PARAMS_LEN: usize = 16;
+pub const ROTARY_PARAMS_V2_LEN: usize = 17;
+pub const ROTARY_CAB_FIR_LEN: usize = 64;
 const ROTARY_BUF_LEN: usize = 256;
 const ROTARY_BUF_MASK: usize = ROTARY_BUF_LEN - 1;
 const ROTARY_CENTER_DELAY: f32 = 64.0;
@@ -54,6 +57,7 @@ pub struct RotarySpeakerParams {
     pub horn_level: f32,
     pub drum_level: f32,
     pub output_gain: f32,
+    pub drum_delay_offset: f32, // [16]: -63.0 .. +64.0 samples relative to ROTARY_CENTER_DELAY (0.0 = time-aligned)
 }
 
 impl Default for RotarySpeakerParams {
@@ -75,6 +79,7 @@ impl Default for RotarySpeakerParams {
             horn_level: 1.0,
             drum_level: 1.0,
             output_gain: 1.0,
+            drum_delay_offset: 0.0,
         }
     }
 }
@@ -101,7 +106,17 @@ impl RotarySpeakerParams {
             horn_level: p[13],
             drum_level: p[14],
             output_gain: p[15],
+            drum_delay_offset: 0.0,
         }
+    }
+
+    pub fn from_slice_17(p: &[f32]) -> Self {
+        if p.len() < ROTARY_PARAMS_V2_LEN {
+            return Self::from_slice_16(p);
+        }
+        let mut out = Self::from_slice_16(p);
+        out.drum_delay_offset = p[16];
+        out
     }
 }
 
@@ -120,6 +135,13 @@ pub struct RotarySpeakerEngine {
     // Rear-facing off-axis 1-pole HF darkening LPF states (Left & Right mics)
     horn_lp_l: f32,
     horn_lp_r: f32,
+    // Optional 64-tap zero-allocation SIMD wood-cabinet & stereo microphone coloration FIR
+    pub cab_fir_enabled: bool,
+    pub cab_fir_l: [f32; ROTARY_CAB_FIR_LEN],
+    pub cab_fir_r: [f32; ROTARY_CAB_FIR_LEN],
+    cab_hist_l: [f32; ROTARY_CAB_FIR_LEN * 2],
+    cab_hist_r: [f32; ROTARY_CAB_FIR_LEN * 2],
+    cab_wp: usize,
     // Free-running rotor phases in [0, 1)
     horn_phase: f32,
     drum_phase: f32,
@@ -135,6 +157,8 @@ pub struct RotarySpeakerEngine {
 
 impl RotarySpeakerEngine {
     pub fn new(sr: f32) -> Self {
+        let mut id_fir = [0.0_f32; ROTARY_CAB_FIR_LEN];
+        id_fir[0] = 1.0;
         let mut eng = Self {
             sr: sr.max(8_000.0),
             params: RotarySpeakerParams::default(),
@@ -146,6 +170,12 @@ impl RotarySpeakerEngine {
             wp: 0,
             horn_lp_l: 0.0,
             horn_lp_r: 0.0,
+            cab_fir_enabled: false,
+            cab_fir_l: id_fir,
+            cab_fir_r: id_fir,
+            cab_hist_l: [0.0; ROTARY_CAB_FIR_LEN * 2],
+            cab_hist_r: [0.0; ROTARY_CAB_FIR_LEN * 2],
+            cab_wp: 0,
             horn_phase: 0.0,
             drum_phase: 0.0,
             phase_initialized: false,
@@ -169,6 +199,9 @@ impl RotarySpeakerEngine {
         self.wp = 0;
         self.horn_lp_l = 0.0;
         self.horn_lp_r = 0.0;
+        self.cab_hist_l = [0.0; ROTARY_CAB_FIR_LEN * 2];
+        self.cab_hist_r = [0.0; ROTARY_CAB_FIR_LEN * 2];
+        self.cab_wp = 0;
         self.horn_phase = wrap_unit_phase(self.params.horn_phase0);
         self.drum_phase = wrap_unit_phase(self.params.drum_phase0);
         self.phase_initialized = true;
@@ -243,7 +276,7 @@ impl RotarySpeakerEngine {
         let h_dop = self.params.horn_doppler_samples.clamp(0.0, 58.0);
         let d_dop = self.params.drum_doppler_samples.clamp(0.0, 58.0);
         let h_center = ROTARY_CENTER_DELAY;
-        let d_center = ROTARY_CENTER_DELAY;
+        let d_center = (ROTARY_CENTER_DELAY + self.params.drum_delay_offset).clamp(1.0, 128.0);
 
         let spread = wrap_unit_phase(self.params.stereo_spread);
         let ph_h_l = self.horn_phase;
@@ -285,19 +318,56 @@ impl RotarySpeakerEngine {
         };
 
         // 5. Directional cabinet baffle AM modulation + phase-coherent LR2 sum (`horn - drum`)
-        let h_am = self.params.horn_am_depth.clamp(0.0, 0.95);
-        let d_am = self.params.drum_am_depth.clamp(0.0, 0.95);
-        let g_hl = (1.0 + h_am * cos_hl).max(0.05);
-        let g_hr = (1.0 + h_am * cos_hr).max(0.05);
-        let g_dl = (1.0 + d_am * cos_dl).max(0.05);
-        let g_dr = (1.0 + d_am * cos_dr).max(0.05);
+        let h_am = self.params.horn_am_depth.clamp(0.0, 2.0);
+        let d_am = self.params.drum_am_depth.clamp(0.0, 2.0);
+        let g_hl = if h_am <= 0.95 {
+            (1.0 + h_am * cos_hl).max(0.05)
+        } else {
+            1.0 + h_am * cos_hl
+        };
+        let g_hr = if h_am <= 0.95 {
+            (1.0 + h_am * cos_hr).max(0.05)
+        } else {
+            1.0 + h_am * cos_hr
+        };
+        let g_dl = if d_am <= 0.95 {
+            (1.0 + d_am * cos_dl).max(0.05)
+        } else {
+            1.0 + d_am * cos_dl
+        };
+        let g_dr = if d_am <= 0.95 {
+            (1.0 + d_am * cos_dr).max(0.05)
+        } else {
+            1.0 + d_am * cos_dr
+        };
 
         let h_lvl = self.params.horn_level.clamp(-4.0, 4.0);
         let d_lvl = self.params.drum_level.clamp(-4.0, 4.0);
         let out_g = self.params.output_gain.clamp(0.0, 8.0);
 
-        let out_l = (horn_eq_l * g_hl * h_lvl - drum_raw_l * g_dl * d_lvl) * out_g;
-        let out_r = (horn_eq_r * g_hr * h_lvl - drum_raw_r * g_dr * d_lvl) * out_g;
+        let raw_l = (horn_eq_l * g_hl * h_lvl - drum_raw_l * g_dl * d_lvl) * out_g;
+        let raw_r = (horn_eq_r * g_hr * h_lvl - drum_raw_r * g_dr * d_lvl) * out_g;
+
+        let (out_l, out_r) = if self.cab_fir_enabled {
+            let cw = (self.cab_wp + ROTARY_CAB_FIR_LEN - 1) & (ROTARY_CAB_FIR_LEN - 1);
+            self.cab_wp = cw;
+            self.cab_hist_l[cw] = raw_l;
+            self.cab_hist_l[cw + ROTARY_CAB_FIR_LEN] = raw_l;
+            self.cab_hist_r[cw] = raw_r;
+            self.cab_hist_r[cw + ROTARY_CAB_FIR_LEN] = raw_r;
+            (
+                dot_f32(
+                    &self.cab_hist_l[cw..cw + ROTARY_CAB_FIR_LEN],
+                    &self.cab_fir_l,
+                ),
+                dot_f32(
+                    &self.cab_hist_r[cw..cw + ROTARY_CAB_FIR_LEN],
+                    &self.cab_fir_r,
+                ),
+            )
+        } else {
+            (raw_l, raw_r)
+        };
 
         // 6. Advance independent Horn & Drum rotor phases
         let h_rate = self.params.horn_rate_hz.clamp(0.0, 20.0);
