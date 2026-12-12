@@ -105,8 +105,7 @@ impl Fft512Plan {
         im: &mut [f32; STEREO_CONV_FFT],
         inverse: bool,
     ) {
-        for i in 0..STEREO_CONV_FFT {
-            let j = self.bitrev[i];
+        for (i, &j) in self.bitrev.iter().enumerate() {
             if i < j {
                 re.swap(i, j);
                 im.swap(i, j);
