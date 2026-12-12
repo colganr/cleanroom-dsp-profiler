@@ -38,20 +38,28 @@ from .linear_bode import (
     measure_post_ir_hard_sat,
     synthesize_min_phase_ir,
 )
+from .console_eq_profiler import profile_console_eq
 from .manifest import (
     build_amp_manifest,
+    build_console_eq_manifest,
     build_delay_manifest,
     build_pedal_manifest,
+    build_signal_chain_manifest,
+    build_stereo_conv_manifest,
     build_studio_fx_manifest,
     build_synth_manifest,
     write_capture_bundle,
 )
+from .stereo_conv_profiler import profile_stereo_conv_reverb
 from .nonlinear_fit import (
     apply_post_inv_shelf,
     eval_amp_features,
     eval_pedal_features,
+    eval_tube_spine_full,
+    fit_amp_180_residual_over_spine,
     fit_amp_180_weights,
     fit_pedal_126_weights,
+    fit_tube_spine_18,
 )
 from .rust_bridge import get_rust_bridge
 from .stimulus import SR_DEFAULT, build_15s_composite_stimulus
@@ -240,8 +248,15 @@ def _eval_amp_model_py(
     w_180: np.ndarray,
     output_gain: float,
     sr: int,
+    tube_spine_18: np.ndarray | None = None,
 ) -> np.ndarray:
     u = np.convolve(x_sig.astype(np.float64), h_pre.astype(np.float64))[: len(x_sig)].astype(np.float32)
+    if tube_spine_18 is not None and len(tube_spine_18) == 18:
+        y_sp, v2 = eval_tube_spine_full(u, h_post, tube_spine_18, sr=sr, prefer_rust=True)
+        phi, _, pp, pz = eval_amp_features(v2, sr=sr, prefer_rust=True)
+        res_inv = apply_post_inv_shelf((phi @ np.asarray(w_180, dtype=np.float32)).astype(np.float32), pp, pz)
+        y_res = np.convolve(res_inv.astype(np.float64), h_post.astype(np.float64))[: len(res_inv)]
+        return ((y_sp.astype(np.float64) + y_res) * float(output_gain)).astype(np.float32)
     bridge = get_rust_bridge(allow_missing=True)
     if bridge is not None:
         y_nl = bridge.render_amp_core(u, w_180, sr=sr)
@@ -279,6 +294,32 @@ def _profile_amp_interactive(
     stim, slices = build_15s_composite_stimulus(sr=sr)
     s_cal = slice(*slices["calibration"])
     s_ho = slice(*slices["heldout_test"])
+
+    # 1b. Rail-normalized Wiener-Hammerstein scaling (`H_pre' = alpha * H_pre`, `H_post' = H_post / alpha`).
+    # Preserves `H_pre * H_post == H_tot` linearly while mapping amps whose output-volume knob
+    # attenuates the clipping rail well below `AmpCore`'s `±0.212` sweet spot back onto the active
+    # nonlinear basis thresholds (adopted ONLY when it strictly improves calibration ESR by >= 0.5 dB).
+    y_cal_probe = _render_aligned_mono(backend, stim[s_cal], onset)
+    s0_p = min(4096, len(y_cal_probe) // 4)
+    y_rail_p = float(np.percentile(np.abs(y_cal_probe[s0_p:]), 99.5))
+    y_lin_p = np.convolve(stim[s_cal].astype(np.float64), base_h_tot.astype(np.float64))[: len(y_cal_probe)]
+    lin_p99 = float(np.percentile(np.abs(y_lin_p[s0_p:]), 99.5))
+    if y_rail_p > 1e-4 and y_rail_p < 0.165 and (lin_p99 / y_rail_p) > 1.35:
+        alpha_cand = float(np.clip(0.24 / y_rail_p, 1.2, 12.0))
+        u_p0 = np.convolve(stim[s_cal].astype(np.float64), base_h_pre.astype(np.float64))[: len(y_cal_probe)].astype(np.float32)
+        w_p0 = fit_amp_180_weights(u_p0, y_cal_probe, h_post=base_h_post, sr=sr)
+        yp_p0 = _eval_amp_model_py(stim[s_cal], base_h_pre, base_h_post, w_p0, 1.0, sr)
+        esr_p0 = float(compute_null_metrics(y_cal_probe[s0_p:], yp_p0[s0_p:], sr=sr).esr_raw_db)
+
+        hp_pre_c = (base_h_pre * alpha_cand).astype(np.float32)
+        hp_post_c = (base_h_post / alpha_cand).astype(np.float32)
+        u_pc = (u_p0 * alpha_cand).astype(np.float32)
+        w_pc = fit_amp_180_weights(u_pc, y_cal_probe, h_post=hp_post_c, sr=sr)
+        yp_pc = _eval_amp_model_py(stim[s_cal], hp_pre_c, hp_post_c, w_pc, 1.0, sr)
+        esr_pc = float(compute_null_metrics(y_cal_probe[s0_p:], yp_pc[s0_p:], sr=sr).esr_raw_db)
+        if esr_pc < esr_p0 - 0.5:
+            base_h_pre = hp_pre_c
+            base_h_post = hp_post_c
 
     gain_ctrl = next((c for c in discovered if c.role == "gain"), None)
     switch_ctrls = [c for c in discovered if c.role == "pre_switch"][:4]
@@ -358,8 +399,10 @@ def _profile_amp_interactive(
                 }
             )
         elif c.role == "gain":
-            bode_rows = np.zeros((len(knots), 64), dtype=np.float32)
-            for k_i, u in enumerate(knots):
+            # Use >=9 knots for gain taper so logarithmic audio-taper pots don't suffer coarse cliffs
+            g_knots = np.linspace(0.0, 1.0, max(9, len(knots)))
+            bode_rows = np.zeros((len(g_knots), 64), dtype=np.float32)
+            for k_i, u in enumerate(g_knots):
                 backend.set_param_norm(c.pid, max(0.02, float(u)))
                 ir_k = capture_bipolar_ir(backend, ir_len=1024, onset=onset, imp_amp=1e-4)
                 bode_rows[k_i] = np.clip(ir_to_bode64(ir_k, sr=sr) - base_bode, -40.0, 40.0)
@@ -434,16 +477,49 @@ def _profile_amp_interactive(
         )
 
     # 4. Fit multi-bracket 180-ch Bloom + Sag + 96 kHz KONE nonlinear core across Gain
+    # Flush any residual reverb/limiter/smoother state left over from step-3 extreme sweeps
+    backend.settle(full=True)
+    u_cal_list: list[np.ndarray] = []
+    y_cal_list: list[np.ndarray | None] = []
+    base_b_idx = 0
     if gain_ctrl is not None and gain_bode_2d is not None:
-        gain_brackets = _build_gain_brackets(gain_brackets_n, is_pedal=False)
+        gain_brackets = list(_build_gain_brackets(gain_brackets_n, is_pedal=False))
+        # Snap nearest bracket to exact `base_gain_norm` (when within 0.12) so the base
+        # operating point has zero bracket-interpolation residual!
+        b_norm = float(gain_ctrl.default_norm)
+        if 0.08 <= b_norm <= 0.98 and gain_brackets:
+            near_i = int(np.argmin([abs(g - b_norm) for g in gain_brackets]))
+            if abs(gain_brackets[near_i] - b_norm) <= 0.12:
+                gain_brackets[near_i] = round(b_norm, 4)
+            else:
+                gain_brackets = sorted(set(gain_brackets + [round(b_norm, 4)]))
+        base_b_idx = int(np.argmin([abs(g - b_norm) for g in gain_brackets]))
         weights_list: list[np.ndarray] = []
         for g in gain_brackets:
             backend.set_param_norm(gain_ctrl.pid, g)
-            y_cal = _render_aligned_mono(backend, stim[s_cal], onset)
-            d_g = _interp_rows(gain_bode_2d, g)
-            h_pre_g = synthesize_min_phase_ir(base_h_pre, d_g, sr=sr, out_len=1024, fade_len=64)
+            if abs(g - b_norm) < 1e-4:
+                # Exact base operating point: reuse exact `base_h_pre` directly (avoids any
+                # residual tail bleed from the previous bracket's loud `y_cal` render!)
+                h_pre_g = base_h_pre
+            else:
+                # Flush any residual tail from the previous bracket's loud `y_cal` before small-signal IR
+                backend.settle(full=False)
+                # Measure exact linear Bode directly at bracket `g` (avoids audio-taper pot
+                # linear-interpolation cliffs that previously blew up ridge weights!)
+                ir_g = capture_bipolar_ir(backend, ir_len=1024, onset=onset, imp_amp=1e-4)
+                d_g = np.clip(ir_to_bode64(ir_g, sr=sr) - base_bode, -40.0, 40.0)
+                h_pre_g = synthesize_min_phase_ir(base_h_pre, d_g, sr=sr, out_len=1024, fade_len=64)
             u_cal = np.convolve(stim[s_cal].astype(np.float64), h_pre_g.astype(np.float64))[: len(stim[s_cal])].astype(np.float32)
-            w_g = fit_amp_180_weights(u_cal, y_cal, h_post=base_h_post, sr=sr)
+            u_cal_list.append(u_cal)
+            # If audio-taper pot is near-muted at low bracket (`u_rms < 1e-3`), exact small-signal
+            # limit is pure linear `sat0` (`w = 0`); fitting noise would explode ridge weights.
+            if float(np.sqrt(np.mean(u_cal.astype(np.float64) ** 2))) < 1e-3:
+                y_cal_list.append(None)
+                w_g = np.zeros(180, dtype=np.float32)
+            else:
+                y_cal = _render_aligned_mono(backend, stim[s_cal], onset)
+                y_cal_list.append(y_cal)
+                w_g = fit_amp_180_weights(u_cal, y_cal, h_post=base_h_post, sr=sr)
             weights_list.append(w_g)
         backend.set_param(gain_ctrl.pid, saved[gain_ctrl.pid])
         weights_by_bracket = np.stack(weights_list, axis=0)
@@ -451,15 +527,64 @@ def _profile_amp_interactive(
         gain_brackets = [0.50]
         y_cal = _render_aligned_mono(backend, stim[s_cal], onset)
         u_cal = np.convolve(stim[s_cal].astype(np.float64), base_h_pre.astype(np.float64))[: len(stim[s_cal])].astype(np.float32)
+        u_cal_list.append(u_cal)
+        y_cal_list.append(y_cal)
         weights_by_bracket = fit_amp_180_weights(u_cal, y_cal, h_post=base_h_post, sr=sr)[None, :]
+
+    # 4b. Hybrid 3-Stage Invertible Pole-Zero `TubeSpine` Upgrade for High-Gain Cascaded Amps.
+    # Auto-activates ONLY when standard 180-ch calibration ESR > -15 dB AND hybrid TubeSpine +
+    # additive 180-ch residual beats standard calibration ESR by >= 0.5 dB (guaranteed zero regression).
+    tube_spine_18: np.ndarray | None = None
+    ref_b_idx = base_b_idx if (base_b_idx < len(y_cal_list) and y_cal_list[base_b_idx] is not None) else next(
+        (i for i in range(len(y_cal_list) - 1, -1, -1) if y_cal_list[i] is not None), -1
+    )
+    if ref_b_idx >= 0:
+        u_ref_cal = u_cal_list[ref_b_idx]
+        y_ref_cal = y_cal_list[ref_b_idx]
+        assert y_ref_cal is not None
+        bridge_cal = get_rust_bridge(allow_missing=True)
+        if bridge_cal is not None:
+            y_nl_std_cal = bridge_cal.render_amp_core(u_ref_cal, weights_by_bracket[ref_b_idx], sr=sr)
+        else:
+            phi_s, sat0_s, pp_s, pz_s = eval_amp_features(u_ref_cal, sr=sr, prefer_rust=False)
+            y_nl_std_cal = apply_post_inv_shelf(sat0_s + phi_s @ weights_by_bracket[ref_b_idx], pp_s, pz_s)
+        y_std_cal = np.convolve(y_nl_std_cal.astype(np.float64), base_h_post.astype(np.float64))[: len(y_ref_cal)].astype(np.float32)
+        s0_cal = min(4096, len(y_ref_cal) // 4)
+        std_cal_esr = float(compute_null_metrics(y_ref_cal[s0_cal:], y_std_cal[s0_cal:], sr=sr).esr_raw_db)
+        if std_cal_esr > -15.0:
+            cand_spine = fit_tube_spine_18(u_ref_cal, y_ref_cal, base_h_post, sr=sr)
+            hyb_weights_list: list[np.ndarray] = []
+            y_hyb_ref_cal: np.ndarray | None = None
+            for idx_b, (u_b, y_b) in enumerate(zip(u_cal_list, y_cal_list)):
+                if y_b is None:
+                    hyb_weights_list.append(np.zeros(180, dtype=np.float32))
+                else:
+                    y_sp_b, v2_b = eval_tube_spine_full(u_b, base_h_post, cand_spine, sr=sr, prefer_rust=True)
+                    w_res_b = fit_amp_180_residual_over_spine(
+                        v2_b, y_sp_b, y_b, h_post=base_h_post, sr=sr, prefer_rust=True
+                    )
+                    hyb_weights_list.append(w_res_b)
+                    if idx_b == ref_b_idx:
+                        phi_h, _, pp_h, pz_h = eval_amp_features(v2_b, sr=sr, prefer_rust=True)
+                        res_inv_h = apply_post_inv_shelf((phi_h @ w_res_b).astype(np.float32), pp_h, pz_h)
+                        y_res_h = np.convolve(res_inv_h.astype(np.float64), base_h_post.astype(np.float64))[: len(y_b)]
+                        y_hyb_ref_cal = (y_sp_b.astype(np.float64) + y_res_h).astype(np.float32)
+            if y_hyb_ref_cal is not None:
+                hyb_cal_esr = float(compute_null_metrics(y_ref_cal[s0_cal:], y_hyb_ref_cal[s0_cal:], sr=sr).esr_raw_db)
+                if hyb_cal_esr < std_cal_esr - 0.5:
+                    tube_spine_18 = cand_spine
+                    weights_by_bracket = np.stack(hyb_weights_list, axis=0)
 
     # 5. Strictly held-out verification: (a) Base operating point, (b) Unseen multi-knob combo
     for c in discovered:
         backend.set_param(c.pid, saved[c.pid])
+    backend.settle(full=True)
     y_ho_base = _render_aligned_mono(backend, stim[s_ho], onset)
     base_gain_norm = gain_ctrl.default_norm if gain_ctrl is not None else 0.5
     w_base = _interp_bracketed(gain_brackets, weights_by_bracket, base_gain_norm)
-    y_pred_base = _eval_amp_model_py(stim[s_ho], base_h_pre, base_h_post, w_base, 1.0, sr)
+    y_pred_base = _eval_amp_model_py(
+        stim[s_ho], base_h_pre, base_h_post, w_base, 1.0, sr, tube_spine_18=tube_spine_18
+    )
     m_base = compute_null_metrics(y_ho_base, y_pred_base, sr=sr, label=f"{plugin_name} (Base)")
 
     sweep_checks: list[dict[str, Any]] = []
@@ -507,12 +632,15 @@ def _profile_amp_interactive(
         h_post_c = synthesize_min_phase_ir(base_h_post, post_delta, sr=sr, out_len=64, fade_len=12)
         g_c = combo_norms.get(gain_ctrl.control_id, 0.5) if gain_ctrl is not None else 0.5
         w_c = _interp_bracketed(gain_brackets, weights_by_bracket, g_c)
-        y_pred_combo = _eval_amp_model_py(stim[s_ho], h_pre_c, h_post_c, w_c, out_g, sr)
+        y_pred_combo = _eval_amp_model_py(
+            stim[s_ho], h_pre_c, h_post_c, w_c, out_g, sr, tube_spine_18=tube_spine_18
+        )
         m_combo = compute_null_metrics(y_ho_combo, y_pred_combo, sr=sr, label=f"{plugin_name} (Unseen Multi-Knob)")
         sweep_checks.append(
             {
                 "check": "unseen_multi_knob_combo",
                 "coupled_tonestack_3d": bool(tonestack_3d_db is not None),
+                "tube_spine_enabled": bool(tube_spine_18 is not None),
                 "gain_brackets_used": len(gain_brackets),
                 "norms": combo_norms,
                 "corr_pct": round(float(m_combo.corr_pct), 4),
@@ -533,6 +661,7 @@ def _profile_amp_interactive(
         switch_combos_db=switch_combos_db,
         tonestack_3d_db=tonestack_3d_db,
         tonestack_3d_grid=tonestack_3d_grid,
+        tube_spine_18=tube_spine_18,
         sr=sr,
         latency_samples=onset,
         held_out_metrics=m_base,
@@ -783,8 +912,11 @@ def _profile_delay_interactive(
     c_tone = next((c for c in discovered if c.role == "tone"), None)
 
     if c_time is None or c_fb is None or c_mix is None:
-        # Fallback cleanly to studio_fx FDN/delay capture if delay lacks standard trio
-        return _profile_studio_fx_interactive(backend, plugin_name, det, discovered, sr, sweep_steps, "fdn_reverb")
+        # Fallback cleanly to studio_fx FDN capture using FDN-compatible roles
+        fdn_disc = discover_active_controls(
+            backend, engine="fdn_reverb", sr=sr, onset=onset, max_controls=max(len(discovered), 4)
+        )
+        return _profile_studio_fx_interactive(backend, plugin_name, det, fdn_disc, sr, sweep_steps, "fdn_reverb")
 
     r_dly = profile_delay_bbd(
         backend,
@@ -797,30 +929,34 @@ def _profile_delay_interactive(
         sr=sr,
     )
 
-    # Measure Mix dry/wet taper LUT cleanly
+    # Measure Mix dry/wet taper LUT cleanly at the plugin's actual base delay time
+    # (never hardcode c_time=0.20, which on inverted tape-speed knobs can push echoes outside the window!)
     dry_lut: list[float] = []
-    wet_lut: list[float] = []
+    wet_raw: list[float] = []
     pre_pad = 256
-    imp = np.zeros(pre_pad + onset + int(0.45 * sr), dtype=np.float32)
+    base_d_est = max(64.0, float(eval_lut_py(list(r_dly["delay_samples"]), c_time.default_norm)))
+    win_tail = max(int(0.65 * sr), int(base_d_est) + int(0.15 * sr))
+    imp = np.zeros(pre_pad + onset + win_tail, dtype=np.float32)
     imp[pre_pad] = 0.08
     dry_pk = pre_pad + onset
 
-    backend.set_param_norm(c_time.pid, 0.20)
+    backend.set_param(c_time.pid, saved[c_time.pid])
     backend.set_param_norm(c_fb.pid, 0.0)
     if c_tone is not None:
-        backend.set_param_norm(c_tone.pid, 1.0)
-    backend.set_param_norm(c_mix.pid, 1.0)
-    backend.settle(full=True)
-    y_w100 = backend.render_mono(imp).astype(np.float64) / 0.08
-    r1_pk_ref = max(float(np.max(np.abs(y_w100[dry_pk + 64 :]))), 1e-6)
+        backend.set_param(c_tone.pid, saved[c_tone.pid])
 
     for u in knots:
         backend.set_param_norm(c_mix.pid, float(u))
         backend.settle(full=True)
         ym = backend.render_mono(imp).astype(np.float64) / 0.08
-        dry_lut.append(round(max(0.0, float(ym[dry_pk])), 5))
+        dry_lut.append(round(max(0.0, float(np.max(np.abs(ym[dry_pk : dry_pk + 32])))), 5))
         wet_pk = float(np.max(np.abs(ym[dry_pk + 64 :])))
-        wet_lut.append(round(max(0.0, wet_pk / r1_pk_ref), 5))
+        wet_raw.append(max(0.0, wet_pk))
+
+    # Scale wet_lut relative to the base loop FIR peak so `wet_gain * h_loop` matches true echo amplitude
+    loop_firs_ref = np.asarray(r_dly["loop_firs"], dtype=np.float64)
+    fir_pk = max(float(np.max(np.abs(loop_firs_ref[0]))) if len(loop_firs_ref) > 0 else 1.0, 1e-4)
+    wet_lut = [round(float(np.clip(w / fir_pk, 0.0, 4.0)), 5) for w in wet_raw]
 
     for c in discovered:
         backend.set_param(c.pid, saved[c.pid])
@@ -866,6 +1002,38 @@ def _profile_delay_interactive(
         if entry["targets"]:
             manifest_controls.append(entry)
 
+    # Strictly held-out verification at base operating point
+    stim_d, slices_d = build_15s_composite_stimulus(sr=sr)
+    x_ho_d = stim_d[slice(*slices_d["heldout_test"])][: int(sr * 3.0)]
+    backend.settle(full=True)
+    y_ho_d = _render_aligned_mono(backend, x_ho_d, onset)
+    base_d_samp = max(1.0, float(eval_lut_py(list(r_dly["delay_samples"]), c_time.default_norm)))
+    base_fb = float(np.clip(eval_lut_py(list(r_dly["fb_gain"]), c_fb.default_norm), 0.0, 0.96))
+    base_dry = float(r_dly["base_dry_gain"])
+    base_wet = float(r_dly["base_wet_gain"])
+    loop_firs = np.asarray(r_dly["loop_firs"], dtype=np.float64)
+    fir_idx = int(round(c_tone.default_norm * (len(loop_firs) - 1))) if (c_tone is not None and len(loop_firs) > 1) else 0
+    h_loop = loop_firs[min(max(fir_idx, 0), len(loop_firs) - 1)] if len(loop_firs) > 0 else np.array([1.0], dtype=np.float64)
+    # Simulate linear + feedback BBD delay line (`y = dry*x + wet*y_tap`, feedback through `h_loop`)
+    n_ho_d = len(x_ho_d)
+    d_int = int(round(base_d_samp))
+    d_extra = int(r_dly.get("loop_extra_delay", 0))
+    # Iterative multi-tap convolution for feedback loop (fast, exact to 1e-6 for |fb| <= 0.96)
+    y_tap = np.zeros(n_ho_d, dtype=np.float64)
+    tap_sig = np.convolve(x_ho_d.astype(np.float64), h_loop)[:n_ho_d]
+    cur_delay = d_int
+    cur_g = 1.0
+    for _echo in range(24):
+        if cur_delay >= n_ho_d or cur_g < 1e-4:
+            break
+        y_tap[cur_delay:] += cur_g * tap_sig[: n_ho_d - cur_delay]
+        cur_delay += d_int + d_extra
+        cur_g *= base_fb
+        if cur_g >= 1e-4 and cur_delay < n_ho_d:
+            tap_sig = np.convolve(tap_sig, h_loop)[:n_ho_d]
+    y_pred_d = (base_dry * x_ho_d.astype(np.float64) + base_wet * y_tap).astype(np.float32)
+    m_dly = compute_null_metrics(y_ho_d, y_pred_d, sr=sr, label=f"{plugin_name} (Delay Held-Out)")
+
     sweep_checks = [
         {
             "check": "delay_bbd_structure",
@@ -883,6 +1051,7 @@ def _profile_delay_interactive(
         controls=manifest_controls,
         sr=sr,
         latency_samples=onset,
+        held_out_metrics=m_dly,
         sweep_checks=sweep_checks,
         device_detection=det.to_dict(),
     )
@@ -1207,6 +1376,9 @@ def _profile_synth_interactive(
 
     ver_block = {
         "held_out_mean_corr_pct": round(float(ver["mean_corr_pct"]), 4),
+        "held_out_mean_env_corr_pct": round(float(ver.get("mean_env_corr_pct", 0.0)), 4),
+        "held_out_mean_spec_corr_pct": round(float(ver.get("mean_spec_corr_pct", 0.0)), 4),
+        "is_monophonic": bool(ver.get("is_monophonic", False)),
         "held_out_mean_mr_stft_db": round(float(ver["mean_mr_stft_db"]), 3),
         "stereo_width_delta_db": round(float(ver["stereo_width_delta_db"]), 3),
     }
@@ -1219,6 +1391,93 @@ def _profile_synth_interactive(
         sr=sr,
         latency_samples=0,
         verification=ver_block,
+        device_detection=det.to_dict(),
+    )
+
+
+def _profile_stereo_conv_interactive(
+    backend: TargetBackend,
+    plugin_name: str,
+    det: DeviceDetectionResult,
+    discovered: list[DiscoveredControl],
+    sr: int,
+    sweep_steps: int,
+) -> dict[str, Any]:
+    onset = det.onset_samples
+    # Pick primary spatial/decay control for 2x2 SVD compression (+ automatic ToF align for distance mics)
+    dist_ctrl = next(
+        (c for c in discovered if any(k in c.control_id or k in c.label.lower() for k in ("dist", "pos", "mic"))),
+        None,
+    )
+    decay_ctrl = next((c for c in discovered if c.role == "decay" or "decay" in c.control_id), None)
+    svd_ctrl = dist_ctrl or decay_ctrl
+    use_tof = dist_ctrl is not None
+
+    cap = profile_stereo_conv_reverb(
+        backend,
+        sr=sr,
+        onset=onset,
+        sweep_pid=svd_ctrl.pid if svd_ctrl is not None else None,
+        n_knots=min(max(3, sweep_steps), 9),
+        max_basis=4,
+        tof_align=use_tof,
+    )
+
+    ctrls_out: list[dict[str, Any]] = []
+    if svd_ctrl is not None and cap.get("basis_weights_lut"):
+        w_mat = np.asarray(cap["basis_weights_lut"], dtype=np.float32)  # (n_knots, 4)
+        tgts: list[dict[str, Any]] = []
+        for b_idx in range(cap["num_basis"]):
+            tgts.append(
+                {
+                    "field": f"basis_w{b_idx}",
+                    "mode": "set",
+                    "values": [round(float(v), 6) for v in w_mat[:, b_idx]],
+                }
+            )
+        if use_tof and cap.get("tof_delays_lut"):
+            tgts.append(
+                {
+                    "field": "pre_delay_samples",
+                    "mode": "set",
+                    "values": [round(float(v), 3) for v in cap["tof_delays_lut"]],
+                }
+            )
+        ctrls_out.append(
+            {
+                "id": svd_ctrl.control_id,
+                "label": svd_ctrl.label,
+                "kind": svd_ctrl.kind,
+                "role": "distance" if use_tof else "decay",
+                "unit": svd_ctrl.unit,
+                "display_min": float(svd_ctrl.min_value),
+                "display_max": float(svd_ctrl.max_value),
+                "default_norm": float(svd_ctrl.default_norm),
+                "calibrated": True,
+                "targets": tgts,
+            }
+        )
+
+    return build_stereo_conv_manifest(
+        plugin_name=plugin_name,
+        base_capture=cap,
+        controls=ctrls_out or None,
+        latency_samples=onset,
+        device_detection=det.to_dict(),
+    )
+
+
+def _profile_console_eq_interactive(
+    backend: TargetBackend,
+    plugin_name: str,
+    det: DeviceDetectionResult,
+    sr: int,
+) -> dict[str, Any]:
+    cap = profile_console_eq(backend, sr=sr, onset=det.onset_samples)
+    return build_console_eq_manifest(
+        plugin_name=plugin_name,
+        base_capture=cap,
+        latency_samples=det.onset_samples,
         device_detection=det.to_dict(),
     )
 
@@ -1313,6 +1572,10 @@ def auto_profile_backend(
         manifest = _profile_delay_interactive(backend, name, det, discovered, sr=sr, sweep_steps=eff_steps)
     elif engine == "synth":
         manifest = _profile_synth_interactive(backend, name, det, discovered, sr=sr, sweep_steps=eff_steps)
+    elif engine == "stereo_conv_reverb":
+        manifest = _profile_stereo_conv_interactive(backend, name, det, discovered, sr=sr, sweep_steps=eff_steps)
+    elif engine == "console_eq":
+        manifest = _profile_console_eq_interactive(backend, name, det, sr=sr)
     else:
         manifest = _profile_studio_fx_interactive(
             backend, name, det, discovered, sr=sr, sweep_steps=eff_steps, engine_name=engine

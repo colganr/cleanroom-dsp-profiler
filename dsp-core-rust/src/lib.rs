@@ -31,6 +31,7 @@ pub mod cab_grid;
 pub mod cepstral_fir;
 #[cfg(feature = "clap-host")]
 pub mod clap_host;
+pub mod console_eq;
 pub mod delay_bbd;
 pub mod envelope_filter;
 pub mod harmonic_trem;
@@ -39,11 +40,13 @@ pub mod pedal_core;
 pub mod reservoir;
 pub mod simd_ops;
 pub mod spring_reverb;
+pub mod stereo_conv_reverb;
 pub mod studio_fx;
 pub mod synth_core;
 
 use amp_core::{
-    eval_amp_core_sample, eval_amp_features_sample, AmpCoreConfig, AmpCoreState, AMP_CHANNELS,
+    eval_amp_core_sample, eval_amp_features_sample, AmpCoreConfig, AmpCoreState, TubeSpineParams,
+    TubeSpineState, AMP_CHANNELS,
 };
 use cab_grid::ScalableCabEngine;
 use cepstral_fir::{log_freqs_64, synthesize_min_phase_ir, NUM_FREQS};
@@ -66,8 +69,12 @@ pub struct WienerHammersteinAmp {
     pre_hist: [f32; HEAD_IR_LEN * 2],
     pre_wp: usize,
     post_hist: [f32; POST_IR_LEN * 2],
+    post_res_hist: [f32; POST_IR_LEN * 2],
     post_wp: usize,
     pub core: AmpCoreState,
+    pub tube_spine_enabled: bool,
+    pub tube_spine_params: TubeSpineParams,
+    pub tube_spine: TubeSpineState,
 }
 
 impl Default for WienerHammersteinAmp {
@@ -93,8 +100,12 @@ impl WienerHammersteinAmp {
             pre_hist: [0.0; HEAD_IR_LEN * 2],
             pre_wp: 0,
             post_hist: [0.0; POST_IR_LEN * 2],
+            post_res_hist: [0.0; POST_IR_LEN * 2],
             post_wp: 0,
             core: AmpCoreState::default(),
+            tube_spine_enabled: false,
+            tube_spine_params: TubeSpineParams::default(),
+            tube_spine: TubeSpineState::default(),
         }
     }
 
@@ -102,8 +113,10 @@ impl WienerHammersteinAmp {
         self.pre_hist = [0.0; HEAD_IR_LEN * 2];
         self.pre_wp = 0;
         self.post_hist = [0.0; POST_IR_LEN * 2];
+        self.post_res_hist = [0.0; POST_IR_LEN * 2];
         self.post_wp = 0;
         self.core.reset();
+        self.tube_spine.reset();
     }
 
     /// Interpolates 180-channel nonlinear weights smoothly across arbitrary gain brackets (`zero-alloc`).
@@ -165,7 +178,37 @@ impl WienerHammersteinAmp {
         self.pre_hist[pw + HEAD_IR_LEN] = x_in;
         let u_pre = dot_f32(&self.pre_hist[pw..pw + HEAD_IR_LEN], &self.active_pre_ir);
 
-        // 2. Universal 180-channel Bloom + Sag + 96 kHz KONE nonlinear core
+        // 2. Optional hybrid 3-stage TubeSpine (cascaded V1->V2->Power-Stage PZ + additive 180-ch KONE residual)
+        if self.tube_spine_enabled {
+            let v2 = self
+                .tube_spine
+                .process_preamp(u_pre, self.sr, &self.tube_spine_params);
+            let qw = (self.post_wp + POST_IR_LEN - 1) & (POST_IR_LEN - 1);
+            self.post_wp = qw;
+            self.post_hist[qw] = v2;
+            self.post_hist[qw + POST_IR_LEN] = v2;
+            let y_pi = dot_f32(&self.post_hist[qw..qw + POST_IR_LEN], &self.active_post_ir);
+            let y_spine =
+                self.tube_spine
+                    .process_power_stage(y_pi, self.sr, &self.tube_spine_params);
+
+            let mut phi = [0.0_f32; AMP_CHANNELS];
+            let (_sat0, p_pole, p_zero) =
+                eval_amp_features_sample(v2, self.sr, &self.cfg, &mut self.core, &mut phi);
+            let res_sum = dot_f32(&phi, &self.active_weights);
+            let res_inv = res_sum - p_zero * self.core.sat_prev + p_pole * self.core.v_post_prev;
+            self.core.sat_prev = res_sum;
+            self.core.v_post_prev = res_inv;
+            self.post_res_hist[qw] = res_inv;
+            self.post_res_hist[qw + POST_IR_LEN] = res_inv;
+            let y_res = dot_f32(
+                &self.post_res_hist[qw..qw + POST_IR_LEN],
+                &self.active_post_ir,
+            );
+            return (y_spine + y_res) * self.output_gain;
+        }
+
+        // 2b. Standard Universal 180-channel Bloom + Sag + 96 kHz KONE nonlinear core
         let y_nl = eval_amp_core_sample(
             u_pre,
             self.sr,
@@ -1134,6 +1177,202 @@ pub unsafe extern "C" fn cleanroom_eval_fdn_reverb_v3(
     0
 }
 
+/// Evaluates `ModulatedFdnReverbEngine` v4 (`15`-float params including `stereo_width`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `num_samples` `f32` values; `params_15` to `15` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_fdn_reverb_v4(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_15: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null() || in_r.is_null() || params_15.is_null() || out_l.is_null() || out_r.is_null()
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let p = slice::from_raw_parts(params_15, studio_fx::FDN_PARAMS_V4_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = studio_fx::ModulatedFdnReverbEngine::new(sr);
+    eng.params = studio_fx::FdnReverbParams::from_slice_15(p);
+    for i in 0..num_samples {
+        let (yl, yr) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = yl;
+        or_[i] = yr;
+    }
+    0
+}
+
+/// Evaluates `ProgramDynamicsEngine` v2 (`17`-float params including `sc_tilt_db`, `band_split_hz`, `band_solo_wet`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `num_samples` `f32` values; `params_17` to `17` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_program_dynamics_v2(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_17: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null() || in_r.is_null() || params_17.is_null() || out_l.is_null() || out_r.is_null()
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let p = slice::from_raw_parts(params_17, studio_fx::PROG_DYN_PARAMS_V2_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = studio_fx::ProgramDynamicsEngine::new(sr);
+    eng.params = studio_fx::ProgramDynamicsParams::from_slice_17(p);
+    for i in 0..num_samples {
+        let (yl, yr) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = yl;
+        or_[i] = yr;
+    }
+    0
+}
+
+/// Evaluates `StereoConvReverbEngine` (`2x2` true-stereo low-rank SVD partitioned convolution + ToF delay).
+/// `flat_basis` has shape `[num_basis * 4 * ir_len]` ordered `(LL, LR, RL, RR)` per basis.
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `num_samples` `f32` values;
+///   `flat_basis` to `num_basis * 4 * ir_len` `f32`s; `params_10` to `10` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_stereo_conv_reverb(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    flat_basis: *const f32,
+    num_basis: usize,
+    ir_len: usize,
+    params_10: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || flat_basis.is_null()
+        || params_10.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || num_basis == 0
+        || ir_len == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let nb = num_basis.clamp(1, stereo_conv_reverb::STEREO_CONV_MAX_BASIS);
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let fb = slice::from_raw_parts(flat_basis, nb * 4 * ir_len);
+    let p = slice::from_raw_parts(params_10, stereo_conv_reverb::STEREO_CONV_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = stereo_conv_reverb::StereoConvReverbEngine::from_flat_basis(sr, fb, nb, ir_len);
+    eng.params = stereo_conv_reverb::StereoConvParams::from_slice_10(p);
+    eng.process_block(xl, xr, ol, or_);
+    0
+}
+
+/// Evaluates `ConsoleEqEngine` (`26`-float stereo 6-band RBJ biquad EQ + optional ADAA transformer sat).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `num_samples` `f32` values; `params_26` to `26` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_console_eq(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_26: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null() || in_r.is_null() || params_26.is_null() || out_l.is_null() || out_r.is_null()
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let p = slice::from_raw_parts(params_26, console_eq::CONSOLE_EQ_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = console_eq::ConsoleEqEngine::new(sr);
+    eng.params = console_eq::ConsoleEqParams::from_slice_26(p);
+    eng.process_block(xl, xr, ol, or_);
+    0
+}
+
+/// Evaluates `TubeSpineState::process_preamp` (Stage 1 + Stage 2 invertible pole-zero triode spine).
+///
+/// # Safety
+/// - `u_in` and `y_out` must point to `num_samples` `f32` values; `params_18` to `18` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_tube_spine_preamp(
+    u_in: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_18: *const f32,
+    y_out: *mut f32,
+) -> i32 {
+    if u_in.is_null() || params_18.is_null() || y_out.is_null() {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let x = slice::from_raw_parts(u_in, num_samples);
+    let p = slice::from_raw_parts(params_18, amp_core::TUBE_SPINE_PARAMS_LEN);
+    let out = slice::from_raw_parts_mut(y_out, num_samples);
+    let sp = amp_core::TubeSpineParams::from_slice_18(p);
+    let mut state = amp_core::TubeSpineState::default();
+    for i in 0..num_samples {
+        out[i] = state.process_preamp(x[i], sr, &sp);
+    }
+    0
+}
+
+/// Evaluates `TubeSpineState::process_power_stage` (Stage 3 output transformer PZ + screen sag).
+///
+/// # Safety
+/// - `y_pi` and `y_out` must point to `num_samples` `f32` values; `params_18` to `18` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_tube_spine_power(
+    y_pi: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_18: *const f32,
+    y_out: *mut f32,
+) -> i32 {
+    if y_pi.is_null() || params_18.is_null() || y_out.is_null() {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let x = slice::from_raw_parts(y_pi, num_samples);
+    let p = slice::from_raw_parts(params_18, amp_core::TUBE_SPINE_PARAMS_LEN);
+    let out = slice::from_raw_parts_mut(y_out, num_samples);
+    let sp = amp_core::TubeSpineParams::from_slice_18(p);
+    let mut state = amp_core::TubeSpineState::default();
+    for i in 0..num_samples {
+        out[i] = state.process_power_stage(x[i], sr, &sp);
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1869,5 +2108,301 @@ mod tests {
             atten_db > 20.0,
             "2-pole wet_lpf_hz=1kHz should attenuate 8kHz by >20 dB, got {atten_db:.2} dB"
         );
+    }
+
+    #[test]
+    fn test_stereo_conv_reverb_exact_zero_latency_and_svd_weights() {
+        use crate::stereo_conv_reverb::{StereoConvParams, StereoConvReverbEngine};
+
+        let sr = 48_000.0_f32;
+        let ir_len = 900usize; // spans 4 partitions (256 * 3 + 132)
+        let mut b0_ll = vec![0.0_f32; ir_len];
+        let mut b0_lr = vec![0.0_f32; ir_len];
+        let mut b0_rl = vec![0.0_f32; ir_len];
+        let mut b0_rr = vec![0.0_f32; ir_len];
+        let mut b1_ll = vec![0.0_f32; ir_len];
+        let mut b1_lr = vec![0.0_f32; ir_len];
+        let mut b1_rl = vec![0.0_f32; ir_len];
+        let mut b1_rr = vec![0.0_f32; ir_len];
+
+        for i in 0..ir_len {
+            let t = i as f32;
+            let env = (-t / 220.0).exp();
+            b0_ll[i] = env * (0.23 * t).cos() * 0.4;
+            b0_lr[i] = env * (0.17 * t + 0.4).sin() * 0.25;
+            b0_rl[i] = env * (0.19 * t + 1.1).cos() * 0.22;
+            b0_rr[i] = env * (0.29 * t + 0.7).sin() * 0.38;
+            b1_ll[i] = env * (0.31 * t + 0.2).sin() * 0.3;
+            b1_lr[i] = env * (0.13 * t + 0.9).cos() * 0.2;
+            b1_rl[i] = env * (0.27 * t + 0.5).sin() * 0.18;
+            b1_rr[i] = env * (0.11 * t + 1.4).cos() * 0.32;
+        }
+        // Distinct impulses right across partition boundaries (0, 255, 256, 511, 512, 899)
+        b0_ll[0] = 0.85;
+        b0_ll[255] = -0.42;
+        b0_ll[256] = 0.51;
+        b0_ll[512] = -0.33;
+        b1_rr[256] = 0.61;
+
+        let w0 = 0.65_f32;
+        let w1 = -0.35_f32;
+        let n = 1536usize;
+        let mut xl = vec![0.0_f32; n];
+        let mut xr = vec![0.0_f32; n];
+        for i in 0..n {
+            let fi = i as f32;
+            xl[i] = 0.5 * (0.11 * fi).sin() + 0.3 * (0.37 * fi).cos();
+            xr[i] = 0.4 * (0.19 * fi + 0.7).cos() - 0.3 * (0.43 * fi).sin();
+        }
+
+        // Brute-force time-domain 2x2 ground truth
+        let mut ref_l = vec![0.0_f32; n];
+        let mut ref_r = vec![0.0_f32; n];
+        for i in 0..n {
+            let mut sl = 0.0_f64;
+            let mut sr_ = 0.0_f64;
+            let lim = ir_len.min(i + 1);
+            for k in 0..lim {
+                let xli = xl[i - k] as f64;
+                let xri = xr[i - k] as f64;
+                let hll = (w0 * b0_ll[k] + w1 * b1_ll[k]) as f64;
+                let hlr = (w0 * b0_lr[k] + w1 * b1_lr[k]) as f64;
+                let hrl = (w0 * b0_rl[k] + w1 * b1_rl[k]) as f64;
+                let hrr = (w0 * b0_rr[k] + w1 * b1_rr[k]) as f64;
+                sl += xli * hll + xri * hrl;
+                sr_ += xli * hlr + xri * hrr;
+            }
+            ref_l[i] = sl as f32;
+            ref_r[i] = sr_ as f32;
+        }
+
+        let mut eng = StereoConvReverbEngine::new(
+            sr,
+            &[
+                (&b0_ll, &b0_lr, &b0_rl, &b0_rr),
+                (&b1_ll, &b1_lr, &b1_rl, &b1_rr),
+            ],
+        );
+        eng.params = StereoConvParams {
+            basis_weights: [w0, w1, 0.0, 0.0],
+            ..StereoConvParams::default()
+        };
+
+        // Process in awkward odd chunks of 73 samples to verify arbitrary host block sizes!
+        let mut out_l = vec![0.0_f32; n];
+        let mut out_r = vec![0.0_f32; n];
+        let mut pos = 0usize;
+        while pos < n {
+            let end = (pos + 73).min(n);
+            eng.process_block(
+                &xl[pos..end],
+                &xr[pos..end],
+                &mut out_l[pos..end],
+                &mut out_r[pos..end],
+            );
+            pos = end;
+        }
+
+        let max_err = ref_l
+            .iter()
+            .zip(out_l.iter())
+            .chain(ref_r.iter().zip(out_r.iter()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "Zero-latency 2x2 partitioned SVD convolution mismatch: max_err={max_err}"
+        );
+
+        // Verify stereo_width = 0.0 collapses wet L - R identically to mono
+        eng.reset();
+        eng.params.stereo_width = 0.0;
+        eng.process_block(&xl, &xr, &mut out_l, &mut out_r);
+        let max_side = out_l
+            .iter()
+            .zip(out_r.iter())
+            .map(|(l, r)| (l - r).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_side < 1e-6,
+            "stereo_width=0 must collapse to mono, max_side={max_side}"
+        );
+    }
+
+    #[test]
+    fn test_fdn_v4_stereo_width_and_program_dynamics_v2_tilt_split() {
+        use crate::studio_fx::{
+            FdnReverbParams, ModulatedFdnReverbEngine, ProgramDynamicsEngine, ProgramDynamicsParams,
+        };
+
+        let sr = 48_000.0_f32;
+        // 1. FDN v4 stereo_width = 0.0 collapses wet return strictly to mono
+        let mut fdn = ModulatedFdnReverbEngine::new(sr);
+        fdn.params = FdnReverbParams::from_slice_15(&[
+            240.0, 1.0, 1.5, 1.0, 2400.0, 0.6, 0.5, 4.0, 0.0, 0.8, 1.0, 100.0, 20_000.0, 20.0, 0.0,
+        ]);
+        let mut max_side = 0.0_f32;
+        for i in 0..4096 {
+            let x = if i == 0 { 1.0_f32 } else { 0.0 };
+            let (l, r) = fdn.process_sample(x, -x);
+            max_side = max_side.max((l - r).abs());
+        }
+        assert!(
+            max_side < 1e-6,
+            "FDN v4 stereo_width=0 must be mono, max_side={max_side}"
+        );
+
+        // 2. ProgramDynamics v2: sc_tilt_db = +16 dB compresses 6 kHz much harder than 100 Hz
+        let mut dyn_eng = ProgramDynamicsEngine::new(sr);
+        dyn_eng.params = ProgramDynamicsParams::from_slice_17(&[
+            0.0, -24.0, 8.0, 2.0, 2.0, 50.0, 200.0, 0.2, 0.0, 1.0, 0.0, 0.0, 100.0, 1.0, 16.0, 0.0,
+            0.0,
+        ]);
+        let measure_tone_gain_db = |eng: &mut ProgramDynamicsEngine, freq: f32, amp: f32| -> f32 {
+            eng.reset();
+            let mut sum_in = 0.0_f64;
+            let mut sum_out = 0.0_f64;
+            for i in 0..12_000 {
+                let x = amp * (2.0 * std::f32::consts::PI * freq * (i as f32) / sr).sin();
+                let (y, _) = eng.process_sample(x, x);
+                if i >= 6_000 {
+                    sum_in += (x as f64) * (x as f64);
+                    sum_out += (y as f64) * (y as f64);
+                }
+            }
+            (10.0 * ((sum_out + 1e-18) / (sum_in + 1e-18)).log10()) as f32
+        };
+        let g_100 = measure_tone_gain_db(&mut dyn_eng, 100.0, 0.35);
+        let g_6k = measure_tone_gain_db(&mut dyn_eng, 6_000.0, 0.35);
+        assert!(
+            g_100 - g_6k > 8.0,
+            "sc_tilt_db=+16 must compress 6kHz >8 dB more than 100Hz (g100={g_100:.2}, g6k={g_6k:.2})"
+        );
+
+        // 3. ProgramDynamics v2: Dolby-A split-band solo (`band_split_hz=2500`, `band_solo_wet=true`)
+        dyn_eng.params = ProgramDynamicsParams::from_slice_17(&[
+            0.0, -26.0, 6.0, 4.0, 2.0, 60.0, 250.0, 0.3, 0.0, 1.0, 0.0, 12.0, 100.0, 1.0, 0.0,
+            2_500.0, 1.0,
+        ]);
+        let air_100_lo = measure_tone_gain_db(&mut dyn_eng, 100.0, 0.03);
+        let air_8k_lo = measure_tone_gain_db(&mut dyn_eng, 8_000.0, 0.03);
+        let air_8k_hi = measure_tone_gain_db(&mut dyn_eng, 8_000.0, 0.45);
+        assert!(
+            air_8k_lo - air_100_lo > 30.0,
+            "Split-band Air solo must strongly reject 100Hz vs 8kHz (100Hz={air_100_lo:.1}, 8kHz={air_8k_lo:.1})"
+        );
+        assert!(
+            air_8k_lo - air_8k_hi > 10.0,
+            "Split-band Air must compress 8kHz strongly at high level (lo={air_8k_lo:.1}, hi={air_8k_hi:.1})"
+        );
+
+        // 4. Implicit closed-form feedback loop (`feedback_topology=true`) achieves full 20:1 limiting
+        //    (never capped below 2:1!) with zero instability or overshoot.
+        dyn_eng.params = ProgramDynamicsParams::from_slice_17(&[
+            1.0, -24.0, 20.0, 2.0, 3.0, 80.0, 260.0, 0.5, 0.0, 1.0, 0.0, 0.0, 100.0, 1.0, 0.0, 0.0,
+            0.0,
+        ]);
+        let fb_lo = measure_tone_gain_db(&mut dyn_eng, 1_000.0, 0.01); // -40 dBFS (linear)
+        let fb_hi = measure_tone_gain_db(&mut dyn_eng, 1_000.0, 0.891); // -1 dBFS (23 dB over)
+        let fb_gr = fb_lo - fb_hi;
+        assert!(
+            fb_gr > 19.0 && fb_gr < 23.5,
+            "Feedback 20:1 limiter must deliver ~21.8 dB GR at +23 dB over threshold (got {fb_gr:.2} dB)"
+        );
+    }
+
+    #[test]
+    fn test_console_eq_shelves_bells_and_flat_bypass() {
+        use crate::console_eq::{ConsoleEqEngine, ConsoleEqParams};
+
+        let sr = 48_000.0_f32;
+        let mut eq = ConsoleEqEngine::new(sr);
+        // Flat bypass must match dry input bit-exact
+        let (yl, yr) = eq.process_sample(0.42, -0.31);
+        assert!((yl - 0.42).abs() < 1e-6 && (yr + 0.31).abs() < 1e-6);
+
+        // 3-band classic console curve: +6 dB low shelf @ 110 Hz, -8 dB bell @ 1600 Hz (Q=2.0), +6 dB high shelf @ 10 kHz
+        let mut p26 = [0.0_f32; 26];
+        p26[0..4].copy_from_slice(&[1.0, 110.0, 0.707, 6.0]);
+        p26[4..8].copy_from_slice(&[2.0, 1600.0, 2.0, -8.0]);
+        p26[8..12].copy_from_slice(&[3.0, 10_000.0, 0.707, 6.0]);
+        p26[24] = 0.0;
+        p26[25] = 100.0;
+        eq.params = ConsoleEqParams::from_slice_26(&p26);
+
+        let measure_db = |eng: &mut ConsoleEqEngine, freq: f32| -> f32 {
+            eng.reset();
+            let mut e_in = 0.0_f64;
+            let mut e_out = 0.0_f64;
+            for i in 0..8192 {
+                let x = 0.25_f32 * (2.0 * std::f32::consts::PI * freq * (i as f32) / sr).sin();
+                let (y, _) = eng.process_sample(x, x);
+                if i >= 4096 {
+                    e_in += (x as f64) * (x as f64);
+                    e_out += (y as f64) * (y as f64);
+                }
+            }
+            (10.0 * ((e_out + 1e-18) / (e_in + 1e-18)).log10()) as f32
+        };
+
+        let g_40 = measure_db(&mut eq, 40.0);
+        let g_1600 = measure_db(&mut eq, 1600.0);
+        let g_14k = measure_db(&mut eq, 14_000.0);
+        assert!(
+            (g_40 - 6.0).abs() < 0.8,
+            "Low shelf +6dB @ 40Hz got {g_40:.2} dB"
+        );
+        assert!(
+            (g_1600 - (-8.0)).abs() < 0.6,
+            "Bell -8dB @ 1.6kHz got {g_1600:.2} dB"
+        );
+        assert!(
+            (g_14k - 6.0).abs() < 1.0,
+            "High shelf +6dB @ 14kHz got {g_14k:.2} dB"
+        );
+    }
+
+    #[test]
+    fn test_tube_spine_small_signal_identity_and_high_gain_phase_lag() {
+        use crate::amp_core::{TubeSpineParams, TubeSpineState};
+
+        let sr = 48_000.0_f32;
+        let sp = TubeSpineParams::from_slice_18(&[
+            110.0, 0.08, 2.0, 3.0, 0.5, 0.2, 10.0, 70.0, 0.08, 0.9, 1.4, 0.3, 0.35, 0.8, 0.4,
+            120.0, 0.15, 0.08,
+        ]);
+        let mut st = TubeSpineState::default();
+
+        // 1. Small-signal identity: invertible pole-zero preamp + power stage must preserve
+        //    linear gain & phase within <0.05 dB at tiny input amplitude (`1e-4`).
+        let mut e_in = 0.0_f64;
+        let mut e_err = 0.0_f64;
+        for i in 0..4096 {
+            let x = 1.0e-4_f32 * (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / sr).sin();
+            let v2 = st.process_preamp(x, sr, &sp);
+            let y = st.process_power_stage(v2, sr, &sp);
+            if i >= 1024 {
+                e_in += (x as f64) * (x as f64);
+                let d = (y - x) as f64;
+                e_err += d * d;
+            }
+        }
+        let small_esr = 10.0 * ((e_err + 1e-24) / (e_in + 1e-24)).log10();
+        assert!(
+            small_esr < -45.0,
+            "TubeSpine small-signal identity violated (ESR={small_esr:.2} dB)"
+        );
+
+        // 2. High drive: must remain strictly finite, bounded, and asymmetric
+        st.reset();
+        let mut max_abs = 0.0_f32;
+        for i in 0..2048 {
+            let x = 12.0_f32 * (2.0 * std::f32::consts::PI * 150.0 * (i as f32) / sr).sin();
+            let v2 = st.process_preamp(x, sr, &sp);
+            let y = st.process_power_stage(v2, sr, &sp);
+            assert!(y.is_finite());
+            max_abs = max_abs.max(y.abs());
+        }
+        assert!(max_abs > 0.2 && max_abs < 3.0, "max_abs={max_abs}");
     }
 }

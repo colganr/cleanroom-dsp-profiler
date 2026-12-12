@@ -192,8 +192,8 @@ def test_apply_controls_emits_set_before_mul_and_fdn_v3(tmp_path: Path) -> None:
     assert validate_capture_manifest(m) == []
     rs = export_interactive_studio_fx_rust_weights(tmp_path / "fdn_order.rs", m)
     src = rs.read_text(encoding="utf-8")
-    assert "FdnReverbParams::from_slice_14" in src
-    assert "CAPTURED_PLUGIN_BASE_PARAMS: [f32; 14]" in src
+    assert "FdnReverbParams::from_slice_15" in src
+    assert "CAPTURED_PLUGIN_BASE_PARAMS: [f32; 15]" in src
     set_pos = src.index("p.wet_gain = eval_lut(&CAPTURED_PLUGIN_KNOB_WET_LEVEL_WET_GAIN_LUT")
     mul_pos = src.index("p.wet_gain *= eval_lut(&CAPTURED_PLUGIN_KNOB_DECAY_WET_GAIN_LUT")
     assert set_pos < mul_pos, "Expected `set wet_gain` to execute strictly before `mul wet_gain`"

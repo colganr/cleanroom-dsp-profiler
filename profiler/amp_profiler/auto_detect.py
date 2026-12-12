@@ -52,6 +52,22 @@ _SKIP_PARAM_TOKENS: tuple[str, ...] = (
     "routing",
     "slot ",
     "macro",
+    "tuner",
+    "tempo",
+    "bpm",
+    "amp_model",
+    "cab_model",
+    "cab_and_mic",
+    "cabinet",
+    "speaker",
+    "control_",
+    "boost_type",
+    "amp_mod",
+    "input_routing",
+    "machine",
+    "tape_type",
+    "path_select",
+    "emphasis_eq",
 )
 
 
@@ -305,6 +321,26 @@ def detect_device_type(
     thd_pct = _measure_sine_thd_pct(y_hi[sl_st], 440.0, sr)
     gate_ratio = rms_tiny / max(rms_lo, 1e-12)
 
+    # High-frequency (8 kHz) dynamics probe catches Dolby-A / split-band HF exciters & de-essers
+    # that leave 440 Hz untouched while strongly compressing >3 kHz!
+    # Use 8 kHz quadrature lock-in (not broadband RMS) + full settle on long tails so residual
+    # 440 Hz reverb tails never masquerade as 8 kHz compression on dark LTI plates/chambers.
+    s8_lo = (0.015 * np.sin(2.0 * math.pi * 8000.0 * ts)).astype(np.float32)
+    s8_hi = (0.25 * np.sin(2.0 * math.pi * 8000.0 * ts)).astype(np.float32)
+    need_full_settle = max(tail_ms, wet_tail_ms) >= 140.0
+    backend.settle(full=need_full_settle)
+    y8_lo, _ = backend.render_stereo(s8_lo, s8_lo)
+    backend.settle(full=need_full_settle)
+    y8_hi, _ = backend.render_stereo(s8_hi, s8_hi)
+    t_eval = ts[sl_st]
+    c8 = np.cos(2.0 * math.pi * 8000.0 * t_eval)
+    s8 = np.sin(2.0 * math.pi * 8000.0 * t_eval)
+    y8l = y8_lo[sl_st].astype(np.float64)
+    y8h = y8_hi[sl_st].astype(np.float64)
+    rms8_lo = math.hypot(2.0 * float(np.mean(y8l * c8)), 2.0 * float(np.mean(y8l * s8))) / 0.015
+    rms8_hi = math.hypot(2.0 * float(np.mean(y8h * c8)), 2.0 * float(np.mean(y8h * s8))) / 0.25
+    comp_8k_db = float(20.0 * math.log10(max(rms8_hi, 1e-12) / max(rms8_lo, 1e-12)))
+
     # Broadband noise burst at low vs high level to detect envelope filter / auto-wah
     rng = np.random.default_rng(4201)
     noise_base = rng.standard_normal(int(sr * 0.35) + onset).astype(np.float32)
@@ -320,6 +356,7 @@ def detect_device_type(
         {
             "thd_440hz_pct": round(thd_pct, 2),
             "gain_comp_db": round(comp_db, 2),
+            "gain_comp_8khz_db": round(comp_8k_db, 2),
             "sub_threshold_gate_ratio": round(gate_ratio, 4),
             "centroid_shift_hz": round(centroid_shift_hz, 1),
         }
@@ -354,18 +391,27 @@ def detect_device_type(
     # -------------------------------------------------------------------------
     # Classification Decision (Acoustic Evidence First, Metadata Tiebreakers)
     # -------------------------------------------------------------------------
-    amp_eq_hits = sum(1 for k in ("bass", "middle", "mid", "treble", "presence", "master", "bright") if k in param_names_l)
+    non_bypass_names = " ".join(p.name.lower() for p in params if "bypass" not in p.name.lower())
+    amp_eq_hits = sum(1 for k in ("bass", "middle", "mid", "treble", "presence", "master", "bright") if k in non_bypass_names)
+    has_delay_cues = any(k in non_bypass_names for k in ("echo", "delay", "feedback"))
+    has_amp_rig_cues = (
+        "guitar amp" in features
+        or "amp" in plugin_name_l
+        or "guitar" in plugin_name_l
+        or any(k in non_bypass_names for k in ("cab_and_mic", "amp_power", "amp_output", "cabinet", "speaker"))
+    )
+    is_heavy_nonlinear_rig = thd_pct >= 10.0 and comp_db <= -5.0
     is_multi_fx = "multi-effects" in features or ("delay" in features and "reverb" in features)
-    # Amps / distortion rigs with a subtle built-in room IR or spring reverb still have low
-    # tail energy (<25%) alongside amp EQ/distortion signatures and should not be misclassified
-    # as standalone reverbs.
+    # Amps / distortion rigs with a built-in room IR, spring reverb, or post-FX reverb still carry
+    # strong nonlinear saturation + low/moderate wet tail energy (<30%) and must not be routed to
+    # a strictly linear reverb engine.
     is_amp_with_subtle_reverb = (
         (
-            "guitar amp" in features
-            or "amp" in plugin_name_l
-            or (amp_eq_hits >= 3 and "reverb" not in plugin_name_l and "delay" not in plugin_name_l)
+            has_amp_rig_cues
+            or is_heavy_nonlinear_rig
+            or (amp_eq_hits >= 3 and not has_delay_cues and "reverb" not in plugin_name_l and "delay" not in plugin_name_l and "echo" not in plugin_name_l)
         )
-        and tail_energy_ratio < 0.25
+        and (tail_energy_ratio < 0.30 or (is_heavy_nonlinear_rig and tail_energy_ratio < 0.55))
         and (thd_pct >= 1.5 or abs(comp_db) >= 0.8 or "guitar amp" in features or "distortion" in features)
     )
 
@@ -397,6 +443,44 @@ def detect_device_type(
         if is_delay_hint and not is_reverb_hint:
             reasons.append(f"Long sparse echo tail ({eff_tail_ms:.0f} ms, density={tail_density:.3f}, echo={echo_period_ms:.0f} ms)")
             return DeviceDetectionResult("delay_bbd", "Analog BBD / Digital Delay", 0.94, onset, evidence, reasons)
+        # Residual-free LTI superposition test: separate strictly LTI physical rooms / echo chambers
+        # (`stereo_conv_reverb`, 99.9%+ exact convolution) from modulated/nonlinear algorithmic reverbs (`fdn_reverb`).
+        n_sup = pre + onset + int(sr * 0.85)
+        t_gap = int(sr * 0.37)
+        imp_double = np.zeros(n_sup, dtype=np.float32)
+        imp_double[pre] = 0.25
+        imp_double[pre + t_gap] = 0.25
+        backend.settle(full=True)
+        yd_l, yd_r = backend.render_stereo(imp_double, imp_double)
+        # Subtract single-impulse tail y1[s0+t_gap:] from double-impulse y2[s0+t_gap:] and compare to y1[s0:]
+        n_cmp = min(len(ir_l) - t_gap, len(yd_l) - (s0 + t_gap), int(sr * 0.45))
+        sup_err_db = 0.0
+        if n_cmp > 256:
+            y1_l = ir_l[:n_cmp] * 0.25
+            y1_r = ir_r[:n_cmp] * 0.25
+            y1_tail_l = ir_l[t_gap : t_gap + n_cmp] * 0.25
+            y1_tail_r = ir_r[t_gap : t_gap + n_cmp] * 0.25
+            y2_diff_l = yd_l[s0 + t_gap : s0 + t_gap + n_cmp].astype(np.float64) - y1_tail_l
+            y2_diff_r = yd_r[s0 + t_gap : s0 + t_gap + n_cmp].astype(np.float64) - y1_tail_r
+            num_s = float(np.sum((y2_diff_l - y1_l) ** 2 + (y2_diff_r - y1_r) ** 2))
+            den_s = float(np.sum(y1_l ** 2 + y1_r ** 2)) + 1e-18
+            sup_err_db = 10.0 * math.log10(num_s / den_s + 1e-12)
+        evidence["lti_superposition_err_db"] = round(sup_err_db, 1)
+
+        if sup_err_db < -30.0 and thd_pct < 1.5 and abs(comp_db) < 1.0 and abs(comp_8k_db) < 1.2:
+            reasons.append(
+                f"Strictly LTI physical room / plate / chamber tail (superposition={sup_err_db:.1f} dB, "
+                f"wet_tail={wet_tail_ms:.0f} ms, T60={wet_t60_s:.2f}s, stereo_diff={stereo_diff:.2f})"
+            )
+            return DeviceDetectionResult(
+                "stereo_conv_reverb",
+                "True-Stereo 2x2 Physical Room / Echo Chamber",
+                0.96,
+                onset,
+                evidence,
+                reasons,
+            )
+
         reasons.append(f"Dense diffuse tail (wet_tail={wet_tail_ms:.0f} ms, T60={wet_t60_s:.2f}s, density={tail_density:.3f}, stereo_diff={stereo_diff:.2f})")
         return DeviceDetectionResult("fdn_reverb", "Stereo Algorithmic / Plate Reverb", 0.95, onset, evidence, reasons)
 
@@ -426,21 +510,84 @@ def detect_device_type(
         reasons.append(f"Periodic delay-line FM modulation (swing={fm_swing_samples:.1f} samples)")
         return DeviceDetectionResult("chorus_flanger", "Stereo BBD Chorus / Flanger", 0.91, onset, evidence, reasons)
 
-    # 4. Dynamics / Compressor / Limiter
+    # 4. Dynamics / Compressor / Limiter / Split-Band HF Exciter (Dolby-A / Air / De-Esser)
+    has_comp_param_cues = (
+        not has_amp_rig_cues
+        and thd_pct < 5.0
+        and tail_ms < 45.0
+        and (
+            "peak_reduction" in non_bypass_names
+            or "threshold" in non_bypass_names
+            or "ratio" in non_bypass_names
+            or ("attack" in non_bypass_names and "release" in non_bypass_names and "gate" not in non_bypass_names)
+        )
+        and (comp_db < -0.5 or comp_8k_db < -1.0)
+    )
     if (
         "compressor" in features
         or "limiter" in features
         or "compressor" in plugin_name_l
         or "limiter" in plugin_name_l
+        or has_comp_param_cues
         or (comp_db < -2.2 and thd_pct < 3.5 and "drive" not in param_names_l and "gain" not in plugin_name_l)
+        or (comp_8k_db < -3.0 and thd_pct < 3.5 and "drive" not in param_names_l)
     ):
-        reasons.append(f"Broadband dynamic gain reduction ({comp_db:+.2f} dB) with clean waveform (THD={thd_pct:.2f}%)")
+        reasons.append(
+            f"Dynamic gain reduction (440Hz={comp_db:+.2f} dB, 8kHz={comp_8k_db:+.2f} dB) with clean waveform (THD={thd_pct:.2f}%)"
+        )
         return DeviceDetectionResult("program_dynamics", "Program-Dependent Studio Compressor / Limiter", 0.92, onset, evidence, reasons)
+
+    # 4b. Clean Linear Short Stereo Slapback/Acoustic Delay vs Console / Parametric Biquad EQ
+    if (
+        tail_ms < 45.0
+        and thd_pct < 0.6
+        and abs(comp_db) < 0.8
+        and abs(comp_8k_db) < 1.0
+        and am_depth < 0.12
+        and fm_swing_samples < 2.0
+    ):
+        # Short strictly-LTI mechanical / slapback delays (10..45 ms, e.g. dual acoustic tubes)
+        # carry discrete delayed echoes and/or strong L/R stereo decorrelation that minimum-phase
+        # biquads cannot represent; route them to exact zero-latency 2x2 StereoConvReverbEngine.
+        if tail_ms >= 8.0 and tail_energy_ratio >= 0.02 and (
+            stereo_diff >= 0.10 or (echo_period_ms >= 8.0 and crest_tail >= 35.0)
+        ):
+            reasons.append(
+                f"Short LTI stereo slapback/mechanical delay (tail={tail_ms:.1f} ms, echo={echo_period_ms:.1f} ms, stereo_diff={stereo_diff:.2f})"
+            )
+            return DeviceDetectionResult(
+                "stereo_conv_reverb",
+                "True-Stereo 2x2 Short Delay / Acoustic Chamber",
+                0.95,
+                onset,
+                evidence,
+                reasons,
+            )
+        n_eq = min(len(ir_l), 2048)
+        H_eq = np.abs(np.fft.rfft(ir_l[:n_eq], 4096))
+        f_eq = np.fft.rfftfreq(4096, d=1.0 / float(sr))
+        m_eq = (f_eq >= 45.0) & (f_eq <= min(16_000.0, float(sr) * 0.42))
+        if np.any(m_eq):
+            eq_db = 20.0 * np.log10(np.maximum(H_eq[m_eq], 1e-7))
+            spec_span_db = float(np.percentile(eq_db, 95) - np.percentile(eq_db, 5))
+            evidence["eq_spectral_span_db"] = round(spec_span_db, 2)
+            if spec_span_db >= 1.2 or "eq" in features or "equalizer" in features or "eq" in plugin_name_l:
+                reasons.append(
+                    f"Clean linear EQ shaping (spectral_span={spec_span_db:.1f} dB, THD={thd_pct:.2f}%, tail={tail_ms:.1f} ms)"
+                )
+                return DeviceDetectionResult("console_eq", "Console / Parametric Biquad EQ", 0.93, onset, evidence, reasons)
 
     # 5. Nonlinear Saturation / Drive Family: Tape vs Fuzz vs Tube Amp vs Overdrive Pedal
     tape_cues = any(k in plugin_name_l or k in param_names_l for k in ("tape", "hysteresis", "wow", "flutter", "ips", "chew"))
-    if tape_cues:
-        reasons.append(f"Magnetic tape saturation/transport signature (THD={thd_pct:.1f}%, fm_swing={fm_swing_samples:.1f}s)")
+    is_subtle_analog_color = (
+        0.4 <= thd_pct < 3.0
+        and abs(comp_db) < 1.5
+        and tail_ms < 45.0
+        and not has_amp_rig_cues
+        and amp_eq_hits < 2
+    )
+    if tape_cues or is_subtle_analog_color:
+        reasons.append(f"Magnetic tape / subtle analog saturation signature (THD={thd_pct:.1f}%, fm_swing={fm_swing_samples:.1f}s)")
         return DeviceDetectionResult("tape_machine", "Analog Magnetic Tape Machine", 0.94, onset, evidence, reasons)
 
     fuzz_cues = (
@@ -457,14 +604,23 @@ def detect_device_type(
         reasons.append(f"Bias-starve / gated fuzz signature (THD={thd_pct:.1f}%, gate_ratio={gate_ratio:.3f})")
         return DeviceDetectionResult("fuzz_rectifier", "Sputter Fuzz / Octave Pedal", 0.90, onset, evidence, reasons)
 
-    # Distinguish Multi-Band Tube Amplifier vs Compact Overdrive Pedal
+    # Distinguish Multi-Band Tube Amplifier (+ optional Cab IR) vs Compact Overdrive Pedal.
+    # A 14 Hz DC-blocking cap in a 3-knob overdrive pedal can yield ~16 ms `tail_995_ms`, so only
+    # promote unnamed nonlinear devices on cabinet tail length when `tail_ms >= 20 ms` and not a
+    # compact drive/tone/level overdrive pedal.
+    is_compact_od_pedal = (
+        not has_amp_rig_cues
+        and amp_eq_hits == 0
+        and len(params) <= 4
+        and ("drive" in param_names_l or "overdrive" in plugin_name_l or "distortion" in plugin_name_l)
+    )
     if (
-        "guitar amp" in features
-        or "amp" in plugin_name_l
+        has_amp_rig_cues
         or amp_eq_hits >= 3
+        or (thd_pct > 1.5 and tail_ms >= 20.0 and not is_compact_od_pedal)
         or (thd_pct > 1.5 and len(params) >= 5 and amp_eq_hits >= 2)
     ):
-        reasons.append(f"Nonlinear tube/amp response (THD={thd_pct:.1f}%, comp={comp_db:+.1f} dB, {amp_eq_hits} amp EQ/switch controls)")
+        reasons.append(f"Nonlinear tube/amp response (THD={thd_pct:.1f}%, comp={comp_db:+.1f} dB, tail={tail_ms:.1f} ms, {amp_eq_hits} amp EQ/switch controls)")
         return DeviceDetectionResult("amp", "Tube Amplifier Head (Wiener-Hammerstein + KONE)", 0.92, onset, evidence, reasons)
 
     if thd_pct > 1.0 or comp_db < -1.0 or "distortion" in features or "overdrive" in plugin_name_l or "drive" in param_names_l:
@@ -522,16 +678,34 @@ def _assign_role(engine: str, p: ParamInfo, is_toggle: bool, impact: dict[str, f
     if engine == "amp":
         if is_toggle:
             return "pre_switch", None
-        if any(k in nl for k in ("gain", "drive", "overdrive", "preamp")) and "output" not in nl and "post" not in nl:
-            return "gain", None
-        if any(k in nl for k in ("master", "volume", "output", "level")):
+        is_nonlinear_or_tonal = (
+            impact["delta_thd_pct"] > 3.0
+            or abs(impact["delta_tilt_db"]) > 1.0
+            or impact.get("linearity_corr", 1.0) < 0.985
+        )
+        # Explicit post-clipping output trim (even if a downstream brickwall limiter compresses at +24 dB)
+        if nl in ("output", "out", "output_level", "output_gain", "out_level", "post_level"):
             return "output_gain", "output_gain"
+        if any(k in nl for k in ("output", "out_level", "post_level")) and not is_nonlinear_or_tonal:
+            return "output_gain", "output_gain"
+        # Explicit preamp/overdrive gain knobs
+        if any(k in nl for k in ("drive", "overdrive", "preamp")) and "output" not in nl and "post" not in nl:
+            return "gain", None
+        if "gain" in nl and "master" not in nl and "output" not in nl and "post" not in nl:
+            return "gain", None
         if any(k in nl for k in ("presence", "depth", "resonance", "post")):
             return "post_eq", None
         if any(k in nl for k in ("bass", "mid", "treble", "tone", "contour", "bright")):
             return "pre_eq", None
+        # Physics-first disambiguation for `volume` / `master` / `master_gain` / `level`:
+        # On real tube amps, `volume` and `master_gain` often drive nonlinear preamp or
+        # power-tube saturation (or carry bright caps) rather than acting as linear post-gain.
+        if any(k in nl for k in ("master", "volume", "output", "level")):
+            if is_nonlinear_or_tonal:
+                return "gain", None
+            return "output_gain", "output_gain"
         # Acoustic fallback for unknown knob names (e.g. "Juice", "Color", "Body")
-        if impact["delta_thd_pct"] > 2.5:
+        if impact["delta_thd_pct"] > 2.5 or impact.get("linearity_corr", 1.0) < 0.97:
             return "gain", None
         if abs(impact["delta_tilt_db"]) > 1.0:
             return "pre_eq", None
@@ -835,6 +1009,7 @@ def discover_active_controls(
         # Acoustically discriminate binary toggle switch vs continuous rotary knob
         # (a true binary switch produces identical audio at 0.25 vs 0.0 and 0.75 vs 1.0)
         is_toggle = False
+        yl_q1 = None
         if engine != "synth" and abs(span - 1.0) < 1e-4 and p.min_value == 0.0:
             backend.set_param_norm(p.pid, 0.25)
             yl_q1, yr_q1 = run_probe()
@@ -850,6 +1025,11 @@ def discover_active_controls(
             )
             if d_low < 0.03 * diff_rms and d_hi < 0.03 * diff_rms:
                 is_toggle = True
+        elif engine == "amp":
+            # Measure non-silent 25% operating point for accurate THD comparison on audio-taper pots
+            if float(np.sqrt(np.mean(yl_lo.astype(np.float64) ** 2))) < 2e-3:
+                backend.set_param_norm(p.pid, 0.25)
+                yl_q1, _ = run_probe()
 
         # Immediately restore original operating point
         backend.set_param(p.pid, v0)
@@ -863,6 +1043,7 @@ def discover_active_controls(
             delta_tilt = 0.0
             delta_t60 = 0.0
             delta_onset = 0.0
+            linearity_corr = 1.0
         else:
             dry_lo = abs(float(yl_lo[s0])) / 0.25 if s0 < len(yl_lo) else 0.0
             dry_hi = abs(float(yl_hi[s0])) / 0.25 if s0 < len(yl_hi) else 0.0
@@ -872,10 +1053,29 @@ def discover_active_controls(
             wet_hi = math.sqrt(float(np.mean(yl_hi[tail_sl].astype(np.float64) ** 2)) + 1e-18)
             delta_wet = abs(wet_hi - wet_lo)
             b_sl = slice(s0 + int(0.08 * sr), s0 + int(0.22 * sr))
-            delta_thd = abs(_measure_sine_thd_pct(yl_hi[b_sl], 440.0, sr) - _measure_sine_thd_pct(yl_lo[b_sl], 440.0, sr))
+            # Compare against 25% position when 0% is muted (prevents linear `output` trim from
+            # reporting false THD/tilt/linearity changes between silence and full volume!)
+            yl_ref_lo = (
+                yl_q1
+                if (yl_q1 is not None and float(np.sqrt(np.mean(yl_lo[b_sl].astype(np.float64) ** 2))) < 2e-3)
+                else yl_lo
+            )
+            delta_thd = abs(_measure_sine_thd_pct(yl_hi[b_sl], 440.0, sr) - _measure_sine_thd_pct(yl_ref_lo[b_sl], 440.0, sr))
 
-            # High/low spectral balance shift in dB
-            lp_lo, hp_lo = _one_pole_split(yl_lo[s0:], 1500.0, float(sr))
+            # Waveform linearity proof: a strictly linear post-clipping output trim satisfies
+            # y(100%) == c * y(25%) (`linearity_corr ~ 1.000`), whereas any pre-clipping gain
+            # or tone-shaping pot distorts waveform shape even when already saturated!
+            v_lo = yl_ref_lo[b_sl].astype(np.float64)
+            v_hi = yl_hi[b_sl].astype(np.float64)
+            n_lo = float(np.linalg.norm(v_lo))
+            n_hi = float(np.linalg.norm(v_hi))
+            if n_lo > 1e-6 and n_hi > 1e-6:
+                linearity_corr = float(np.dot(v_lo, v_hi) / (n_lo * n_hi))
+            else:
+                linearity_corr = 1.0
+
+            # High/low spectral balance shift in dB (measured on non-silent reference)
+            lp_lo, hp_lo = _one_pole_split(yl_ref_lo[s0:], 1500.0, float(sr))
             lp_hi, hp_hi = _one_pole_split(yl_hi[s0:], 1500.0, float(sr))
             tilt_lo = 10.0 * math.log10((float(np.sum(hp_lo ** 2)) + 1e-15) / (float(np.sum(lp_lo ** 2)) + 1e-15))
             tilt_hi = 10.0 * math.log10((float(np.sum(hp_hi ** 2)) + 1e-15) / (float(np.sum(lp_hi ** 2)) + 1e-15))
@@ -900,6 +1100,7 @@ def discover_active_controls(
             "delta_tilt_db": round(delta_tilt, 2),
             "delta_t60_ratio": round(delta_t60, 3),
             "delta_onset": round(delta_onset, 1),
+            "linearity_corr": round(linearity_corr, 4),
         }
 
         role, target_field = _assign_role(engine, p, is_toggle, impact)
@@ -907,8 +1108,15 @@ def discover_active_controls(
             continue
         dedup_key = f"{role}:{target_field}" if role == "param_fit" else role
         if role not in multi_roles and dedup_key in used_roles_single:
-            continue
-        used_roles_single.add(dedup_key)
+            # Secondary nonlinear preamp drive/volume knob on multi-gain amps (e.g. Preamp
+            # Volume + Overdrive Level) feeds pre-clipping `pre_eq` rather than being dropped
+            # or misrouted to post-clipping `output_gain`.
+            if engine == "amp" and role == "gain":
+                role, target_field = "pre_eq", None
+            else:
+                continue
+        else:
+            used_roles_single.add(dedup_key)
 
         label, cid = _clean_label_and_id(p.name)
         base_cid = cid

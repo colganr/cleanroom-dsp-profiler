@@ -26,11 +26,14 @@ MANIFEST_SCHEMA_VERSION = "1.0"
 
 _DEFAULT_TAIL_SECONDS: dict[str, float] = {
     "fdn_reverb": 6.0,
+    "stereo_conv_reverb": 4.0,
     "spring_reverb": 4.0,
     "delay_bbd": 3.5,
     "chorus_flanger": 0.25,
     "phaser": 0.15,
     "program_dynamics": 0.05,
+    "console_eq": 0.02,
+    "signal_chain": 4.0,
     "tape_machine": 0.05,
     "fuzz_rectifier": 0.02,
     "amp": 0.05,
@@ -437,14 +440,23 @@ def build_studio_fx_manifest(
     if base_params_override is not None:
         arr = np.asarray(base_params_override, dtype=np.float32)
     elif fx_type == "fdn_reverb":
-        if "params_14" in base_capture:
-            arr = np.asarray(base_capture["params_14"], dtype=np.float32)
+        if "params_15" in base_capture:
+            arr = np.asarray(base_capture["params_15"], dtype=np.float32)
+        elif "params_14" in base_capture:
+            p14 = np.asarray(base_capture["params_14"], dtype=np.float32)
+            arr = np.concatenate([p14, np.array([1.0], dtype=np.float32)])
         elif "params_12" in base_capture:
             p12 = np.asarray(base_capture["params_12"], dtype=np.float32)
-            arr = np.concatenate([p12, np.array([20000.0, 20.0], dtype=np.float32)])
+            arr = np.concatenate([p12, np.array([20000.0, 20.0, 1.0], dtype=np.float32)])
         else:
             p10 = np.asarray(base_capture["params_10"], dtype=np.float32)
-            arr = np.concatenate([p10, np.array([1.0, 100.0, 20000.0, 20.0], dtype=np.float32)])
+            arr = np.concatenate([p10, np.array([1.0, 100.0, 20000.0, 20.0, 1.0], dtype=np.float32)])
+    elif fx_type == "program_dynamics":
+        if "params_17" in base_capture:
+            arr = np.asarray(base_capture["params_17"], dtype=np.float32)
+        else:
+            p14 = np.asarray(base_capture["params_14"], dtype=np.float32)
+            arr = np.concatenate([p14, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
     elif fx_type == "tape_machine" and "params_13" in base_capture:
         arr = np.asarray(base_capture["params_13"], dtype=np.float32)
     else:
@@ -458,6 +470,12 @@ def build_studio_fx_manifest(
     if fx_type == "fdn_reverb" and len(arr) >= 14:
         named["wet_lpf_hz"] = round(float(arr[12]), 1)
         named["wet_hpf_hz"] = round(float(arr[13]), 1)
+    if fx_type == "fdn_reverb" and len(arr) >= 15:
+        named["stereo_width"] = round(float(arr[14]), 4)
+    if fx_type == "program_dynamics" and len(arr) >= 17:
+        named["sc_tilt_db"] = round(float(arr[14]), 2)
+        named["band_split_hz"] = round(float(arr[15]), 1)
+        named["band_solo_wet"] = bool(float(arr[16]) >= 0.5)
 
     ctrl_list: list[dict[str, Any]] = []
     if controls:
@@ -584,6 +602,7 @@ def build_amp_manifest(
     switch_combos_db: np.ndarray | None = None,
     tonestack_3d_db: np.ndarray | None = None,
     tonestack_3d_grid: int = 0,
+    tube_spine_18: np.ndarray | None = None,
     sr: int = 48_000,
     latency_samples: int = 0,
     held_out_metrics: Any = None,
@@ -603,6 +622,8 @@ def build_amp_manifest(
         "gain_brackets": [round(float(g), 5) for g in gain_brackets],
         "weights_by_bracket": [[round(float(v), 7) for v in row] for row in w],
     }
+    if tube_spine_18 is not None and len(tube_spine_18) == 18:
+        bp["tube_spine_18"] = [round(float(v), 6) for v in np.asarray(tube_spine_18, dtype=np.float32)]
     if switch_combos_db is not None and len(switch_combos_db) > 0:
         bp["switch_combos_db"] = [
             [round(float(v), 5) for v in row]
@@ -786,6 +807,305 @@ def build_synth_manifest(
     if device_detection is not None:
         doc["device_detection"] = device_detection
     return doc
+
+
+def build_stereo_conv_manifest(
+    plugin_name: str,
+    base_capture: dict[str, Any],
+    controls: list[dict[str, Any]] | None = None,
+    latency_samples: int = 0,
+    sweep_checks: list[dict[str, Any]] | None = None,
+    device_detection: dict[str, Any] | None = None,
+    vendor: str = "Clean-Room DSP User",
+) -> dict[str, Any]:
+    """Builds a complete v1.0 `capture_manifest.json` for a `StereoConvReverbEngine` (`2x2` SVD conv)."""
+    slug = slugify_plugin_name(plugin_name)
+    sr = int(base_capture.get("sr", 48_000))
+    p10 = np.asarray(base_capture["params_10"], dtype=np.float32)
+    b4 = np.asarray(base_capture["basis_4d"], dtype=np.float32)
+    num_basis, _, ir_len = b4.shape
+    scales: list[float] = []
+    q_data: list[int] = []
+    for k in range(num_basis):
+        for ch in range(4):
+            vec = b4[k, ch]
+            pk = max(float(np.max(np.abs(vec))), 1e-9)
+            scales.append(round(pk, 8))
+            q = np.clip(np.round(vec / pk * 32767.0), -32767, 32767).astype(np.int16)
+            q_data.extend(int(v) for v in q)
+
+    ctrl_list = list(controls or [])
+    if not ctrl_list:
+        ctrl_list = [
+            {
+                "id": "dry_level",
+                "label": "Dry Level",
+                "kind": "knob",
+                "role": "dry_gain",
+                "unit": "%",
+                "display_min": 0.0,
+                "display_max": 100.0,
+                "default_norm": float(np.clip(p10[1], 0.0, 1.0)),
+                "calibrated": False,
+                "targets": [{"field": "dry_gain", "mode": "set", "values": [0.0, 0.25, 0.5, 0.75, 1.0]}],
+            },
+            {
+                "id": "wet_level",
+                "label": "Wet Level",
+                "kind": "knob",
+                "role": "return_gain",
+                "unit": "%",
+                "display_min": 0.0,
+                "display_max": 100.0,
+                "default_norm": 0.5,
+                "calibrated": False,
+                "targets": [{"field": "wet_gain", "mode": "set", "values": [0.0, 0.5, 1.0, 1.5, 2.0]}],
+            },
+            {
+                "id": "width",
+                "label": "Stereo Width",
+                "kind": "knob",
+                "role": "stereo_width",
+                "unit": "%",
+                "display_min": 0.0,
+                "display_max": 100.0,
+                "default_norm": float(np.clip(p10[3], 0.0, 1.0)),
+                "calibrated": False,
+                "targets": [{"field": "stereo_width", "mode": "set", "values": [0.0, 0.25, 0.5, 0.75, 1.0]}],
+            },
+        ]
+
+    doc: dict[str, Any] = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "plugin_name": plugin_name,
+        "plugin_slug": slug,
+        "vendor": vendor,
+        "engine": "stereo_conv_reverb",
+        "sample_rate": sr,
+        "latency_samples": int(max(0, latency_samples)),
+        "tail_seconds": round(float(ir_len) / float(sr) + 0.5, 2),
+        "io_channels": {"in": 2, "out": 2, "supports_mono_to_stereo": True, "midi_in": False},
+        "weights_file": "captured_stereo_conv_reverb_weights.rs",
+        "weights_prefix": "CAPTURED_PLUGIN",
+        "base_params": {
+            "array": [round(float(v), 6) for v in p10],
+            "named": dict(base_capture.get("named_params", {})),
+            "num_basis": int(num_basis),
+            "ir_len": int(ir_len),
+            "basis_scales": scales,
+            "basis_i16": q_data,
+        },
+        "controls": ctrl_list,
+        "verification": _format_metrics_block(base_capture.get("held_out_metrics"), sweep_checks),
+        "ai_agent_guide": _default_ai_guide("stereo_conv_reverb"),
+    }
+    if device_detection is not None:
+        doc["device_detection"] = device_detection
+    return doc
+
+
+def build_console_eq_manifest(
+    plugin_name: str,
+    base_capture: dict[str, Any],
+    controls: list[dict[str, Any]] | None = None,
+    latency_samples: int = 0,
+    sweep_checks: list[dict[str, Any]] | None = None,
+    device_detection: dict[str, Any] | None = None,
+    vendor: str = "Clean-Room DSP User",
+) -> dict[str, Any]:
+    """Builds a complete v1.0 `capture_manifest.json` for `ConsoleEqEngine` (6-band RBJ biquad EQ)."""
+    slug = slugify_plugin_name(plugin_name)
+    sr = int(base_capture.get("sr", 48_000))
+    p26 = np.asarray(base_capture["params_26"], dtype=np.float32)
+
+    ctrl_list = list(controls or [])
+    if not ctrl_list:
+        # Expose gain controls for each discovered active band + broadband output trim
+        for b in range(6):
+            off = b * 4
+            kind = int(round(float(p26[off])))
+            if kind in (1, 2, 3):
+                fc = float(p26[off + 1])
+                gd = float(p26[off + 3])
+                label_hz = f"{fc / 1000.0:.1f}k" if fc >= 1000.0 else f"{fc:.0f}Hz"
+                ctrl_list.append(
+                    {
+                        "id": f"band_{b}_gain",
+                        "label": f"Band {b + 1} ({label_hz})",
+                        "kind": "knob",
+                        "role": "eq_gain",
+                        "unit": "dB",
+                        "display_min": -18.0,
+                        "display_max": 18.0,
+                        "default_norm": round(float(np.clip((gd + 18.0) / 36.0, 0.0, 1.0)), 4),
+                        "calibrated": False,
+                        "targets": [{"field": f"band_{b}_gain_db", "mode": "set", "values": [-18.0, -9.0, 0.0, 9.0, 18.0]}],
+                    }
+                )
+        out_db = float(p26[24])
+        ctrl_list.append(
+            {
+                "id": "output_gain",
+                "label": "Output",
+                "kind": "knob",
+                "role": "output_gain",
+                "unit": "dB",
+                "display_min": -12.0,
+                "display_max": 12.0,
+                "default_norm": round(float(np.clip((out_db + 12.0) / 24.0, 0.0, 1.0)), 4),
+                "calibrated": False,
+                "targets": [{"field": "output_gain_db", "mode": "set", "values": [-12.0, -6.0, 0.0, 6.0, 12.0]}],
+            }
+        )
+
+    doc: dict[str, Any] = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "plugin_name": plugin_name,
+        "plugin_slug": slug,
+        "vendor": vendor,
+        "engine": "console_eq",
+        "sample_rate": sr,
+        "latency_samples": int(max(0, latency_samples)),
+        "tail_seconds": float(_DEFAULT_TAIL_SECONDS["console_eq"]),
+        "io_channels": {"in": 2, "out": 2, "supports_mono_to_stereo": True, "midi_in": False},
+        "weights_file": "captured_console_eq_weights.rs",
+        "weights_prefix": "CAPTURED_PLUGIN",
+        "base_params": {
+            "array": [round(float(v), 5) for v in p26],
+            "named": dict(base_capture.get("named_params", {})),
+        },
+        "controls": ctrl_list,
+        "verification": _format_metrics_block(base_capture.get("held_out_metrics"), sweep_checks),
+        "ai_agent_guide": _default_ai_guide("console_eq"),
+    }
+    if device_detection is not None:
+        doc["device_detection"] = device_detection
+    return doc
+
+
+def build_signal_chain_manifest(
+    plugin_name: str,
+    stages: list[tuple[str, dict[str, Any]]],
+    reorderable: bool = True,
+    order_permutations: list[list[str]] | None = None,
+    include_stage_bypass: bool = True,
+    sr: int = 48_000,
+    verification: dict[str, Any] | None = None,
+    vendor: str = "Clean-Room DSP User",
+) -> dict[str, Any]:
+    """
+    Builds a `schema_version: "2.0"` multi-stage reorderable `signal_chain` manifest
+    combining arbitrary captured single-engine stage manifests (e.g. `console_eq` +
+    `program_dynamics` + `stereo_conv_reverb`) with optional live `effects_order` routing.
+    """
+    import itertools
+
+    if not stages:
+        raise ValueError("build_signal_chain_manifest requires at least one stage")
+    slug = slugify_plugin_name(plugin_name)
+    stage_ids = [slugify_plugin_name(sid) for sid, _ in stages]
+    if len(set(stage_ids)) != len(stage_ids):
+        raise ValueError(f"Duplicate stage IDs in signal chain: {stage_ids}")
+
+    if order_permutations is not None:
+        perms = [[slugify_plugin_name(x) for x in p] for p in order_permutations]
+    elif reorderable and len(stage_ids) <= 3:
+        perms = [list(p) for p in itertools.permutations(stage_ids)]
+    else:
+        perms = [list(stage_ids)]
+
+    stage_entries: list[dict[str, Any]] = []
+    flat_controls: list[dict[str, Any]] = []
+    total_latency = 0
+    max_tail = 0.0
+
+    # Optional top-level routing order knob when multiple permutations are exposed
+    if reorderable and len(perms) > 1:
+        order_labels = ["-".join(p) for p in perms]
+        flat_controls.append(
+            {
+                "id": "chain_order",
+                "label": "Chain Order",
+                "kind": "knob",
+                "role": "chain_order",
+                "unit": "",
+                "display_min": 0.0,
+                "display_max": float(len(perms) - 1),
+                "default_norm": 0.0,
+                "calibrated": True,
+                "order_labels": order_labels,
+                "targets": [
+                    {
+                        "field": "chain_order_index",
+                        "mode": "set",
+                        "values": [float(i) for i in range(len(perms))],
+                    }
+                ],
+            }
+        )
+
+    for s_idx, (sid, s_doc) in enumerate(zip(stage_ids, [d for _, d in stages])):
+        total_latency += int(s_doc.get("latency_samples", 0))
+        max_tail = max(max_tail, float(s_doc.get("tail_seconds", 0.0)))
+        bypass_ctrl_idx: int | None = None
+        if include_stage_bypass:
+            bypass_ctrl_idx = len(flat_controls)
+            flat_controls.append(
+                {
+                    "id": f"{sid}_active",
+                    "label": f"{sid.upper()} In",
+                    "kind": "toggle",
+                    "role": "stage_active",
+                    "unit": "",
+                    "display_min": 0.0,
+                    "display_max": 1.0,
+                    "default_norm": 1.0,
+                    "calibrated": True,
+                    "targets": [{"field": f"stage_{s_idx}_active", "mode": "set", "values": [0.0, 1.0]}],
+                }
+            )
+        ctrl_indices: list[int] = []
+        for c in s_doc.get("controls", []):
+            ctrl_indices.append(len(flat_controls))
+            c_copy = dict(c)
+            c_copy["id"] = f"{sid}_{c['id']}"
+            c_copy["label"] = f"{sid.upper()} {c['label']}"
+            c_copy["stage_id"] = sid
+            flat_controls.append(c_copy)
+
+        stage_entries.append(
+            {
+                "stage_id": sid,
+                "stage_index": s_idx,
+                "engine": s_doc["engine"],
+                "bypass_control_index": bypass_ctrl_idx,
+                "control_indices": ctrl_indices,
+                "manifest": s_doc,
+            }
+        )
+
+    return {
+        "schema_version": "2.0",
+        "plugin_name": plugin_name,
+        "plugin_slug": slug,
+        "vendor": vendor,
+        "engine": "signal_chain",
+        "sample_rate": int(sr),
+        "latency_samples": total_latency,
+        "tail_seconds": round(max_tail, 2),
+        "io_channels": {"in": 2, "out": 2, "supports_mono_to_stereo": True, "midi_in": False},
+        "weights_file": "captured_signal_chain_weights.rs",
+        "weights_prefix": "CAPTURED_PLUGIN",
+        "base_params": {
+            "stage_ids": stage_ids,
+            "reorderable": bool(reorderable and len(perms) > 1),
+            "order_permutations": perms,
+        },
+        "stages": stage_entries,
+        "controls": flat_controls,
+        "verification": verification or {},
+        "ai_agent_guide": _default_ai_guide("signal_chain"),
+    }
 
 
 def write_capture_bundle(

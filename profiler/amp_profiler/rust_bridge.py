@@ -153,6 +153,38 @@ class RustDspBridge:
                 self.lib.cleanroom_eval_fdn_reverb_v3.argtypes = stereo_sig
                 self.lib.cleanroom_eval_fdn_reverb_v3.restype = ctypes.c_int
 
+            self._has_fdn_v4 = hasattr(self.lib, "cleanroom_eval_fdn_reverb_v4")
+            if self._has_fdn_v4:
+                self.lib.cleanroom_eval_fdn_reverb_v4.argtypes = stereo_sig
+                self.lib.cleanroom_eval_fdn_reverb_v4.restype = ctypes.c_int
+
+            self._has_prog_dyn_v2 = hasattr(self.lib, "cleanroom_eval_program_dynamics_v2")
+            if self._has_prog_dyn_v2:
+                self.lib.cleanroom_eval_program_dynamics_v2.argtypes = stereo_sig
+                self.lib.cleanroom_eval_program_dynamics_v2.restype = ctypes.c_int
+
+            self._has_stereo_conv = hasattr(self.lib, "cleanroom_eval_stereo_conv_reverb")
+            if self._has_stereo_conv:
+                self.lib.cleanroom_eval_stereo_conv_reverb.argtypes = [
+                    _FP, _FP, ctypes.c_size_t, ctypes.c_float,
+                    _FP, ctypes.c_size_t, ctypes.c_size_t,
+                    _FP, _FP, _FP,
+                ]
+                self.lib.cleanroom_eval_stereo_conv_reverb.restype = ctypes.c_int
+
+            self._has_console_eq = hasattr(self.lib, "cleanroom_eval_console_eq")
+            if self._has_console_eq:
+                self.lib.cleanroom_eval_console_eq.argtypes = stereo_sig
+                self.lib.cleanroom_eval_console_eq.restype = ctypes.c_int
+
+            self._has_tube_spine = hasattr(self.lib, "cleanroom_eval_tube_spine_preamp")
+            if self._has_tube_spine:
+                spine_sig = [_FP, ctypes.c_size_t, ctypes.c_float, _FP, _FP]
+                self.lib.cleanroom_eval_tube_spine_preamp.argtypes = spine_sig
+                self.lib.cleanroom_eval_tube_spine_preamp.restype = ctypes.c_int
+                self.lib.cleanroom_eval_tube_spine_power.argtypes = spine_sig
+                self.lib.cleanroom_eval_tube_spine_power.restype = ctypes.c_int
+
             phased_sig = [_FP, _FP, ctypes.c_size_t, ctypes.c_float, ctypes.c_float, _FP, _FP, _FP]
             for fn_name in ("cleanroom_eval_chorus_flanger_phased", "cleanroom_eval_phaser_phased"):
                 if hasattr(self.lib, fn_name):
@@ -562,6 +594,8 @@ class RustDspBridge:
         self, in_l: np.ndarray, in_r: np.ndarray, params: np.ndarray, sr: float = 48_000.0
     ) -> tuple[np.ndarray, np.ndarray]:
         p = np.ascontiguousarray(params, dtype=np.float32)
+        if len(p) >= 15 and getattr(self, "_has_fdn_v4", False):
+            return self._call_stereo_v21("cleanroom_eval_fdn_reverb_v4", 15, in_l, in_r, p[:15], sr)
         if len(p) >= 14 and getattr(self, "_has_fdn_v3", False):
             return self._call_stereo_v21("cleanroom_eval_fdn_reverb_v3", 14, in_l, in_r, p[:14], sr)
         if len(p) >= 12 and getattr(self, "_has_fdn_v2", False):
@@ -569,9 +603,91 @@ class RustDspBridge:
         return self._call_stereo_v21("cleanroom_eval_fdn_reverb", 10, in_l, in_r, p[:10], sr)
 
     def eval_program_dynamics(
-        self, in_l: np.ndarray, in_r: np.ndarray, params_14: np.ndarray, sr: float = 48_000.0
+        self, in_l: np.ndarray, in_r: np.ndarray, params: np.ndarray, sr: float = 48_000.0
     ) -> tuple[np.ndarray, np.ndarray]:
-        return self._call_stereo_v21("cleanroom_eval_program_dynamics", 14, in_l, in_r, params_14, sr)
+        p = np.ascontiguousarray(params, dtype=np.float32)
+        if len(p) >= 17 and getattr(self, "_has_prog_dyn_v2", False):
+            return self._call_stereo_v21("cleanroom_eval_program_dynamics_v2", 17, in_l, in_r, p[:17], sr)
+        return self._call_stereo_v21("cleanroom_eval_program_dynamics", 14, in_l, in_r, p[:14], sr)
+
+    def eval_stereo_conv_reverb(
+        self,
+        in_l: np.ndarray,
+        in_r: np.ndarray,
+        basis_4d: np.ndarray,
+        params_10: np.ndarray,
+        sr: float = 48_000.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not getattr(self, "_has_stereo_conv", False):
+            raise AttributeError("Compiled cleanroom_dsp predates v2.6 (missing cleanroom_eval_stereo_conv_reverb).")
+        xl = np.ascontiguousarray(in_l, dtype=np.float32)
+        xr = np.ascontiguousarray(in_r, dtype=np.float32)
+        b = np.ascontiguousarray(basis_4d, dtype=np.float32)
+        if b.ndim != 3 or b.shape[1] != 4:
+            raise ValueError(f"Expected basis_4d shape (num_basis, 4, ir_len), got {b.shape}")
+        num_basis, _, ir_len = b.shape
+        p = np.ascontiguousarray(params_10, dtype=np.float32)
+        if len(p) != 10:
+            raise ValueError(f"Expected 10 StereoConvParams, got {len(p)}")
+        n = min(len(xl), len(xr))
+        ol = np.zeros(n, dtype=np.float32)
+        or_ = np.zeros(n, dtype=np.float32)
+        rc = self.lib.cleanroom_eval_stereo_conv_reverb(
+            xl.ctypes.data_as(_FP),
+            xr.ctypes.data_as(_FP),
+            n,
+            float(sr),
+            b.ctypes.data_as(_FP),
+            int(num_basis),
+            int(ir_len),
+            p.ctypes.data_as(_FP),
+            ol.ctypes.data_as(_FP),
+            or_.ctypes.data_as(_FP),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_stereo_conv_reverb failed with code {rc}")
+        return ol, or_
+
+    def eval_console_eq(
+        self, in_l: np.ndarray, in_r: np.ndarray, params_26: np.ndarray, sr: float = 48_000.0
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not getattr(self, "_has_console_eq", False):
+            raise AttributeError("Compiled cleanroom_dsp predates v3.0 (missing cleanroom_eval_console_eq).")
+        return self._call_stereo_v21("cleanroom_eval_console_eq", 26, in_l, in_r, params_26, sr)
+
+    def eval_tube_spine_preamp(
+        self, u_in: np.ndarray, params_18: np.ndarray, sr: float = 48_000.0
+    ) -> np.ndarray:
+        if not getattr(self, "_has_tube_spine", False):
+            raise AttributeError("Compiled cleanroom_dsp predates v3.0 (missing cleanroom_eval_tube_spine_preamp).")
+        x = np.ascontiguousarray(u_in, dtype=np.float32)
+        p = np.ascontiguousarray(params_18, dtype=np.float32)
+        if len(p) != 18:
+            raise ValueError(f"Expected 18 TubeSpineParams, got {len(p)}")
+        y = np.zeros(len(x), dtype=np.float32)
+        rc = self.lib.cleanroom_eval_tube_spine_preamp(
+            x.ctypes.data_as(_FP), len(x), float(sr), p.ctypes.data_as(_FP), y.ctypes.data_as(_FP)
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_tube_spine_preamp failed with code {rc}")
+        return y
+
+    def eval_tube_spine_power(
+        self, y_pi: np.ndarray, params_18: np.ndarray, sr: float = 48_000.0
+    ) -> np.ndarray:
+        if not getattr(self, "_has_tube_spine", False):
+            raise AttributeError("Compiled cleanroom_dsp predates v3.0 (missing cleanroom_eval_tube_spine_power).")
+        x = np.ascontiguousarray(y_pi, dtype=np.float32)
+        p = np.ascontiguousarray(params_18, dtype=np.float32)
+        if len(p) != 18:
+            raise ValueError(f"Expected 18 TubeSpineParams, got {len(p)}")
+        y = np.zeros(len(x), dtype=np.float32)
+        rc = self.lib.cleanroom_eval_tube_spine_power(
+            x.ctypes.data_as(_FP), len(x), float(sr), p.ctypes.data_as(_FP), y.ctypes.data_as(_FP)
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_tube_spine_power failed with code {rc}")
+        return y
 
     def eval_tape_machine(
         self, in_l: np.ndarray, in_r: np.ndarray, params: np.ndarray, sr: float = 48_000.0

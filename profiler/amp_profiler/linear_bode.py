@@ -29,25 +29,40 @@ def capture_bipolar_ir(
     onset: int = 0,
     imp_amp: float = 1e-4,
     pre_pad: int = 128,
+    auto_scale: bool = True,
 ) -> np.ndarray:
     """
     Captures a linear small-signal impulse response using symmetric bipolar impulses:
       h[n] = 0.5 * (y_+[n] - y_-[n]) / imp_amp
+
+    When `auto_scale=True` (default), automatically steps `imp_amp` down if the output peak
+    exceeds `0.05` (`-26 dBFS`), preventing high-gain amps (`+60 dB`) from clipping during
+    linear Bode extraction.
     """
     total = pre_pad + onset + ir_len + 256
-    imp_pos = np.zeros(total, dtype=np.float32)
-    imp_neg = np.zeros(total, dtype=np.float32)
-    imp_pos[pre_pad] = imp_amp
-    imp_neg[pre_pad] = -imp_amp
-
-    backend.settle(full=False)
-    y_pos = backend.render_mono(imp_pos)
-    backend.settle(full=False)
-    y_neg = backend.render_mono(imp_neg)
-
     start = pre_pad + onset
-    ir = 0.5 * (y_pos[start : start + ir_len].astype(np.float64) - y_neg[start : start + ir_len].astype(np.float64)) / imp_amp
-    return ir.astype(np.float32)
+
+    def _run(amp: float) -> tuple[np.ndarray, float]:
+        imp_pos = np.zeros(total, dtype=np.float32)
+        imp_neg = np.zeros(total, dtype=np.float32)
+        imp_pos[pre_pad] = np.float32(amp)
+        imp_neg[pre_pad] = np.float32(-amp)
+
+        backend.settle(full=False)
+        y_pos = backend.render_mono(imp_pos)
+        backend.settle(full=False)
+        y_neg = backend.render_mono(imp_neg)
+
+        yp = y_pos[start : start + ir_len].astype(np.float64)
+        yn = y_neg[start : start + ir_len].astype(np.float64)
+        pk = max(float(np.max(np.abs(yp))), float(np.max(np.abs(yn))))
+        return (0.5 * (yp - yn) / amp).astype(np.float32), pk
+
+    ir, pk_out = _run(float(imp_amp))
+    if auto_scale and pk_out > 0.05 and imp_amp > 1e-6:
+        safe_amp = max(1e-6, float(imp_amp) * (0.015 / pk_out))
+        ir, _ = _run(safe_amp)
+    return ir
 
 
 def ir_to_bode64(ir: np.ndarray, sr: int = SR_DEFAULT, fft_n: int = 4096) -> np.ndarray:
@@ -177,10 +192,10 @@ def capture_switch_combo_tensor(
     combos = np.zeros((n_combos, NUM_FREQS), dtype=np.float32)
     for mask in range(n_combos):
         for bit, pid in enumerate(switch_pids):
-            backend.set_param(pid, 1.0 if ((mask >> bit) & 1) else 0.0)
+            backend.set_param_norm(pid, 1.0 if ((mask >> bit) & 1) else 0.0)
         backend.settle(full=False)
         ir = capture_bipolar_ir(backend, ir_len=1024, onset=onset, imp_amp=imp_amp)
-        combos[mask] = ir_to_bode64(ir, sr=backend.sr) - ref_bode_64
+        combos[mask] = np.clip(ir_to_bode64(ir, sr=backend.sr) - ref_bode_64, -36.0, 36.0)
     return combos
 
 

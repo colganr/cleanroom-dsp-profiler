@@ -709,3 +709,261 @@ def polish_weights_pareto_mr_stft(
         "esr_after_db": round(best_esr, 4),
         "accepted_steps": accepted,
     }
+
+
+def _fast_clip_asym_scalar(z: float, rp: float, rn: float, alpha_soft: float) -> float:
+    r = rp if z >= 0.0 else rn
+    u = z / max(r, 1e-5)
+    u2 = u * u
+    c2 = z / math.sqrt(1.0 + u2)
+    u4 = u2 * u2
+    c8 = z / math.pow(1.0 + u4 * u4, 0.125)
+    return alpha_soft * c2 + (1.0 - alpha_soft) * c8
+
+
+def eval_tube_spine_preamp_py(
+    u_pre: np.ndarray, params_18: np.ndarray, sr: float = SR_DEFAULT
+) -> np.ndarray:
+    """Pure-Python bit-exact reference of `amp_core.rs::TubeSpineState::process_preamp`."""
+    x = np.asarray(u_pre, dtype=np.float32)
+    p = np.asarray(params_18, dtype=np.float64)
+    n = len(x)
+    out = np.zeros(n, dtype=np.float32)
+    k = -2.0 * math.pi / max(float(sr), 8_000.0)
+    p1 = math.exp(k * max(float(p[0]), 5.0))
+    q1 = min(max(1.0 - min(max(float(p[1]), 0.005), 12.0) * (1.0 - p1), 0.0), 0.9997)
+    r1p = max(float(p[2]), 0.05)
+    r1n = max(float(p[3]), 0.05)
+    a1 = min(max(float(p[4]), 0.0), 1.0)
+    kb1 = min(max(float(p[5]), -2.0), 2.0)
+    a_env = 1.0 - math.exp(k * max(float(p[6]), 1.0))
+
+    p2 = math.exp(k * max(float(p[7]), 5.0))
+    q2 = min(max(1.0 - min(max(float(p[8]), 0.005), 12.0) * (1.0 - p2), 0.0), 0.9997)
+    r2p = max(float(p[9]), 0.05)
+    r2n = max(float(p[10]), 0.05)
+    a2 = min(max(float(p[11]), 0.0), 1.0)
+    kb2 = min(max(float(p[12]), -2.0), 2.0)
+
+    u0_z1 = w1_z1 = s1_z1 = v1_z1 = env1 = 0.0
+    v1_d1 = w2_z1 = s2_z1 = v2_z1 = env2 = 0.0
+    for i in range(n):
+        ui = float(x[i])
+        w1 = ui - p1 * u0_z1 + q1 * w1_z1
+        u0_z1, w1_z1 = ui, w1
+        ex1 = max(abs(w1) - 0.15 * r1p, 0.0)
+        env1 += a_env * (ex1 - env1)
+        s1 = _fast_clip_asym_scalar(w1 - kb1 * env1, r1p, r1n, a1) + _fast_clip_asym_scalar(
+            kb1 * env1, r1p, r1n, a1
+        )
+        v1 = s1 - q1 * s1_z1 + p1 * v1_z1
+        s1_z1, v1_z1 = s1, v1
+
+        w2 = v1 - p2 * v1_d1 + q2 * w2_z1
+        v1_d1, w2_z1 = v1, w2
+        ex2 = max(abs(w2) - 0.15 * r2p, 0.0)
+        env2 += a_env * (ex2 - env2)
+        s2 = _fast_clip_asym_scalar(w2 - kb2 * env2, r2p, r2n, a2) + _fast_clip_asym_scalar(
+            kb2 * env2, r2p, r2n, a2
+        )
+        v2 = s2 - q2 * s2_z1 + p2 * v2_z1
+        s2_z1, v2_z1 = s2, v2
+        out[i] = v2
+    return out
+
+
+def eval_tube_spine_power_py(
+    y_pi: np.ndarray, params_18: np.ndarray, sr: float = SR_DEFAULT
+) -> np.ndarray:
+    """Pure-Python bit-exact reference of `amp_core.rs::TubeSpineState::process_power_stage`."""
+    x = np.asarray(y_pi, dtype=np.float32)
+    p = np.asarray(params_18, dtype=np.float64)
+    n = len(x)
+    out = np.zeros(n, dtype=np.float32)
+    k = -2.0 * math.pi / max(float(sr), 8_000.0)
+    r_pwr = max(float(p[13]), 0.05)
+    ap = min(max(float(p[14]), 0.0), 1.0)
+    px = math.exp(k * max(float(p[15]), 5.0))
+    qx = min(max(1.0 - min(max(float(p[16]), 0.005), 12.0) * (1.0 - px), 0.0), 0.9997)
+    k_sag = min(max(float(p[17]), 0.0), 4.0)
+    a_sag = 1.0 - math.exp(k * 18.0)
+
+    ypi_z1 = wx_z1 = sx_z1 = yx_z1 = pwr_sag = 0.0
+    for i in range(n):
+        yi = float(x[i])
+        wx = yi - px * ypi_z1 + qx * wx_z1
+        ypi_z1, wx_z1 = yi, wx
+        pwr_sag += a_sag * (abs(wx) - pwr_sag)
+        r_eff = r_pwr / (1.0 + k_sag * (pwr_sag / (r_pwr + 1e-4)))
+        sx = _fast_clip_asym_scalar(wx, r_eff, r_eff, ap)
+        ya = sx - qx * sx_z1 + px * yx_z1
+        sx_z1, yx_z1 = sx, ya
+        out[i] = ya
+    return out
+
+
+def eval_tube_spine_full(
+    u_pre: np.ndarray,
+    h_post: np.ndarray,
+    params_18: np.ndarray,
+    sr: float = SR_DEFAULT,
+    prefer_rust: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Evaluates the full 3-stage invertible pole-zero `TubeSpine` (`preamp -> H_post -> power_stage`),
+    returning `(y_spine, v2_preamp)`. Uses Rust C ABI when compiled (~50-100x faster).
+    """
+    u32 = np.asarray(u_pre, dtype=np.float32)
+    p18 = np.asarray(params_18, dtype=np.float32)
+    bridge = get_rust_bridge(allow_missing=True) if prefer_rust else None
+    if bridge is not None and getattr(bridge, "_has_tube_spine", False):
+        v2 = bridge.eval_tube_spine_preamp(u32, p18, sr=float(sr))
+        y_pi = np.convolve(v2.astype(np.float64), np.asarray(h_post, dtype=np.float64))[: len(v2)].astype(np.float32)
+        y_sp = bridge.eval_tube_spine_power(y_pi, p18, sr=float(sr))
+        return y_sp, v2
+    v2 = eval_tube_spine_preamp_py(u32, p18, sr=float(sr))
+    y_pi = np.convolve(v2.astype(np.float64), np.asarray(h_post, dtype=np.float64))[: len(v2)].astype(np.float32)
+    y_sp = eval_tube_spine_power_py(y_pi, p18, sr=float(sr))
+    return y_sp, v2
+
+
+def fit_tube_spine_18(
+    u_pre_cal: np.ndarray,
+    y_target_cal: np.ndarray,
+    h_post: np.ndarray,
+    sr: float = SR_DEFAULT,
+) -> np.ndarray:
+    """
+    Fits the 18-parameter 3-stage invertible pole-zero `TubeSpine` (`V1 -> V2 -> H_post -> OT/Sag`)
+    to capture cascaded multi-stage tube grid-blocking phase shifts (`-20..-50 deg` at LF) and
+    power-stage screen sag while preserving exact small-signal linear Bode (`H_pre * H_post`).
+    """
+    n = min(len(u_pre_cal), len(y_target_cal))
+    bridge = get_rust_bridge(allow_missing=True)
+    use_rust = bridge is not None and getattr(bridge, "_has_tube_spine", False)
+    if use_rust:
+        s_a = min(4096, n // 8)
+        s_b = n
+    else:
+        s_a = min(int(sr), max(0, n // 4))
+        s_b = min(n, s_a + int(sr * 2.2))
+    u_sub = np.asarray(u_pre_cal[s_a:s_b], dtype=np.float32)
+    y_sub = np.asarray(y_target_cal[s_a:s_b], dtype=np.float64)
+    hp64 = np.asarray(h_post, dtype=np.float64)
+
+    bounds = [
+        (10.0, 2500.0),  # [0] f_p1
+        (0.01, 8.0),     # [1] g_dc1
+        (0.10, 60.0),    # [2] r1_pos
+        (0.10, 60.0),    # [3] r1_neg
+        (0.0, 1.0),      # [4] a1_soft
+        (-1.2, 1.2),     # [5] k_bias1
+        (1.0, 80.0),     # [6] f_env1
+        (10.0, 2500.0),  # [7] f_p2
+        (0.01, 8.0),     # [8] g_dc2
+        (0.10, 30.0),    # [9] r2_pos
+        (0.10, 30.0),    # [10] r2_neg
+        (0.0, 1.0),      # [11] a2_soft
+        (-1.2, 1.2),     # [12] k_bias2
+        (0.12, 20.0),    # [13] r_pwr
+        (0.0, 1.0),      # [14] ap_soft
+        (10.0, 1200.0),  # [15] f_px
+        (0.01, 8.0),     # [16] g_dcx
+        (0.0, 1.5),      # [17] k_sag
+    ]
+    y_pk = max(float(np.max(np.abs(y_sub))), 0.15)
+    p0 = np.array(
+        [
+            110.0, 0.08, 2.0, 3.0, 0.5, 0.15, 10.0,
+            70.0, 0.08, 0.9, 1.4, 0.3, 0.35,
+            min(max(y_pk * 1.15, 0.25), 4.0), 0.4, 120.0, 0.15, 0.08,
+        ],
+        dtype=np.float32,
+    )
+
+    def _loss(cand: np.ndarray) -> float:
+        ys, _ = eval_tube_spine_full(u_sub, hp64, cand, sr=float(sr), prefer_rust=True)
+        d = y_sub - ys.astype(np.float64)
+        return float(np.mean(d * d))
+
+    # Deterministic multi-scale coordinate polish (inline to avoid circular import with studio_fx_profiler)
+    def _polish(p_init: np.ndarray, steps: list[float], n_rounds: int) -> np.ndarray:
+        best = np.array(p_init, dtype=np.float64)
+        best_l = _loss(best.astype(np.float32))
+        st = list(steps)
+        for _ in range(n_rounds):
+            any_imp = False
+            for idx in range(18):
+                lo, hi = bounds[idx]
+                h = st[idx]
+                imp_dir = False
+                for sgn in (1.0, -1.0):
+                    cand = best.copy()
+                    cand[idx] = min(max(best[idx] + sgn * h, lo), hi)
+                    if abs(cand[idx] - best[idx]) < 1e-12:
+                        continue
+                    v = _loss(cand.astype(np.float32))
+                    if v < best_l:
+                        best_l = v
+                        best = cand
+                        any_imp = True
+                        imp_dir = True
+                        cand2 = best.copy()
+                        cand2[idx] = min(max(best[idx] + sgn * 1.5 * h, lo), hi)
+                        v2 = _loss(cand2.astype(np.float32))
+                        if v2 < best_l:
+                            best_l = v2
+                            best = cand2
+                        break
+                if not imp_dir:
+                    st[idx] *= 0.45
+            if not any_imp:
+                st = [s * 0.5 for s in st]
+        return best.astype(np.float32)
+
+    coarse = [80.0, 0.08, 1.5, 1.5, 0.25, 0.25, 6.0, 60.0, 0.08, 0.5, 0.6, 0.25, 0.25, 0.35, 0.25, 80.0, 0.12, 0.10]
+    fine = [20.0, 0.025, 0.35, 0.35, 0.08, 0.08, 2.0, 15.0, 0.025, 0.12, 0.15, 0.08, 0.08, 0.10, 0.08, 20.0, 0.04, 0.03]
+    best_p = _polish(p0, coarse, n_rounds=5)
+    best_p = _polish(best_p, fine, n_rounds=5)
+    return best_p
+
+
+def fit_amp_180_residual_over_spine(
+    v2_cal: np.ndarray,
+    y_spine_cal: np.ndarray,
+    y_target_cal: np.ndarray,
+    h_post: np.ndarray,
+    sr: float = SR_DEFAULT,
+    skip_samples: int = 4096,
+    rel_reg: float = 2.5e-4,
+    prefer_rust: bool = True,
+    spectral_polish: bool = False,
+) -> np.ndarray:
+    """
+    Fits zero-slope 180-ch additive KONE/Bloom residual weights on top of `TubeSpine`:
+      y_pred = y_spine + conv(inv_shelf(Phi(v2) @ w), h_post)
+    Guaranteed bit-exact with `WienerHammersteinAmp` (`tube_spine_enabled = true`).
+    """
+    n = min(len(v2_cal), len(y_spine_cal), len(y_target_cal))
+    phi, _, pp, pz = eval_amp_features(v2_cal[:n], sr=sr, prefer_rust=prefer_rust)
+    imp_len = max(256, len(h_post) + 128)
+    imp = np.zeros(imp_len, dtype=np.float32)
+    imp[0] = 1.0
+    h_inv_shelf = apply_post_inv_shelf(imp, pp, pz)
+    h_eff = np.convolve(h_inv_shelf.astype(np.float64), np.asarray(h_post, dtype=np.float64))[:imp_len]
+    X_eff = _convolve_matrix_with_ir(phi, h_eff)
+    r_target = y_target_cal[:n].astype(np.float64) - y_spine_cal[:n].astype(np.float64)
+
+    col_mult = np.ones(AMP_CHANNELS, dtype=np.float64)
+    for high_branch in (3, 4, 5):
+        col_mult[high_branch * 9 : (high_branch + 1) * 9] = 3.0
+
+    s0 = min(skip_samples, n // 4)
+    w = solve_scale_penalized_ridge(
+        X_eff[s0:n], r_target[s0:n], rel_reg=rel_reg, abs_reg=2e-6, col_penalty_mult=col_mult
+    )
+    if spectral_polish:
+        w, _ = polish_weights_pareto_mr_stft(
+            w, X_eff[s0:n], y_spine_cal[s0:n], y_target_cal[s0:n], sr=int(sr)
+        )
+    return w

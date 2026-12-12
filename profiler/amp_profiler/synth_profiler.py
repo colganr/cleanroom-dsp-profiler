@@ -2134,14 +2134,51 @@ def verify_synth_capture(
     n_samples: int | None = None,
 ) -> dict:
     """
-    Strictly held-out polyphonic stereo verification on unseen musical MIDI chords & melodies.
+    Strictly held-out stereo verification on unseen musical MIDI chords/melodies.
 
-    Returns Left & Right `VerificationMetrics`, stereo width delta (dB), and phase-invariant
-    MR-STFT (dB) so both phase-locked AND free-running/drifting patches are scored honestly.
+    Returns Left & Right `VerificationMetrics`, stereo width delta (dB), phase-invariant
+    MR-STFT (dB), RMS envelope correlation (`mean_env_corr_pct`), and 1/12-oct log-spectral
+    correlation (`mean_spec_corr_pct`) so both phase-locked AND free-running analog VCO
+    patches are scored honestly. Automatically detects monophonic synths (`is_monophonic`)
+    when no explicit `events` are supplied so mono synths are verified on a held-out melody
+    instead of 3-note chords.
     """
     fs = int(model.sr)
+    is_mono = False
     if events is None or n_samples is None:
-        ev_ho, n_ho = build_synth_heldout_midi(sr=fs)
+        # Probe monophonic vs polyphonic voice architecture (C4 + G4 simultaneous note-on)
+        ev_chk = [
+            MidiEvent.note_on(128, 60, 100),
+            MidiEvent.note_on(256, 67, 100),
+            MidiEvent.note_off(int(0.45 * fs), 60),
+            MidiEvent.note_off(int(0.45 * fs), 67),
+        ]
+        backend.settle(full=False)
+        pl_chk, _ = backend.render_midi_stereo(ev_chk, int(0.55 * fs) + model.onset_samples)
+        seg_chk = pl_chk[model.onset_samples + int(0.10 * fs) : model.onset_samples + int(0.42 * fs)]
+        if len(seg_chk) >= 4096 and float(np.sqrt(np.mean(seg_chk.astype(np.float64) ** 2))) > 1e-4:
+            sp_c = np.abs(np.fft.rfft(seg_chk.astype(np.float64) * np.hanning(len(seg_chk))))
+            f_c = np.fft.rfftfreq(len(seg_chk), d=1.0 / float(fs))
+            c4_e = float(np.max(sp_c[(f_c >= 250.0) & (f_c <= 275.0)])) if np.any((f_c >= 250.0) & (f_c <= 275.0)) else 0.0
+            g4_e = float(np.max(sp_c[(f_c >= 380.0) & (f_c <= 405.0)])) if np.any((f_c >= 380.0) & (f_c <= 405.0)) else 0.0
+            if g4_e > 1e-4 and c4_e < 0.15 * g4_e:
+                is_mono = True
+
+        if is_mono:
+            # Strictly held-out monophonic melody across 4 unseen notes & velocities
+            ev_ho = [
+                MidiEvent.note_on(int(0.02 * fs), 50, 95),
+                MidiEvent.note_off(int(0.46 * fs), 50),
+                MidiEvent.note_on(int(0.58 * fs), 57, 110),
+                MidiEvent.note_off(int(1.04 * fs), 57),
+                MidiEvent.note_on(int(1.16 * fs), 65, 85),
+                MidiEvent.note_off(int(1.62 * fs), 65),
+                MidiEvent.note_on(int(1.74 * fs), 72, 120),
+                MidiEvent.note_off(int(2.20 * fs), 72),
+            ]
+            n_ho = int(2.60 * fs)
+        else:
+            ev_ho, n_ho = build_synth_heldout_midi(sr=fs)
     else:
         ev_ho, n_ho = events, int(n_samples)
 
@@ -2155,6 +2192,30 @@ def verify_synth_capture(
     tag = label or model.name
     m_l = compute_null_metrics(ref_l, pred_l, sr=fs, label=f"{tag} (L)", max_lag=64, skip_samples=256)
     m_r = compute_null_metrics(ref_r, pred_r, sr=fs, label=f"{tag} (R)", max_lag=64, skip_samples=256)
+
+    # Phase-invariant 10 ms RMS envelope correlation & 1/12-oct log-spectral correlation
+    w_env = np.ones(max(int(0.010 * fs), 32), dtype=np.float64)
+    w_env /= float(len(w_env))
+
+    def _env_spec_corr(ref_ch: np.ndarray, pred_ch: np.ndarray) -> tuple[float, float]:
+        r64 = ref_ch.astype(np.float64)
+        p64 = pred_ch.astype(np.float64)
+        er = np.sqrt(np.convolve(r64 * r64, w_env, mode="valid") + 1e-12)
+        ep = np.sqrt(np.convolve(p64 * p64, w_env, mode="valid") + 1e-12)
+        e_c = float(np.corrcoef(er, ep)[0, 1]) * 100.0 if (np.std(er) > 1e-8 and np.std(ep) > 1e-8) else 0.0
+        n_s = min(len(r64), len(p64))
+        hann_s = np.hanning(n_s)
+        Sr = np.log10(np.abs(np.fft.rfft(r64[:n_s] * hann_s)) + 1e-4)
+        Sp = np.log10(np.abs(np.fft.rfft(p64[:n_s] * hann_s)) + 1e-4)
+        fr_s = np.fft.rfftfreq(n_s, d=1.0 / float(fs))
+        bands = np.geomspace(50.0, min(12_000.0, fs * 0.42), 64)
+        br_v = [float(np.mean(Sr[(fr_s >= bands[i]) & (fr_s < bands[i + 1])])) for i in range(63)]
+        bp_v = [float(np.mean(Sp[(fr_s >= bands[i]) & (fr_s < bands[i + 1])])) for i in range(63)]
+        s_c = float(np.corrcoef(br_v, bp_v)[0, 1]) * 100.0 if (np.std(br_v) > 1e-8 and np.std(bp_v) > 1e-8) else 0.0
+        return e_c, s_c
+
+    env_l, spec_l = _env_spec_corr(ref_l, pred_l)
+    env_r, spec_r = _env_spec_corr(ref_r, pred_r)
 
     # Stereo width (Side/Mid) fidelity
     ref_mid = 0.5 * (ref_l.astype(np.float64) + ref_r.astype(np.float64))
@@ -2171,7 +2232,10 @@ def verify_synth_capture(
     return {
         "metrics_l": m_l,
         "metrics_r": m_r,
+        "is_monophonic": bool(is_mono),
         "mean_corr_pct": round(0.5 * (m_l.corr_pct + m_r.corr_pct), 3),
+        "mean_env_corr_pct": round(0.5 * (env_l + env_r), 3),
+        "mean_spec_corr_pct": round(0.5 * (spec_l + spec_r), 3),
         "mean_esr_db": round(0.5 * (m_l.esr_raw_db + m_r.esr_raw_db), 3),
         "mean_mr_stft_db": round(mr_stft_stereo, 3),
         "stereo_width_delta_db": round(width_err_db, 3),
