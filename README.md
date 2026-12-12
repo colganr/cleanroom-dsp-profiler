@@ -3,6 +3,12 @@
 [![CI](https://github.com/colganr/cleanroom-dsp-profiler/actions/workflows/ci.yml/badge.svg)](https://github.com/colganr/cleanroom-dsp-profiler/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+> [!TIP]
+> **Created & Maintained by The Tone Geek** — Companion Open-Source MIT DSP Engine
+> Want to hear this Pure-Rust architecture in ready-to-play standalone + AUv2 / VST3 / CLAP guitar plugins? Try **Slow Burn Trio** (`$49` perpetual / `$0` 7-day offline trial) and **Tunxis Drive** (`$29` perpetual / `$0` 7-day offline trial), or explore our free browser SPICE Labs.
+>
+> [🎸 Pure-Rust Plugins (`/shop`)](https://www.thetonegeek.com/shop?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler) · [🧪 Interactive SPICE Labs](https://www.thetonegeek.com/labs?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler) · [📺 YouTube @TheToneGeek](https://www.youtube.com/@TheToneGeek) · [🔗 All Links](https://www.thetonegeek.com/links?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler)
+
 A **clean-room, black-box audio DSP profiling toolkit, Pure-Rust starter engine, and portable AI coding-agent skill** for capturing **guitar amplifiers, overdrive/boost & bias-starve fuzz/octave pedals, multi-microphone speaker cabinets, spring/plate & modulated `8×8` Householder FDN reverbs, analog BBD & digital delays, true-stereo BBD chorus/flangers, multi-stage staggered analog phasers/Uni-Vibe, harmonic/optical tremolos, Vactrol+SVF envelope filters, program-dependent feedback/FF studio compressors & lookahead limiters, Jiles–Atherton magnetic tape machines, and polyphonic wavetable/VA/FM synthesizers** with **>99% held-out waveform correlation** across interactive knobs, switches, and MIDI performance.
 
 Built to help audio DSP engineers and fellow AI-agent users skip months of trial and error on Wiener–Hammerstein separation, 12AX7 triode **bloom**, B+ power-supply **sag**, cathode-bypass dynamics, coupled `V1 → V2` interstage saturation, 96 kHz recurrent **KONE** reservoirs, closed-form **1st-order ADAA**, **coupled Pareto MR-STFT** spectral polish, **Speaker Cab Time-of-Flight (ToF)** phase alignment, low-rank SVD reverb/tremolo factorization, NE570 BBD delay companding & loop deconvolution, 2-state CdS Vactrol+OTA SVF optimization, **true-stereo + MIDI (`aumu`/`aumf`) synthesizer capture** (mipmapped 2D wavetables, 4-topology self-oscillating ZDF filters, curved DADSR envelopes, stereo unison detune, and Bessel `J_n(β)` FM sideband ID), scale-penalized ridge regression, and hardened zero-allocation, zero-`libm` Pure-Rust SIMD code (`#[inline(never)]` `x86_64` FTZ/DAZ + AVX2/SSE2/NEON).
@@ -327,3 +333,14 @@ Users are solely responsible for complying with all applicable laws, intellectua
 ## Contributing & Pull Requests
 
 Pull requests are warmly welcomed! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for dev setup, invariants, and high-priority contribution ideas (including native live VST3 host backends, live ASIO/CoreAudio/PipeWire hardware loopback drivers, rotary Leslie horn/drum doppler models, granular/phase-vocoder pitch shifters, multiband dynamic EQ, 6-op arbitrary FM graphs, and SIMD/solver optimizations).
+
+---
+
+## Built by The Tone Geek
+
+`cleanroom-dsp-profiler` is maintained in the open under the MIT License by **The Tone Geek** alongside our commercial Pure-Rust audio plugins, interactive browser circuit labs, and open-source hardware schematics:
+
+- **[Slow Burn Trio](https://www.thetonegeek.com/shop?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler)** (`$49` perpetual / `$0` 7-day offline trial) — Pure-Rust 3-amp suite (`'64 Austin`, `Steel String #002`, `Trio Custom`) + full pedalboard (TS10, Klon, Bluesbreaker, Katana, Q-Tron+, Gravity Tank trem/reverb, BBD delay) + NAM A2 & IR export.
+- **[Tunxis Drive](https://www.thetonegeek.com/shop?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler)** (`$29` perpetual / `$0` 7-day offline trial) — Boutique dual-channel Clean/Lead tube amp Pure-Rust suite + NAM A2 & IR export.
+- **[Interactive Browser SPICE Labs](https://www.thetonegeek.com/labs?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler)** — Free browser circuit simulations: [UltraPhonix Bandmaster](https://www.thetonegeek.com/ultraphonix-bandmaster?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler) · [Box-a-Later](https://www.thetonegeek.com/box-a-later?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler) · [Dumbleland #011](https://www.thetonegeek.com/dumbleland-011?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler) · [Steel String Singer #002](https://www.thetonegeek.com/sss-002?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler).
+- **[YouTube @TheToneGeek](https://www.youtube.com/@TheToneGeek)** · **[All Links Hub](https://www.thetonegeek.com/links?utm_source=github&utm_medium=readme&utm_campaign=cleanroom-dsp-profiler)**
