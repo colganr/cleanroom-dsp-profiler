@@ -321,13 +321,9 @@ def _eval_studio_fx_dispatch(
     in_r: np.ndarray,
     params: np.ndarray,
     sr: float,
+    base_capture: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if fx_type == "fdn_reverb":
-        bridge = get_rust_bridge(allow_missing=True)
-        if bridge is not None and len(params) >= 14 and getattr(bridge, "_has_fdn_v3", False):
-            return bridge.eval_fdn_reverb(in_l, in_r, params[:14], sr=sr)
-        if bridge is not None and len(params) >= 12 and getattr(bridge, "_has_fdn_v2", False):
-            return bridge.eval_fdn_reverb(in_l, in_r, params[:12], sr=sr)
         return eval_fdn_reverb(in_l, in_r, params, sr=sr)
     if fx_type == "chorus_flanger":
         return eval_chorus_flanger(in_l, in_r, params, sr=sr)
@@ -336,11 +332,15 @@ def _eval_studio_fx_dispatch(
     if fx_type == "rotary_speaker":
         from .rotary_profiler import eval_rotary_speaker
 
-        return eval_rotary_speaker(in_l, in_r, params, sr=sr)
+        cfl = base_capture.get("cab_fir_l") if base_capture else None
+        cfr = base_capture.get("cab_fir_r") if base_capture else None
+        return eval_rotary_speaker(in_l, in_r, params, sr=sr, cab_fir_l=cfl, cab_fir_r=cfr)
     if fx_type == "program_dynamics":
         return eval_program_dynamics(in_l, in_r, params, sr=sr)
     if fx_type == "tape_machine":
-        return eval_tape_machine(in_l, in_r, params, sr=sr)
+        hfl = base_capture.get("head_fir_l") if base_capture else None
+        hfr = base_capture.get("head_fir_r") if base_capture else None
+        return eval_tape_machine(in_l, in_r, params, sr=sr, head_fir_l=hfl, head_fir_r=hfr)
     if fx_type == "fuzz_rectifier":
         y = eval_fuzz_rectifier(in_l, params, sr=sr)
         return y, y
@@ -379,7 +379,9 @@ def sweep_controls(
     # Extract base parameter vector (upgrade FDN to 15-float v4 & ProgramDynamics to 17-float v2)
     base_vec: np.ndarray
     if fx_type == "fdn_reverb":
-        if "params_15" in base_capture:
+        if "params_16" in base_capture and float(base_capture["params_16"][15]) > 0.0:
+            base_vec = np.asarray(base_capture["params_16"], dtype=np.float32).copy()
+        elif "params_15" in base_capture:
             base_vec = np.asarray(base_capture["params_15"], dtype=np.float32).copy()
         elif "params_14" in base_capture:
             p14 = np.asarray(base_capture["params_14"], dtype=np.float32)
@@ -763,7 +765,7 @@ def sweep_controls(
                 s_tr = min(1024, len(xl_k) // 6)
 
                 def _loss(cand: np.ndarray) -> float:
-                    ml, mr = _eval_studio_fx_dispatch(fx_type, xl_k, xr_k, cand, float(sr))
+                    ml, mr = _eval_studio_fx_dispatch(fx_type, xl_k, xr_k, cand, float(sr), base_capture=base_capture)
                     dl = rl[s_tr:] - ml[s_tr:]
                     dr = rr[s_tr:] - mr[s_tr:]
                     return float(np.mean(dl * dl) + np.mean(dr * dr))

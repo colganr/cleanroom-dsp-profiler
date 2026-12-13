@@ -205,6 +205,18 @@ def detect_device_type(
         ev = [MidiEvent.note_on(256, 60, 110), MidiEvent.note_off(256 + int(0.35 * sr), 60)]
         yl_m, yr_m = backend.render_midi_stereo(ev, int(0.60 * sr))
         midi_pk = max(float(np.max(np.abs(yl_m))), float(np.max(np.abs(yr_m))))
+        if midi_pk <= 1e-3:
+            # Wake up instruments (e.g. tonewheel organs) whose Swell/Expression pedal (CC11/CC7) defaults to 0
+            ev_wake = [
+                MidiEvent.cc(16, 7, 127),
+                MidiEvent.cc(32, 11, 127),
+                MidiEvent.note_on(256, 60, 110),
+                MidiEvent.note_off(256 + int(0.35 * sr), 60),
+            ]
+            yl_m, yr_m = backend.render_midi_stereo(ev_wake, int(0.60 * sr))
+            midi_pk = max(float(np.max(np.abs(yl_m))), float(np.max(np.abs(yr_m))))
+            if midi_pk > 1e-3:
+                evidence["midi_expression_wakeup"] = True
         evidence["midi_note60_peak"] = round(midi_pk, 5)
         if midi_pk > 1e-3:
             is_synth = True
@@ -228,8 +240,10 @@ def detect_device_type(
     backend.settle(full=True)
     probed_onset, imp_pk = backend.probe_onset_latency()
     reported_pdc = int(getattr(backend, "latency_samples", 0) or 0)
-    # Guard 100%-wet delay/reverb plugins against mistaking an effect delay for PDC
-    onset = reported_pdc if (reported_pdc == 0 and probed_onset > 128) else int(probed_onset)
+    pre_compensated = int(getattr(backend, "onset_samples", 0) or 0)
+    eff_expected_pdc = 0 if pre_compensated > 0 else reported_pdc
+    # Guard 100%-wet delay/reverb plugins (even when reported_pdc > 0!) against mistaking pre-delay for PDC
+    onset = eff_expected_pdc if (probed_onset > eff_expected_pdc + 128) else int(probed_onset)
     evidence["probed_onset_samples"] = int(probed_onset)
     evidence["reported_pdc_samples"] = reported_pdc
 
@@ -530,7 +544,13 @@ def detect_device_type(
         h_info = _demod_band_rotor(yr_l, yr_r, tr_al, 2600.0, 0.06, sr)
         evidence["rotary_drum_rate_hz"] = round(d_info["rate_hz"], 3)
         evidence["rotary_horn_rate_hz"] = round(h_info["rate_hz"], 3)
-        if abs(h_info["rate_hz"] - d_info["rate_hz"]) >= 0.20 and h_info["am_depth"] >= 0.12 and d_info["am_depth"] >= 0.08:
+        rate_ratio = h_info["rate_hz"] / max(d_info["rate_hz"], 0.05)
+        if (
+            abs(h_info["rate_hz"] - d_info["rate_hz"]) >= 0.20
+            and 0.38 <= rate_ratio <= 2.60
+            and h_info["am_depth"] >= 0.12
+            and d_info["am_depth"] >= 0.08
+        ):
             reasons.append(
                 f"Dual-rotor acoustic AM+FM split (horn={h_info['rate_hz']:.2f} Hz, drum={d_info['rate_hz']:.2f} Hz)"
             )
@@ -686,7 +706,7 @@ def _rank_candidate_param(p: ParamInfo, engine: str) -> float:
         "pedal": ("drive", "gain", "tone", "level", "volume", "output", "mix", "blend", "treble", "boost"),
         "fdn_reverb": ("send", "dwell", "return", "wet", "dry", "mix", "decay", "time", "size", "damp", "high cut", "tone", "predelay", "pre-delay", "pre delay", "mod"),
         "spring_reverb": ("send", "dwell", "return", "wet", "dry", "mix", "decay", "tone"),
-        "delay_bbd": ("time", "delay", "feedback", "repeat", "regen", "tone", "hard", "damp", "mix", "wet", "dry", "mod"),
+        "delay_bbd": ("time", "delay", "rate", "ms", "feedback", "repeat", "regen", "tone", "hard", "damp", "mix", "echo_vol", "wet", "dry", "mod"),
         "tape_machine": ("drive", "sat", "bias", "gain", "tone", "loss", "rolloff", "head", "bump", "wow", "flutter", "speed", "output", "level", "mix"),
         "chorus_flanger": ("rate", "speed", "depth", "delay", "feedback", "tone", "mix", "wet", "dry", "width"),
         "phaser": ("rate", "speed", "depth", "feedback", "center", "freq", "mix", "wet", "dry"),
@@ -704,6 +724,9 @@ def _rank_candidate_param(p: ParamInfo, engine: str) -> float:
             if engine == "synth" and kw == "shape" and ("eg" in nl or "env" in nl):
                 continue
             score += 5.0
+    if engine == "delay_bbd":
+        if any(k in nl for k in ("pan", "splice", "sync", "note", "wet_solo", "solo", "head_sel")):
+            return -100.0
     # Prefer scene A / Filter 1 / Osc 1 / Amp EG on huge multi-scene synths
     if engine == "synth":
         if any(k in nl for k in ("a osc 1", "osc 1", "a filter 1", "filter 1", "a amp eg", "amp env", "env 1")):
@@ -807,19 +830,19 @@ def _assign_role(engine: str, p: ParamInfo, is_toggle: bool, impact: dict[str, f
         return "return_gain", "wet_gain"
 
     if engine == "delay_bbd":
-        if any(k in nl for k in ("time", "delay", "ms")) and "pre" not in nl:
+        if any(k in nl for k in ("time", "delay", "ms", "rate")) and "pre" not in nl and "note" not in nl and "sync" not in nl:
             return "delay_time", None
         if any(k in nl for k in ("feedback", "repeat", "regen", "fback")):
             return "feedback", None
-        if any(k in nl for k in ("tone", "hard", "damp", "filter", "color", "dark")):
+        if any(k in nl for k in ("tone", "hard", "damp", "filter", "color", "dark", "age", "treble", "bass")):
             return "tone", None
-        if "mix" in nl or "blend" in nl:
+        if "mix" in nl or "blend" in nl or "echo_vol" in nl:
             return "mix", None
         if "dry" in nl:
             return "dry_gain", None
-        if "wet" in nl or "level" in nl or "return" in nl:
-            return "return_gain", None
-        if impact["delta_onset"] > 25.0:
+        if ("wet" in nl or "return" in nl) or (("level" in nl or "vol" in nl) and "input" not in nl and "out" not in nl and "rev" not in nl):
+            return "mix", None
+        if impact["delta_onset"] > 25.0 and "input" not in nl and "out" not in nl and "vol" not in nl:
             return "delay_time", None
         if impact["delta_t60_ratio"] > 0.20:
             return "feedback", None

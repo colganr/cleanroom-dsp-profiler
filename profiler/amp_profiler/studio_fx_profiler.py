@@ -440,6 +440,7 @@ def eval_fdn_reverb_py(
     wet_lpf_hz = float(p[12]) if len(p) >= 14 else 20_000.0
     wet_hpf_hz = float(p[13]) if len(p) >= 14 else 20.0
     stereo_width = min(max(float(p[14]), 0.0), 2.0) if len(p) >= 15 else 1.0
+    dac_lpf_hz = float(p[15]) if len(p) >= 16 else 0.0
 
     a_xover = math.exp(-2.0 * math.pi * xover / sr_s)
     use_wet_lpf = wet_lpf_hz < 19_000.0
@@ -447,6 +448,19 @@ def eval_fdn_reverb_py(
     b_wlp = 1.0 - a_wlp
     use_wet_hpf = wet_hpf_hz > 25.0
     a_whp = math.exp(-2.0 * math.pi * min(max(wet_hpf_hz, 25.0), 2_000.0) / sr_s) if use_wet_hpf else 0.0
+    use_dac_lpf = 250.0 < dac_lpf_hz < (sr_s * 0.46)
+    if use_dac_lpf:
+        g_dac = _fast_tan_svf_scalar(math.pi * min(max(dac_lpf_hz, 250.0), sr_s * 0.46) / sr_s)
+        k1_dac = 1.8477591
+        k2_dac = 0.76536685
+        a1_d1 = 1.0 / (1.0 + g_dac * (g_dac + k1_dac))
+        a2_d1 = g_dac * a1_d1
+        a3_d1 = g_dac * a2_d1
+        a1_d2 = 1.0 / (1.0 + g_dac * (g_dac + k2_dac))
+        a2_d2 = g_dac * a1_d2
+        a3_d2 = g_dac * a2_d2
+    else:
+        a1_d1 = a2_d1 = a3_d1 = a1_d2 = a2_d2 = a3_d2 = 0.0
     use_send_sat = 1.0e-4 < send_rail < 20.0
     ln_1e_m3 = -6.9077554
     base_lens = [b * size for b in FDN_BASE_DELAYS]
@@ -472,6 +486,8 @@ def eval_fdn_reverb_py(
     send_prev_r = 0.0
     wlp1_l = wlp2_l = wlp1_r = wlp2_r = 0.0
     whp_xl = whp_yl = whp_xr = whp_yr = 0.0
+    d1_ic1_l = d1_ic2_l = d2_ic1_l = d2_ic2_l = 0.0
+    d1_ic1_r = d1_ic2_r = d2_ic1_r = d2_ic2_r = 0.0
 
     out_l = np.zeros(n, dtype=np.float32)
     out_r = np.zeros(n, dtype=np.float32)
@@ -563,6 +579,30 @@ def eval_fdn_reverb_py(
             whp_xr = wet_r
             whp_yr = y_hr
             wet_r = y_hr
+        if use_dac_lpf:
+            v3_1l = wet_l - d1_ic2_l
+            v1_1l = a1_d1 * d1_ic1_l + a2_d1 * v3_1l
+            v2_1l = d1_ic2_l + a2_d1 * d1_ic1_l + a3_d1 * v3_1l
+            d1_ic1_l = 2.0 * v1_1l - d1_ic1_l
+            d1_ic2_l = 2.0 * v2_1l - d1_ic2_l
+            v3_2l = v2_1l - d2_ic2_l
+            v1_2l = a1_d2 * d2_ic1_l + a2_d2 * v3_2l
+            v2_2l = d2_ic2_l + a2_d2 * d2_ic1_l + a3_d2 * v3_2l
+            d2_ic1_l = 2.0 * v1_2l - d2_ic1_l
+            d2_ic2_l = 2.0 * v2_2l - d2_ic2_l
+            wet_l = v2_2l
+
+            v3_1r = wet_r - d1_ic2_r
+            v1_1r = a1_d1 * d1_ic1_r + a2_d1 * v3_1r
+            v2_1r = d1_ic2_r + a2_d1 * d1_ic1_r + a3_d1 * v3_1r
+            d1_ic1_r = 2.0 * v1_1r - d1_ic1_r
+            d1_ic2_r = 2.0 * v2_1r - d1_ic2_r
+            v3_2r = v2_1r - d2_ic2_r
+            v1_2r = a1_d2 * d2_ic1_r + a2_d2 * v3_2r
+            v2_2r = d2_ic2_r + a2_d2 * d2_ic1_r + a3_d2 * v3_2r
+            d2_ic1_r = 2.0 * v1_2r - d2_ic1_r
+            d2_ic2_r = 2.0 * v2_2r - d2_ic2_r
+            wet_r = v2_2r
         if abs(stereo_width - 1.0) > 1e-5:
             mid = 0.5 * (wet_l + wet_r)
             side = 0.5 * (wet_l - wet_r) * stereo_width
@@ -805,6 +845,8 @@ def eval_tape_machine_py(
     in_r: np.ndarray,
     params_12: np.ndarray,
     sr: float = 48_000.0,
+    head_fir_l: np.ndarray | None = None,
+    head_fir_r: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Pure-Python/NumPy reference evaluator matching `TapeMachineEngine` in `studio_fx.rs`."""
     xl = np.asarray(in_l, dtype=np.float32)
@@ -955,6 +997,12 @@ def eval_tape_machine_py(
         out_l[i] = _read_hermite_4pt(buf_l, wp, d_samp)
         out_r[i] = _read_hermite_4pt(buf_r, wp, d_samp)
 
+    if head_fir_l is not None and head_fir_r is not None:
+        fl = np.asarray(head_fir_l[:256], dtype=np.float32)
+        fr = np.asarray(head_fir_r[:256], dtype=np.float32)
+        out_l = np.convolve(out_l, fl, mode="full")[:n].astype(np.float32)
+        out_r = np.convolve(out_r, fr, mode="full")[:n].astype(np.float32)
+
     return out_l, out_r
 
 
@@ -1065,12 +1113,21 @@ def eval_program_dynamics(
 
 
 def eval_tape_machine(
-    in_l: np.ndarray, in_r: np.ndarray, params_12: np.ndarray, sr: float = 48_000.0
+    in_l: np.ndarray,
+    in_r: np.ndarray,
+    params_12: np.ndarray,
+    sr: float = 48_000.0,
+    head_fir_l: np.ndarray | None = None,
+    head_fir_r: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     b = get_rust_bridge(allow_missing=True)
     if b is not None and getattr(b, "_has_studio_v21", False):
-        return b.eval_tape_machine(in_l, in_r, params_12, sr=sr)
-    return eval_tape_machine_py(in_l, in_r, params_12, sr=sr)
+        return b.eval_tape_machine(
+            in_l, in_r, params_12, sr=sr, head_fir_l=head_fir_l, head_fir_r=head_fir_r
+        )
+    return eval_tape_machine_py(
+        in_l, in_r, params_12, sr=sr, head_fir_l=head_fir_l, head_fir_r=head_fir_r
+    )
 
 
 def eval_fuzz_rectifier(
@@ -1413,7 +1470,8 @@ def profile_chorus_flanger(
     dry_pks_l = np.zeros(n_imps, dtype=np.float64)
     diff_moment = np.zeros(n_imps, dtype=np.float64)
     cent_tot = np.zeros(n_imps, dtype=np.float64)
-    tap_counts = np.zeros(n_imps, dtype=np.int32)
+    tap_counts_l = np.zeros(n_imps, dtype=np.int32)
+    tap_counts_r = np.zeros(n_imps, dtype=np.int32)
     all_tap_positions: list[float] = []
     search_hi = min(2200, imp_step - 64)
     idx_vec = np.arange(32, search_hi, dtype=np.float64)
@@ -1442,21 +1500,25 @@ def profile_chorus_flanger(
         diff_moment[k] = float(np.sum(idx_vec * (el_sq - er_sq))) / sum_e
         cent_tot[k] = float(np.sum(idx_vec * etot)) / sum_e
 
-        # Count distinct multi-voice tap peaks (>35% of snapshot max, separated by >=20 samples)
-        tot_amp = np.sqrt(etot)
-        pk_thr = max(0.35 * float(np.max(tot_amp)), 0.035)
-        loc_pks: list[int] = []
-        for j in range(1, len(tot_amp) - 1):
-            if tot_amp[j] >= pk_thr and tot_amp[j] >= tot_amp[j - 1] and tot_amp[j] >= tot_amp[j + 1]:
-                if not loc_pks or (j - loc_pks[-1]) >= 20:
-                    loc_pks.append(j)
-                elif tot_amp[j] > tot_amp[loc_pks[-1]]:
-                    loc_pks[-1] = j
-        tap_counts[k] = len(loc_pks)
-        for lp_i in loc_pks:
-            all_tap_positions.append(float(lp_i + 32))
+        # Count distinct multi-voice tap peaks PER CHANNEL (so a 1-voice quadrature stereo chorus
+        # with 1 tap on Left and 1 offset tap on Right is never mistaken for a multi-voice ensemble!).
+        for ch_idx, ch_amp in enumerate((np.abs(sl_w), np.abs(sr_w))):
+            pk_thr_c = max(0.35 * float(np.max(ch_amp)), 0.035)
+            loc_c: list[int] = []
+            for j in range(1, len(ch_amp) - 1):
+                if ch_amp[j] >= pk_thr_c and ch_amp[j] >= ch_amp[j - 1] and ch_amp[j] >= ch_amp[j + 1]:
+                    if not loc_c or (j - loc_c[-1]) >= 20:
+                        loc_c.append(j)
+                    elif ch_amp[j] > ch_amp[loc_c[-1]]:
+                        loc_c[-1] = j
+            if ch_idx == 0:
+                tap_counts_l[k] = len(loc_c)
+            else:
+                tap_counts_r[k] = len(loc_c)
+            for lp_i in loc_c:
+                all_tap_positions.append(float(lp_i + 32))
 
-    med_taps = float(np.median(tap_counts))
+    med_taps = max(float(np.median(tap_counts_l)), float(np.median(tap_counts_r)))
     is_multi_voice = med_taps >= 2.0 and len(all_tap_positions) >= n_imps
 
     # Phase-invariant wet HPF / LPF estimate from 32-impulse cycle-averaged power spectrum
@@ -1493,16 +1555,8 @@ def profile_chorus_flanger(
     lfo_cands: list[float] = [float(lfo_hz)]
     if track_valid:
         tk = np.arange(n_imps, dtype=np.float64) * (float(imp_step) / float(sr))
-        if is_multi_voice:
-            arr_taps = np.asarray(all_tap_positions, dtype=np.float64)
-            p_lo = float(np.percentile(arr_taps, 2.0))
-            p_hi = float(np.percentile(arr_taps, 98.0))
-            base_d_est = 0.5 * (p_hi + p_lo)
-            depth_est = max(0.5 * (p_hi - p_lo), 4.0)
-            # Stereo-difference delay moment `L^2 - R^2` cancels centered voices and isolates
-            # the true 1x fundamental LFO rate without 3x harmonic peak-jumping!
-            sig_tr = diff_moment if float(np.std(diff_moment)) > 1.5 else cent_tot
-            sig_c = sig_tr - np.mean(sig_tr)
+        if float(np.std(diff_moment)) > 1.5:
+            sig_c = diff_moment - np.mean(diff_moment)
             best_f_m = lfo_hz
             best_r2_m = -1.0
             for f_try in np.linspace(0.08, 4.2, 420):
@@ -1515,8 +1569,16 @@ def profile_chorus_flanger(
                     best_r2_m = r2
                     best_f_m = float(f_try)
             if best_r2_m > 0.55:
-                lfo_hz = best_f_m
                 lfo_cands.insert(0, best_f_m)
+                if is_multi_voice:
+                    lfo_hz = best_f_m
+
+        if is_multi_voice:
+            arr_taps = np.asarray(all_tap_positions, dtype=np.float64)
+            p_lo = float(np.percentile(arr_taps, 2.0))
+            p_hi = float(np.percentile(arr_taps, 98.0))
+            base_d_est = 0.5 * (p_hi + p_lo)
+            depth_est = max(0.5 * (p_hi - p_lo), 4.0)
             dry_est = max(dry_est, float(np.clip(abs(np.median(dry_pks_l)), 0.0, 2.0)))
         else:
             base_d_tr = 0.5 * (float(np.max(d_track_l)) + float(np.min(d_track_l)))
@@ -1605,7 +1667,7 @@ def profile_chorus_flanger(
         dry_init_cands.append(min(gain_ratio * 0.72, 2.0))
 
     best_by_sign: dict[float, tuple[float, np.ndarray]] = {}
-    init_phases = np.linspace(0.0, 1.0, 24 if is_multi_voice else 12, endpoint=False)
+    init_phases = np.linspace(0.0, 1.0, 24, endpoint=False)
     wet_signs: tuple[float, ...] = (1.0, -1.0)
     ens_mag_est = 0.35
     if track_valid and is_multi_voice:
@@ -1632,13 +1694,27 @@ def profile_chorus_flanger(
     ]
     fb_cands = (0.0, 0.25, -0.25) if not is_multi_voice else (0.0, 0.22, -0.22)
 
-    best_by_sign: dict[float, tuple[float, np.ndarray]] = {}
-    for f_seed in uniq_lfo_cands[:2]:
+    ens_base_d = base_d_est
+    ens_depth = depth_est
+    if len(all_tap_positions) >= 8:
+        arr_all = np.asarray(all_tap_positions, dtype=np.float64)
+        p_lo_e = float(np.percentile(arr_all, 2.0))
+        p_hi_e = float(np.percentile(arr_all, 98.0))
+        if p_hi_e - p_lo_e >= 6.0:
+            ens_base_d = 0.5 * (p_hi_e + p_lo_e)
+            ens_depth = max(0.5 * (p_hi_e - p_lo_e), 4.0)
+
+    best_by_sign: dict[tuple[bool, bool, float], tuple[float, np.ndarray]] = {}
+    for f_seed in uniq_lfo_cands[:3]:
         for ph_try in init_phases:
             cal_phase[0] = float(ph_try)
             for nv_cand, tri_cand, ens_cand in topo_cands:
+                if not is_multi_voice and nv_cand > 2.0 and abs(ens_cand) < 1e-4:
+                    continue
                 is_ens_c = nv_cand >= 2.0 and abs(ens_cand) > 1e-4
-                d_scale = 1.0 if (is_multi_voice or nv_cand == 1.0) else 1.25
+                d_scale = 1.0 if (is_multi_voice or nv_cand == 1.0 or is_ens_c) else 1.25
+                b_seed = ens_base_d if is_ens_c else base_d_est
+                dep_seed = ens_depth if is_ens_c else (depth_est * d_scale)
                 for fb_init in fb_cands:
                     for d_init in dry_init_cands:
                         if is_ens_c:
@@ -1648,8 +1724,8 @@ def profile_chorus_flanger(
                         for w_sgn in wet_signs:
                             p0 = np.array(
                                 [
-                                    base_d_est,
-                                    depth_est * d_scale,
+                                    b_seed,
+                                    dep_seed,
                                     f_seed,
                                     0.0 if tri_cand >= 0.5 else harm2_est,
                                     st_phase_est,
@@ -1666,9 +1742,10 @@ def profile_chorus_flanger(
                                 dtype=np.float32,
                             )
                             val = fast_loss_fn(p0)
-                            prev = best_by_sign.get(w_sgn)
+                            skey = (nv_cand == 1.0, is_ens_c, w_sgn)
+                            prev = best_by_sign.get(skey)
                             if prev is None or val < prev[0]:
-                                best_by_sign[w_sgn] = (val, p0)
+                                best_by_sign[skey] = (val, p0)
 
     # Fine-sync LFO phase on the winning +wet_gain and -wet_gain seeds before picking winner
     best_p = None
@@ -2017,6 +2094,11 @@ def fit_fdn_wet_hpf_hz(
     mid_m = valid & (band_f >= 650.0) & (band_f <= 1_600.0)
     if int(np.sum(valid)) < 8 or not np.any(mid_m):
         return 20.0
+    peak_ref_hp = float(np.max(ref_db[valid]))
+    valid = valid & (ref_db >= peak_ref_hp - 30.0)
+    mid_m = valid & (band_f >= 650.0) & (band_f <= 1_600.0)
+    if int(np.sum(valid)) < 6 or not np.any(mid_m):
+        return 20.0
 
     # Compensate known cascaded 2-pole wet LPF before anchoring midband so low LPF cutoffs
     # do not bias the 1-pole wet HPF estimate downward.
@@ -2102,6 +2184,13 @@ def fit_fdn_wet_lpf_hz(
     if int(np.sum(valid)) < 8:
         return 20_000.0
 
+    # Restrict to audible active passband/transition bands within 28 dB of peak spectral band so
+    # steep vintage-DAC Nyquist stopbands (-50 .. -100 dB) never pull the 2-pole LPF into the midrange!
+    peak_ref_db = float(np.max(ref_db[valid]))
+    act = valid & (ref_db >= (peak_ref_db - 28.0))
+    if int(np.sum(act)) >= 6:
+        valid = act
+
     # Relative spectral tilt (anchored to low-mid 200..650 Hz floor so gain offsets cancel out)
     low_m = valid & (band_f <= 650.0)
     if not np.any(low_m):
@@ -2109,6 +2198,7 @@ def fit_fdn_wet_lpf_hz(
     delta_targ = (ref_db - fdn_db) - float(np.mean(ref_db[low_m] - fdn_db[low_m]))
     v_f = band_f[valid]
     v_dt = delta_targ[valid]
+    v_w = np.clip(10.0 ** ((ref_db[valid] - peak_ref_db) / 22.0), 0.12, 1.0)
     cos_w = np.cos(2.0 * math.pi * v_f / float(sr))
 
     # Evaluate exact discrete 2-pole LPF magnitude response across 250 Hz .. 20 kHz (+ bypass)
@@ -2128,11 +2218,62 @@ def fit_fdn_wet_lpf_hz(
             h_low = h_db[v_f <= 650.0]
             if len(h_low) > 0:
                 h_db = h_db - float(np.mean(h_low))
-        err = float(np.mean((v_dt - h_db) ** 2))
+        err = float(np.sum(v_w * ((v_dt - h_db) ** 2)) / max(float(np.sum(v_w)), 1e-9))
         if err < best_err:
             best_err = err
             best_fc = float(fc)
     return round(best_fc, 1)
+
+
+def detect_fdn_vintage_dac_lpf_hz(
+    ref_l: np.ndarray,
+    ref_r: np.ndarray,
+    sr: float = 48_000.0,
+    start_s: float = 0.015,
+) -> float:
+    """
+    Detects steep (`>= 24 dB` drop within ~0.35 octave) vintage digital converter Nyquist
+    reconstruction cutoffs (e.g. 1970s/1980s 16–25 kHz SR rack reverbs), returning the
+    4th-order Butterworth `-3 dB` corner `dac_lpf_hz` or `0.0` when absent.
+    """
+    s0 = int(start_s * sr)
+    n = min(len(ref_l), len(ref_r)) - s0
+    if n < 1024:
+        return 0.0
+    n_fft = min(n, 32_768)
+    win = np.hanning(n_fft)
+    rl = ref_l[s0 : s0 + n_fft].astype(np.float64) * win
+    rr = ref_r[s0 : s0 + n_fft].astype(np.float64) * win
+    p_ref = np.abs(np.fft.rfft(rl)) ** 2 + np.abs(np.fft.rfft(rr)) ** 2 + 1e-22
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+
+    f_max = min(19_500.0, float(sr) * 0.45)
+    if f_max <= 3_000.0:
+        return 0.0
+    edges = np.geomspace(400.0, f_max, 49)
+    band_f = np.sqrt(edges[:-1] * edges[1:])
+    band_db = np.full(48, -140.0, dtype=np.float64)
+    for b in range(48):
+        m = (freqs >= edges[b]) & (freqs < edges[b + 1])
+        if np.any(m):
+            band_db[b] = 10.0 * math.log10(float(np.mean(p_ref[m])) + 1e-22)
+
+    peak_db = float(np.max(band_db[:24]))
+    for b in range(8, 44):
+        if band_db[b] >= peak_db - 22.0:
+            drop_cliff = float(band_db[b] - band_db[min(b + 4, 47)])
+            if drop_cliff >= 24.0:
+                # Locate steepest 2-bin cliff edge inside [b .. b+3]
+                best_k = b
+                best_sl = -1.0
+                for k in range(b, min(b + 3, 45)):
+                    if band_db[k] >= peak_db - 24.0:
+                        sl = float(band_db[k] - band_db[k + 2])
+                        if sl > best_sl:
+                            best_sl = sl
+                            best_k = k
+                return round(float(band_f[best_k]), 1)
+    return 0.0
 
 
 def compute_reverb_perceptual_metrics(
@@ -2522,9 +2663,27 @@ def profile_fdn_reverb(
     wchk_l, wchk_r = _eval_fdn_ir(p_wet_chk)
     wet_lpf_est = 20_000.0
     wet_hpf_est = 20.0
+    dac_lpf_est = 0.0
 
     if musical_wet_corr < 0.65:
-        # 1. Exact pre-delay onset alignment: subtract FDN's own fixed internal delay residual
+        # 1. Restore clean physical FDN estimates before spectral/EDC fitting: time-domain MSE on
+        # phase-decorrelated reverbs artificially suppresses `diffusion`, `t60_high_s`, and `crossover_hz`.
+        best_p[2] = np.float32(np.clip(t60_lo_est, 0.15, 20.0))
+        best_p[3] = np.float32(np.clip(t60_hi_est, 0.10, 15.0))
+        best_p[4] = np.float32(2200.0)
+        best_p[5] = np.float32(max(float(best_p[5]), float(diff_est), 0.64))
+        best_p[6] = np.float32(np.clip(mod_hz_est, 0.10, 4.5))
+        best_p[7] = np.float32(np.clip(float(best_p[7]), 3.0, 12.0))
+        best_p[8] = np.float32(dry_est)
+
+        dac_lpf_est = detect_fdn_vintage_dac_lpf_hz(ref_ir_l, ref_ir_r, sr=float(sr))
+        p_wet_chk = np.concatenate(
+            [best_p, np.array([1.0, 100.0, 20_000.0, 20.0, 1.0, dac_lpf_est], dtype=np.float32)]
+        )
+        p_wet_chk[8] = 0.0
+        wchk_l, wchk_r = _eval_fdn_ir(p_wet_chk)
+
+        # Exact pre-delay onset alignment: subtract FDN's own fixed internal delay residual
         pk_wchk = max(float(np.max(np.abs(wchk_l))), float(np.max(np.abs(wchk_r))), 1e-9)
         idx_m = np.where((np.abs(wchk_l[1:]) + np.abs(wchk_r[1:])) > max(pk_wchk * 2.0e-3, 1e-5))[0]
         if len(idx_m) > 0:
@@ -2534,97 +2693,165 @@ def profile_fdn_reverb(
             p_wet_chk[0] = np.float32(pd_aligned)
             wchk_l, wchk_r = _eval_fdn_ir(p_wet_chk)
 
-        # 2. Fit base wet-return 2-pole High-Cut LPF & 1-pole Low-Cut HPF from wet-tail FFT spectrum
+        # 2. Fit base wet-return 2-pole High-Cut LPF & 1-pole Low-Cut HPF from active wet-tail spectrum
         wet_lpf_est = fit_fdn_wet_lpf_hz(ref_ir_l, ref_ir_r, wchk_l, wchk_r, sr=float(sr))
         wet_hpf_est = fit_fdn_wet_hpf_hz(
             ref_ir_l, ref_ir_r, wchk_l, wchk_r, sr=float(sr), wet_lpf_hz=wet_lpf_est
         )
 
-        # 3. Restore exact wet-tail musical RMS & Schroeder EDC (using full 14-param FDN with fitted EQ)
-        # Preserve the directly measured 2-band Schroeder (t60_lo_est, t60_hi_est) ratio so
-        # broadband EDC polishing cannot collapse `t60_high_s` after `wet_lpf_hz` is applied.
+        # 3. Perceptual 4-band Schroeder EDC + 28-band active 1/3-octave wet spectrum + wet-RMS polish
         ref_mus_wet_rms = math.sqrt(float(np.mean(ref_mw_l ** 2 + ref_mw_r ** 2)) + 1e-14)
-        hi_lo_ratio = float(np.clip(t60_hi_est / max(t60_lo_est, 0.08), 0.25, 1.35))
-        p14_init = np.concatenate(
-            [best_p, np.array([1.0, 100.0, wet_lpf_est, wet_hpf_est], dtype=np.float32)]
+        p16_init = np.concatenate(
+            [best_p, np.array([1.0, 100.0, wet_lpf_est, wet_hpf_est, 1.0, dac_lpf_est], dtype=np.float32)]
         )
-        p14_init[2] = np.float32(np.clip(t60_lo_est, 0.15, 20.0))
-        p14_init[3] = np.float32(np.clip(float(p14_init[2]) * hi_lo_ratio, 0.10, 15.0))
-        p14_wet_only = p14_init.copy()
-        p14_wet_only[8] = 0.0
-        mwl0, mwr0 = eval_fdn_reverb(cal_l, cal_r, p14_wet_only, sr=float(sr))
+        p16_wet_only = p16_init.copy()
+        p16_wet_only[8] = 0.0
+        mwl0, mwr0 = eval_fdn_reverb(cal_l, cal_r, p16_wet_only, sr=float(sr))
         rms_mw0 = math.sqrt(float(np.mean(mwl0.astype(np.float64) ** 2 + mwr0.astype(np.float64) ** 2)) + 1e-14)
         if rms_mw0 > 1e-8 and ref_mus_wet_rms > 1e-8:
-            p14_init[9] = np.float32(np.clip(float(p14_init[9]) * (ref_mus_wet_rms / rms_mw0), 0.01, 2.5))
-        # Preserve measured dry gain cleanly
-        p14_init[8] = np.float32(dry_est)
+            p16_init[9] = np.float32(np.clip(float(p16_init[9]) * (ref_mus_wet_rms / rms_mw0), 0.01, 2.5))
+        p16_init[8] = np.float32(dry_est)
 
-        bounds_14 = list(bounds) + [
+        # Precompute calibration 28-band active 1/3-octave wet spectrum & 2-band reference IR EDCs
+        n_cal = len(ref_mw_l)
+        win_cal = np.hanning(n_cal)
+        sr_cal_pow = np.abs(np.fft.rfft(ref_mw_l * win_cal)) ** 2 + np.abs(np.fft.rfft(ref_mw_r * win_cal)) ** 2 + 1e-18
+        f_cal = np.fft.rfftfreq(n_cal, d=1.0 / float(sr))
+        fc_28 = np.geomspace(63.0, min(16_000.0, float(sr) * 0.44), 28)
+        cal_masks = [(f_cal >= fc / 1.122) & (f_cal <= fc * 1.122) for fc in fc_28]
+        ref_b28 = np.array(
+            [10.0 * math.log10(float(np.mean(sr_cal_pow[m])) + 1e-18) if np.any(m) else -120.0 for m in cal_masks],
+            dtype=np.float64,
+        )
+        act_b28 = ref_b28 >= (float(np.max(ref_b28)) - 32.0)
+        if int(np.sum(act_b28)) < 4:
+            act_b28 = np.ones(len(ref_b28), dtype=bool)
+
+        blk_ce = max(int(sr * 0.020), 64)
+        nb_ce = n_cal // blk_ce
+        nb_ce_n = nb_ce * blk_ce
+        ref_ce = np.sqrt(
+            np.mean(
+                ref_mw_l[:nb_ce_n].reshape(nb_ce, blk_ce) ** 2 + ref_mw_r[:nb_ce_n].reshape(nb_ce, blk_ce) ** 2,
+                axis=1,
+            )
+            + 1e-14
+        )
+        ref_ce_z = ref_ce - float(np.mean(ref_ce))
+        ref_ce_norm = max(float(np.linalg.norm(ref_ce_z)), 1e-12)
+
+        n_ir_e = len(ref_ir_l)
+        n_fft_e = 1
+        while n_fft_e < n_ir_e:
+            n_fft_e <<= 1
+        f_ir_e = np.fft.rfftfreq(n_fft_e, d=1.0 / float(sr))
+        Rl_e, Rr_e = np.fft.rfft(ref_ir_l.astype(np.float64), n_fft_e), np.fft.rfft(ref_ir_r.astype(np.float64), n_fft_e)
+        edc_bands_ref: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for f_lo_b, f_hi_b in ((60.0, 300.0), (300.0, 1200.0), (1200.0, 4800.0), (4800.0, min(14000.0, float(sr) * 0.45))):
+            m_eb = (f_ir_e >= f_lo_b) & (f_ir_e <= f_hi_b)
+            if not np.any(m_eb):
+                continue
+            rbl = np.fft.irfft(Rl_e * m_eb, n_fft_e)[:n_ir_e]
+            rbr = np.fft.irfft(Rr_e * m_eb, n_fft_e)[:n_ir_e]
+            be_tot = float(np.sum(rbl * rbl + rbr * rbr))
+            if be_tot < (float(np.sum(ref_ir_l.astype(np.float64) ** 2 + ref_ir_r.astype(np.float64) ** 2)) + 1e-18) * 3e-4:
+                continue
+            edc_rb = 10.0 * np.log10(np.cumsum((rbl * rbl + rbr * rbr)[::-1])[::-1] / max(be_tot, 1e-18) + 1e-10)
+            act_eb = edc_rb >= -35.0
+            if int(np.sum(act_eb)) < 64:
+                act_eb = np.ones(n_ir_e, dtype=bool)
+            edc_bands_ref.append((m_eb, act_eb, np.clip(edc_rb[act_eb][::64], -45.0, 0.0)))
+
+        bounds_16 = list(bounds) + [
             (0.0, 4.0),          # [10] send_gain
             (0.05, 100.0),       # [11] send_sat_rail
-            (250.0, 20_000.0),   # [12] wet_lpf_hz
+            (350.0, 20_000.0),   # [12] wet_lpf_hz
             (20.0, 1_500.0),     # [13] wet_hpf_hz
+            (0.0, 2.0),          # [14] stereo_width
+            (0.0, 22_000.0),     # [15] dac_lpf_hz
         ]
-        bounds_14[0] = (0.0, 7800.0)
-        bounds_14[9] = (0.01, 2.5)
+        bounds_16[0] = (0.0, 7800.0)
+        bounds_16[9] = (0.01, 2.5)
 
-        def acoustic_loss_fn(cand_14: np.ndarray) -> float:
-            p_wet = cand_14.copy()
+        def acoustic_loss_fn(cand_16: np.ndarray) -> float:
+            p_wet = cand_16.copy()
             p_wet[8] = 0.0
-            p_wet[3] = np.float32(np.clip(float(p_wet[2]) * hi_lo_ratio, 0.10, 15.0))
             il_m, ir_m = _eval_fdn_ir(p_wet)
-            edc_m = 10.0 * np.log10(np.cumsum((il_m.astype(np.float64) ** 2 + ir_m.astype(np.float64) ** 2)[::-1])[::-1] + 1e-10)
-            edc_err = float(np.mean((edc_ref_full[::64] - edc_m[::64]) ** 2)) * 4e-4
-            mwl, mwr = eval_fdn_reverb(cal_l, cal_r, p_wet, sr=float(sr))
-            est_mw_rms = math.sqrt(float(np.mean(mwl.astype(np.float64) ** 2 + mwr.astype(np.float64) ** 2)) + 1e-14)
-            wet_rms_err = ((est_mw_rms - ref_mus_wet_rms) / max(ref_mus_wet_rms, 1e-6)) ** 2
-            return edc_err + 2.5 * wet_rms_err
+            El_e = np.fft.rfft(il_m[:n_ir_e].astype(np.float64), n_fft_e)
+            Er_e = np.fft.rfft(ir_m[:n_ir_e].astype(np.float64), n_fft_e)
+            edc_maes_c: list[float] = []
+            for m_eb, act_eb, edc_rc in edc_bands_ref:
+                ebl = np.fft.irfft(El_e * m_eb, n_fft_e)[:n_ir_e]
+                ebr = np.fft.irfft(Er_e * m_eb, n_fft_e)[:n_ir_e]
+                ee_tot = float(np.sum(ebl * ebl + ebr * ebr))
+                edc_eb = 10.0 * np.log10(np.cumsum((ebl * ebl + ebr * ebr)[::-1])[::-1] / max(ee_tot, 1e-18) + 1e-10)
+                edc_ec = np.clip(edc_eb[act_eb][::64], -45.0, 0.0)
+                edc_maes_c.append(float(np.mean(np.abs(edc_rc - edc_ec))))
+            edc_err = float(np.mean(edc_maes_c)) if edc_maes_c else 0.0
 
-        best_p14, _ = _coordinate_polish(
+            mwl, mwr = eval_fdn_reverb(cal_l, cal_r, p_wet, sr=float(sr))
+            mwl64, mwr64 = mwl.astype(np.float64), mwr.astype(np.float64)
+            est_mw_rms = math.sqrt(float(np.mean(mwl64 * mwl64 + mwr64 * mwr64)) + 1e-14)
+            wet_rms_db = abs(20.0 * math.log10(max(est_mw_rms, 1e-12) / max(ref_mus_wet_rms, 1e-12)))
+            se_pow_c = np.abs(np.fft.rfft(mwl64 * win_cal)) ** 2 + np.abs(np.fft.rfft(mwr64 * win_cal)) ** 2 + 1e-18
+            est_b28 = np.array(
+                [10.0 * math.log10(float(np.mean(se_pow_c[m])) + 1e-18) if np.any(m) else -120.0 for m in cal_masks],
+                dtype=np.float64,
+            )
+            spec_mae = float(np.mean(np.abs(est_b28[act_b28] - ref_b28[act_b28])))
+            return edc_err + 0.85 * spec_mae + 2.5 * wet_rms_db
+
+        act_c = [2, 3, 4, 9, 12, 13] + ([15] if dac_lpf_est > 0.0 else [])
+        scl_c = [0.25, 0.20, 450.0, 0.08, 1200.0, 45.0] + ([650.0] if dac_lpf_est > 0.0 else [])
+        best_p16, _ = _coordinate_polish(
             acoustic_loss_fn,
-            p14_init,
-            bounds_14,
-            [2, 9],
-            [0.20, 0.08],
-            n_rounds=4,
+            p16_init,
+            bounds_16,
+            act_c,
+            scl_c,
+            n_rounds=3,
         )
-        best_p14[3] = np.float32(np.clip(float(best_p14[2]) * hi_lo_ratio, 0.10, 15.0))
-        # Final exact analytical wet_gain lock on musical wet-only RMS (< 0.05 dB level delta!)
-        p14_chk = best_p14.copy()
-        p14_chk[8] = 0.0
-        mwl_f, mwr_f = eval_fdn_reverb(cal_l, cal_r, p14_chk, sr=float(sr))
-        rms_mwf = math.sqrt(float(np.mean(mwl_f.astype(np.float64) ** 2 + mwr_f.astype(np.float64) ** 2)) + 1e-14)
-        if rms_mwf > 1e-8 and ref_mus_wet_rms > 1e-8:
-            best_p14[9] = np.float32(np.clip(float(best_p14[9]) * (ref_mus_wet_rms / rms_mwf), 0.01, 2.5))
-        best_p = best_p14[:10].astype(np.float32)
-        wet_lpf_est = float(best_p14[12])
-        wet_hpf_est = float(best_p14[13])
+        act_f = [2, 3, 9, 12] + ([15] if dac_lpf_est > 0.0 else [])
+        scl_f = [0.06, 0.05, 0.02, 280.0] + ([180.0] if dac_lpf_est > 0.0 else [])
+        best_p16, _ = _coordinate_polish(
+            acoustic_loss_fn,
+            best_p16,
+            bounds_16,
+            act_f,
+            scl_f,
+            n_rounds=3,
+        )
         # Match target wet-tail stereo width (`side / mid` ratio) cleanly via FDN v4 [14]
         ref_mid = 0.5 * (ref_ir_l.astype(np.float64) + ref_ir_r.astype(np.float64))
         ref_side = 0.5 * (ref_ir_l.astype(np.float64) - ref_ir_r.astype(np.float64))
         targ_w = math.sqrt(float(np.mean(ref_side ** 2)) + 1e-16) / math.sqrt(float(np.mean(ref_mid ** 2)) + 1e-16)
-        p15_chk = np.concatenate([best_p14, np.array([1.0], dtype=np.float32)])
-        p15_chk[8] = 0.0
-        f_il, f_ir = _eval_fdn_ir(p15_chk)
+        p16_wchk = best_p16.copy()
+        p16_wchk[8] = 0.0
+        p16_wchk[14] = 1.0
+        f_il, f_ir = _eval_fdn_ir(p16_wchk)
         fdn_mid = 0.5 * (f_il.astype(np.float64) + f_ir.astype(np.float64))
         fdn_side = 0.5 * (f_il.astype(np.float64) - f_ir.astype(np.float64))
         fdn_w = math.sqrt(float(np.mean(fdn_side ** 2)) + 1e-16) / math.sqrt(float(np.mean(fdn_mid ** 2)) + 1e-16)
         width_est = float(np.clip(targ_w / max(fdn_w, 0.15), 0.0, 2.0))
-        best_p15 = np.concatenate([best_p14, np.array([width_est], dtype=np.float32)])
-        # Re-lock wet_gain slightly after width change so energy stays invariant
-        p15_chk = best_p15.copy()
-        p15_chk[8] = 0.0
-        mwl_w, mwr_w = eval_fdn_reverb(cal_l, cal_r, p15_chk, sr=float(sr))
+        best_p16[14] = np.float32(width_est)
+
+        # Final exact analytical wet_gain lock on musical wet-only RMS (< 0.05 dB level delta!)
+        p16_chk = best_p16.copy()
+        p16_chk[8] = 0.0
+        mwl_w, mwr_w = eval_fdn_reverb(cal_l, cal_r, p16_chk, sr=float(sr))
         rms_mww = math.sqrt(float(np.mean(mwl_w.astype(np.float64) ** 2 + mwr_w.astype(np.float64) ** 2)) + 1e-14)
         if rms_mww > 1e-8 and ref_mus_wet_rms > 1e-8:
-            best_p15[9] = np.float32(np.clip(float(best_p15[9]) * (ref_mus_wet_rms / rms_mww), 0.01, 2.5))
-            best_p14[9] = best_p15[9]
-            best_p[9] = best_p15[9]
+            best_p16[9] = np.float32(np.clip(float(best_p16[9]) * (ref_mus_wet_rms / rms_mww), 0.01, 2.5))
+
+        best_p = best_p16[:10].astype(np.float32)
+        best_p14 = best_p16[:14].astype(np.float32)
+        best_p15 = best_p16[:15].astype(np.float32)
     else:
         best_p14 = np.concatenate(
             [best_p, np.array([1.0, 100.0, wet_lpf_est, wet_hpf_est], dtype=np.float32)]
         )
         best_p15 = np.concatenate([best_p14, np.array([1.0], dtype=np.float32)])
+        best_p16 = np.concatenate([best_p15, np.array([0.0], dtype=np.float32)])
 
     # 4. Strictly Held-Out Stereo Verification + Phase-Invariant Sub-Band EDC / Wet-RMS Perceptual Metrics
     val_l, val_r = synthesize_heldout_musical_stereo(sr=sr, duration_s=2.6, seed=9103)
@@ -2633,12 +2860,12 @@ def profile_fdn_reverb(
     if onset > 0:
         ref_v_l, ref_v_r = ref_v_l[onset:], ref_v_r[onset:]
         val_l, val_r = val_l[: len(ref_v_l)], val_r[: len(ref_v_r)]
-    est_v_l, est_v_r = eval_fdn_reverb(val_l, val_r, best_p15, sr=float(sr))
+    est_v_l, est_v_r = eval_fdn_reverb(val_l, val_r, best_p16, sr=float(sr))
     metrics = _stereo_null_metrics(ref_v_l, ref_v_r, est_v_l, est_v_r, sr=sr, label="Modulated 8x8 Householder FDN Reverb")
 
-    p15_wet_eval = best_p15.copy()
-    p15_wet_eval[8] = 0.0
-    est_ir_l, est_ir_r = _eval_fdn_ir(p15_wet_eval)
+    p16_wet_eval = best_p16.copy()
+    p16_wet_eval[8] = 0.0
+    est_ir_l, est_ir_r = _eval_fdn_ir(p16_wet_eval)
     perceptual_metrics = compute_reverb_perceptual_metrics(
         ref_ir_l=ref_ir_l,
         ref_ir_r=ref_ir_r,
@@ -2651,7 +2878,7 @@ def profile_fdn_reverb(
         val_in_l=val_l,
         val_in_r=val_r,
         ref_dry_gain=float(dry_est),
-        est_dry_gain=float(best_p15[8]),
+        est_dry_gain=float(best_p16[8]),
         sr=sr,
     )
 
@@ -2661,6 +2888,7 @@ def profile_fdn_reverb(
         "params_10": best_p,
         "params_14": best_p14,
         "params_15": best_p15,
+        "params_16": best_p16,
         "edc_measured": {
             "t60_low_ref_s": round(t60_lo_est, 3),
             "t60_high_ref_s": round(t60_hi_est, 3),
@@ -2669,21 +2897,22 @@ def profile_fdn_reverb(
         },
         "perceptual_metrics": perceptual_metrics,
         "named_params": {
-            "pre_delay_samples": round(float(best_p15[0]), 2),
-            "room_size": round(float(best_p15[1]), 4),
-            "t60_low_s": round(float(best_p15[2]), 3),
-            "t60_high_s": round(float(best_p15[3]), 3),
-            "crossover_hz": round(float(best_p15[4]), 1),
-            "diffusion": round(float(best_p15[5]), 4),
-            "mod_rate_hz": round(float(best_p15[6]), 4),
-            "mod_depth_samples": round(float(best_p15[7]), 3),
-            "dry_gain": round(float(best_p15[8]), 4),
-            "wet_gain": round(float(best_p15[9]), 4),
-            "send_gain": round(float(best_p15[10]), 4),
-            "send_sat_rail": round(float(best_p15[11]), 2),
-            "wet_lpf_hz": round(float(best_p15[12]), 1),
-            "wet_hpf_hz": round(float(best_p15[13]), 1),
-            "stereo_width": round(float(best_p15[14]), 4),
+            "pre_delay_samples": round(float(best_p16[0]), 2),
+            "room_size": round(float(best_p16[1]), 4),
+            "t60_low_s": round(float(best_p16[2]), 3),
+            "t60_high_s": round(float(best_p16[3]), 3),
+            "crossover_hz": round(float(best_p16[4]), 1),
+            "diffusion": round(float(best_p16[5]), 4),
+            "mod_rate_hz": round(float(best_p16[6]), 4),
+            "mod_depth_samples": round(float(best_p16[7]), 3),
+            "dry_gain": round(float(best_p16[8]), 4),
+            "wet_gain": round(float(best_p16[9]), 4),
+            "send_gain": round(float(best_p16[10]), 4),
+            "send_sat_rail": round(float(best_p16[11]), 2),
+            "wet_lpf_hz": round(float(best_p16[12]), 1),
+            "wet_hpf_hz": round(float(best_p16[13]), 1),
+            "stereo_width": round(float(best_p16[14]), 4),
+            "dac_lpf_hz": round(float(best_p16[15]), 1),
         },
         "held_out_metrics": metrics,
     }
@@ -3264,6 +3493,9 @@ def profile_tape_machine(
         ref_cal_l, ref_cal_r = ref_cal_l[onset:], ref_cal_r[onset:]
         cal_sig = cal_sig[: len(ref_cal_l)]
     s_cal = int(0.15 * sr)
+    ref_cal_l_unshifted = ref_cal_l.copy()
+    ref_cal_r_unshifted = ref_cal_r.copy()
+    cal_sig_unshifted = cal_sig.copy()
     # Compensate tiny unreported integer oversampling filter group delay (1..6 samples) ONLY when
     # transport wow/flutter modulation is inactive (`use_mod == False`); when wow/flutter is active,
     # `eval_tape_machine` already applies its `center = w_d + f_d + 2.0` delay buffer.
@@ -3339,7 +3571,90 @@ def profile_tape_machine(
     coarse_scales = [0.35, 0.15, 0.18, 0.04, 1.4, 5.0, 0.4, 0.03, 0.5, 0.15, 0.2, 0.05] + ([4.0] if has_dc_hpf else [])
     best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, coarse_scales, n_rounds=5)
     fine_scales = [0.06, 0.03, 0.04, 0.01, 0.25, 1.0, 0.08, 0.005, 0.08, 0.03, 0.04, 0.008] + ([0.8] if has_dc_hpf else [])
-    best_p, _ = _coordinate_polish(loss_fn, best_p, bounds, active, fine_scales, n_rounds=6)
+    best_p, base_parametric_loss = _coordinate_polish(loss_fn, best_p, bounds, active, fine_scales, n_rounds=6)
+
+    # 3b. Optional 256-tap Wiener-Hammerstein Reproduce-Head / Oversampling Dispersion FIR (`head_fir_l/r`)
+    # Captures exact NAB/CCIR reproduce-head allpass dispersion, gap-loss sinc, and sub-sample oversampling
+    # filters on stationary tape paths (`wow/flutter == 0`), strictly gated by >=15% unshifted MSE improvement!
+    head_fir_l: np.ndarray | None = None
+    head_fir_r: np.ndarray | None = None
+    if wow_depth_est < 0.05 and flut_depth_est < 0.05:
+        n_imp = 256 + 64 + onset
+        imp_p = np.zeros(n_imp, dtype=np.float32)
+        imp_n = np.zeros(n_imp, dtype=np.float32)
+        imp_p[32] = 0.01
+        imp_n[32] = -0.01
+        backend.settle(full=True)
+        yp_l, yp_r = backend.render_stereo(imp_p, imp_p)
+        backend.settle(full=True)
+        yn_l, yn_r = backend.render_stereo(imp_n, imp_n)
+        s_i = 32 + onset
+        raw_hl = (yp_l[s_i : s_i + 256].astype(np.float64) - yn_l[s_i : s_i + 256].astype(np.float64)) / 0.02
+        raw_hr = (yp_r[s_i : s_i + 256].astype(np.float64) - yn_r[s_i : s_i + 256].astype(np.float64)) / 0.02
+        if len(raw_hl) == 256 and len(raw_hr) == 256:
+            taper = np.ones(256, dtype=np.float64)
+            taper[192:] = np.hanning(128)[64:]
+            hl_w = raw_hl * taper
+            hr_w = raw_hr * taper
+            H_mid = np.fft.rfft(hl_w, 1024)
+            f_mid = np.fft.rfftfreq(1024, d=1.0 / float(sr))
+            g_1k = float(np.mean(np.abs(H_mid[(f_mid >= 400.0) & (f_mid <= 1200.0)])))
+            if g_1k > 1e-3:
+                cand_fl = (hl_w / g_1k).astype(np.float32)
+                cand_fr = (hr_w / g_1k).astype(np.float32)
+                # Compare unshifted parametric MSE vs Wiener-Hammerstein Jiles-Atherton + 256-tap head_fir
+                ml_u0, mr_u0 = eval_tape_machine(cal_sig_unshifted, cal_sig_unshifted, best_p, sr=float(sr))
+                unshifted_base_loss = float(
+                    0.5
+                    * (
+                        np.mean((ref_cal_l_unshifted[s_cal:] - ml_u0[s_cal:]) ** 2)
+                        + np.mean((ref_cal_r_unshifted[s_cal:] - mr_u0[s_cal:]) ** 2)
+                    )
+                )
+                bounds_wh = [
+                    (0.15, 6.0), (0.08, 1.0), (0.10, 2.2), (0.0, 0.35), (0.0, 14.0),
+                    (30.0, 160.0), (0.0, 0.0), (0.10, 4.0), (0.0, 0.0),
+                    (4.0, 24.0), (0.0, 0.0), (0.10, 3.5), (0.0, 0.0),
+                ]
+
+                def wh_loss_fn(cand_wh: np.ndarray) -> float:
+                    ml_w, mr_w = eval_tape_machine(
+                        cal_sig_unshifted,
+                        cal_sig_unshifted,
+                        cand_wh,
+                        sr=float(sr),
+                        head_fir_l=cand_fl,
+                        head_fir_r=cand_fr,
+                    )
+                    dl_w = ref_cal_l_unshifted[s_cal:] - ml_w[s_cal:]
+                    dr_w = ref_cal_r_unshifted[s_cal:] - mr_w[s_cal:]
+                    return float(0.5 * (np.mean(dl_w * dl_w) + np.mean(dr_w * dr_w)))
+
+                best_wh_p = None
+                best_wh_loss = float("inf")
+                for c_w in (0.45, 0.75, 0.95):
+                    og_w = float(np.clip(g_1k / c_w, 0.20, 3.0))
+                    for drv_w in (0.85, 1.45):
+                        for hfe_w in (2.0, 5.5):
+                            pw0 = np.array(
+                                [drv_w, c_w, 0.55, 0.08, hfe_w, 60.0, 0.0, wow_hz, 0.0, flut_hz, 0.0, og_w, 0.0],
+                                dtype=np.float32,
+                            )
+                            vw = wh_loss_fn(pw0)
+                            if vw < best_wh_loss:
+                                best_wh_loss = vw
+                                best_wh_p = pw0
+                assert best_wh_p is not None
+                best_wh_p, _ = _coordinate_polish(
+                    wh_loss_fn, best_wh_p, bounds_wh, [0, 1, 2, 3, 4, 11], [0.35, 0.12, 0.18, 0.05, 1.5, 0.06], n_rounds=5
+                )
+                best_wh_p, wh_final_loss = _coordinate_polish(
+                    wh_loss_fn, best_wh_p, bounds_wh, [0, 1, 2, 3, 4, 11], [0.06, 0.025, 0.04, 0.01, 0.25, 0.008], n_rounds=5
+                )
+                if wh_final_loss < unshifted_base_loss * 0.85:
+                    best_p = best_wh_p
+                    head_fir_l = cand_fl
+                    head_fir_r = cand_fr
 
     # 4. Strictly Held-Out Stereo Verification
     val_l, val_r = synthesize_heldout_musical_stereo(sr=sr, duration_s=2.6, seed=9105)
@@ -3348,10 +3663,12 @@ def profile_tape_machine(
     if onset > 0:
         ref_v_l, ref_v_r = ref_v_l[onset:], ref_v_r[onset:]
         val_l, val_r = val_l[: len(ref_v_l)], val_r[: len(ref_v_r)]
-    est_v_l, est_v_r = eval_tape_machine(val_l, val_r, best_p, sr=float(sr))
+    est_v_l, est_v_r = eval_tape_machine(
+        val_l, val_r, best_p, sr=float(sr), head_fir_l=head_fir_l, head_fir_r=head_fir_r
+    )
     metrics = _stereo_null_metrics(ref_v_l, ref_v_r, est_v_l, est_v_r, sr=sr, label="Jiles-Atherton Tape Machine + Wow/Flutter")
 
-    return {
+    out_dict: dict[str, Any] = {
         "fx_type": "tape_machine",
         "sr": int(sr),
         "params_12": best_p[:12].copy(),
@@ -3373,6 +3690,10 @@ def profile_tape_machine(
         },
         "held_out_metrics": metrics,
     }
+    if head_fir_l is not None and head_fir_r is not None:
+        out_dict["head_fir_l"] = head_fir_l
+        out_dict["head_fir_r"] = head_fir_r
+    return out_dict
 
 
 # =============================================================================

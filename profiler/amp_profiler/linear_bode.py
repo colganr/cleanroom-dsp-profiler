@@ -42,7 +42,7 @@ def capture_bipolar_ir(
     total = pre_pad + onset + ir_len + 256
     start = pre_pad + onset
 
-    def _run(amp: float) -> tuple[np.ndarray, float]:
+    def _run(amp: float) -> tuple[np.ndarray, float, float, float]:
         imp_pos = np.zeros(total, dtype=np.float32)
         imp_neg = np.zeros(total, dtype=np.float32)
         imp_pos[pre_pad] = np.float32(amp)
@@ -56,12 +56,38 @@ def capture_bipolar_ir(
         yp = y_pos[start : start + ir_len].astype(np.float64)
         yn = y_neg[start : start + ir_len].astype(np.float64)
         pk = max(float(np.max(np.abs(yp))), float(np.max(np.abs(yn))))
-        return (0.5 * (yp - yn) / amp).astype(np.float32), pk
+        diff_half = 0.5 * (yp - yn)
+        sig_pk = float(np.max(np.abs(diff_half)))
+        # Common-mode `(yp + yn) / 2` isolates simulated analog thermal hiss / 60 Hz hum!
+        noise_rms = float(np.std(0.5 * (yp + yn)))
+        return (diff_half / amp).astype(np.float32), pk, sig_pk, noise_rms
 
-    ir, pk_out = _run(float(imp_amp))
+    ir, pk_out, sig_pk, noise_rms = _run(float(imp_amp))
     if auto_scale and pk_out > 0.05 and imp_amp > 1e-6:
         safe_amp = max(1e-6, float(imp_amp) * (0.015 / pk_out))
-        ir, _ = _run(safe_amp)
+        ir, _, _, _ = _run(safe_amp)
+    elif (
+        auto_scale
+        and noise_rms > 1.0e-6
+        and sig_pk < 35.0 * noise_rms
+        and pk_out < 0.04
+        and imp_amp < 0.05
+    ):
+        # Analog-modeled plugin has simulated tube/tape hiss comparable to `1e-4` impulse response:
+        # step impulse amplitude UP into the clean small-signal linear region (`pk_out <= 0.05`)
+        # and average 8 symmetric bipolar captures (+38 dB SNR boost, zero change on noiseless targets!).
+        est_gain = max((sig_pk - 4.2 * noise_rms) / max(float(imp_amp), 1e-7), 0.35)
+        sig_target = max(0.025, 35.0 * noise_rms)
+        up_amp = min(0.12, max(float(imp_amp) * 25.0, sig_target / est_gain))
+        ir_u0, pk_u0, _, _ = _run(up_amp)
+        if pk_u0 > 0.14:
+            up_amp = max(float(imp_amp) * 2.0, up_amp * (0.045 / pk_u0))
+            ir_u0, _, _, _ = _run(up_amp)
+        acc = ir_u0.astype(np.float64)
+        for _ in range(7):
+            ir_u, _, _, _ = _run(up_amp)
+            acc += ir_u.astype(np.float64)
+        ir = (acc / 8.0).astype(np.float32)
     return ir
 
 

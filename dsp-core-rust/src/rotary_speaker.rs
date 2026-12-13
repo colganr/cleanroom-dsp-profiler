@@ -34,10 +34,11 @@ use crate::simd_ops::{
 
 pub const ROTARY_PARAMS_LEN: usize = 16;
 pub const ROTARY_PARAMS_V2_LEN: usize = 17;
+pub const ROTARY_PARAMS_V3_LEN: usize = 18;
 pub const ROTARY_CAB_FIR_LEN: usize = 64;
-const ROTARY_BUF_LEN: usize = 256;
+const ROTARY_BUF_LEN: usize = 512;
 const ROTARY_BUF_MASK: usize = ROTARY_BUF_LEN - 1;
-const ROTARY_CENTER_DELAY: f32 = 64.0;
+pub const ROTARY_CENTER_DELAY: f32 = 64.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RotarySpeakerParams {
@@ -57,7 +58,8 @@ pub struct RotarySpeakerParams {
     pub horn_level: f32,
     pub drum_level: f32,
     pub output_gain: f32,
-    pub drum_delay_offset: f32, // [16]: -63.0 .. +64.0 samples relative to ROTARY_CENTER_DELAY (0.0 = time-aligned)
+    pub drum_delay_offset: f32, // [16]: offset relative to horn_center_samples (0.0 = time-aligned)
+    pub horn_center_samples: f32, // [17]: acoustic horn center delay in samples (default 64.0)
 }
 
 impl Default for RotarySpeakerParams {
@@ -80,6 +82,7 @@ impl Default for RotarySpeakerParams {
             drum_level: 1.0,
             output_gain: 1.0,
             drum_delay_offset: 0.0,
+            horn_center_samples: ROTARY_CENTER_DELAY,
         }
     }
 }
@@ -107,6 +110,7 @@ impl RotarySpeakerParams {
             drum_level: p[14],
             output_gain: p[15],
             drum_delay_offset: 0.0,
+            horn_center_samples: ROTARY_CENTER_DELAY,
         }
     }
 
@@ -116,6 +120,17 @@ impl RotarySpeakerParams {
         }
         let mut out = Self::from_slice_16(p);
         out.drum_delay_offset = p[16];
+        out
+    }
+
+    pub fn from_slice_18(p: &[f32]) -> Self {
+        if p.len() < ROTARY_PARAMS_V3_LEN {
+            return Self::from_slice_17(p);
+        }
+        let mut out = Self::from_slice_17(p);
+        if p[17] > 1.0 {
+            out.horn_center_samples = p[17];
+        }
         out
     }
 }
@@ -273,10 +288,14 @@ impl RotarySpeakerEngine {
         self.horn_buf[self.wp] = horn_in;
         self.drum_buf[self.wp] = drum_in;
 
-        let h_dop = self.params.horn_doppler_samples.clamp(0.0, 58.0);
-        let d_dop = self.params.drum_doppler_samples.clamp(0.0, 58.0);
-        let h_center = ROTARY_CENTER_DELAY;
-        let d_center = (ROTARY_CENTER_DELAY + self.params.drum_delay_offset).clamp(1.0, 128.0);
+        let h_center = if self.params.horn_center_samples > 1.0 {
+            self.params.horn_center_samples.clamp(16.0, 320.0)
+        } else {
+            ROTARY_CENTER_DELAY
+        };
+        let d_center = (h_center + self.params.drum_delay_offset).clamp(1.0, 384.0);
+        let h_dop = self.params.horn_doppler_samples.clamp(0.0, 160.0);
+        let d_dop = self.params.drum_doppler_samples.clamp(0.0, 120.0);
 
         let spread = wrap_unit_phase(self.params.stereo_spread);
         let ph_h_l = self.horn_phase;
