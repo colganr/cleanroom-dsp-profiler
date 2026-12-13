@@ -58,8 +58,15 @@ def capture_bipolar_ir(
         pk = max(float(np.max(np.abs(yp))), float(np.max(np.abs(yn))))
         diff_half = 0.5 * (yp - yn)
         sig_pk = float(np.max(np.abs(diff_half)))
-        # Common-mode `(yp + yn) / 2` isolates simulated analog thermal hiss / 60 Hz hum!
-        noise_rms = float(np.std(0.5 * (yp + yn)))
+        # Pre-impulse differential window `[onset : start]` isolates true stochastic thermal hiss /
+        # free-running hum (cancelling deterministic DC offset and never confusing post-impulse x^2 asymmetry!).
+        if start - onset >= 16:
+            pre_diff = 0.5 * (
+                y_pos[onset:start].astype(np.float64) - y_neg[onset:start].astype(np.float64)
+            )
+            noise_rms = float(np.std(pre_diff))
+        else:
+            noise_rms = 0.0
         return (diff_half / amp).astype(np.float32), pk, sig_pk, noise_rms
 
     ir, pk_out, sig_pk, noise_rms = _run(float(imp_amp))
