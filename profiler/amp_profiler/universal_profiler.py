@@ -297,33 +297,10 @@ def _profile_amp_interactive(
     s_cal = slice(*slices["calibration"])
     s_ho = slice(*slices["heldout_test"])
 
-    # 1b. Rail-normalized Wiener-Hammerstein scaling (`H_pre' = alpha * H_pre`, `H_post' = H_post / alpha`).
-    # Preserves `H_pre * H_post == H_tot` linearly while mapping amps whose output-volume knob
-    # attenuates the clipping rail well below `AmpCore`'s `±0.212` sweet spot back onto the active
-    # nonlinear basis thresholds (adopted ONLY when it strictly improves calibration ESR by >= 0.5 dB).
     y_cal_probe = _render_aligned_mono(backend, stim[s_cal], onset)
     s0_p = min(4096, len(y_cal_probe) // 4)
-    y_rail_p = float(np.percentile(np.abs(y_cal_probe[s0_p:]), 99.5))
-    y_lin_p = np.convolve(stim[s_cal].astype(np.float64), base_h_tot.astype(np.float64))[: len(y_cal_probe)]
-    lin_p99 = float(np.percentile(np.abs(y_lin_p[s0_p:]), 99.5))
-    if y_rail_p > 1e-4 and y_rail_p < 0.165 and (lin_p99 / y_rail_p) > 1.35:
-        alpha_cand = float(np.clip(0.24 / y_rail_p, 1.2, 12.0))
-        u_p0 = np.convolve(stim[s_cal].astype(np.float64), base_h_pre.astype(np.float64))[: len(y_cal_probe)].astype(np.float32)
-        w_p0 = fit_amp_180_weights(u_p0, y_cal_probe, h_post=base_h_post, sr=sr)
-        yp_p0 = _eval_amp_model_py(stim[s_cal], base_h_pre, base_h_post, w_p0, 1.0, sr)
-        esr_p0 = float(compute_null_metrics(y_cal_probe[s0_p:], yp_p0[s0_p:], sr=sr).esr_raw_db)
 
-        hp_pre_c = (base_h_pre * alpha_cand).astype(np.float32)
-        hp_post_c = (base_h_post / alpha_cand).astype(np.float32)
-        u_pc = (u_p0 * alpha_cand).astype(np.float32)
-        w_pc = fit_amp_180_weights(u_pc, y_cal_probe, h_post=hp_post_c, sr=sr)
-        yp_pc = _eval_amp_model_py(stim[s_cal], hp_pre_c, hp_post_c, w_pc, 1.0, sr)
-        esr_pc = float(compute_null_metrics(y_cal_probe[s0_p:], yp_pc[s0_p:], sr=sr).esr_raw_db)
-        if esr_pc < esr_p0 - 0.5:
-            base_h_pre = hp_pre_c
-            base_h_post = hp_post_c
-
-    # 1c. 2-Pass Alternating Wiener-Hammerstein 1024-Tap Post-Clipping Speaker/Room Deconvolution.
+    # 1b. 2-Pass Alternating Wiener-Hammerstein 1024-Tap Post-Clipping Speaker/Room Deconvolution.
     # Moves fine speaker-cabinet comb notches & non-minimum-phase mic/room reflections out of H_pre
     # and into the 1024-tap H_post (strictly gated by >= 0.35 dB calibration ESR improvement).
     base_h_pre, base_h_post = refine_amp_post_cab_ir_1024(
@@ -335,6 +312,46 @@ def _profile_amp_interactive(
         sr=sr,
         post_len=1024,
     )
+
+    # 1c. Calibration-Gated Drive-Rail Scaling & Front-End Input-Clipper Factorization (`H_pre' = alpha * H_pre`, `H_post' = H_post / alpha`).
+    # Preserves exact small-signal product `H_pre * H_post == H_tot` while resolving two real-world failure modes:
+    #   (i) Output-attenuated amps whose rail sits far below/above `AmpCore`'s active knee (`tgt_u` sweep).
+    #   (ii) Vintage front-end boost / dimed input-stage clippers (e.g. EP-3 Boost -> 5E3 Tweed) where
+    #        continuous low-frequency sine sweeps drain 5Y3 B+ sag during `measure_post_ir_hard_sat` and
+    #        falsely attribute post-clipping speaker/coupling bass to `H_pre` (`flat_pre` candidate).
+    u_cur_p = np.convolve(stim[s_cal].astype(np.float64), base_h_pre.astype(np.float64))[: len(y_cal_probe)].astype(np.float32)
+    w_cur_p = fit_amp_180_weights(u_cur_p, y_cal_probe, h_post=base_h_post, sr=sr)
+    yp_cur_p = _eval_amp_model_py(stim[s_cal], base_h_pre, base_h_post, w_cur_p, 1.0, sr)
+    best_split_esr = float(compute_null_metrics(y_cal_probe[s0_p:], yp_cur_p[s0_p:], sr=sr).esr_raw_db)
+
+    flat_input_clipper_mode = False
+    if best_split_esr > -15.0:
+        pol_tot = -1.0 if float(np.sum(base_h_tot[:8])) < 0.0 else 1.0
+        flat_pre = np.zeros(1024, dtype=np.float32)
+        flat_pre[0] = np.float32(pol_tot)
+        full_post = (base_h_tot.astype(np.float64) * pol_tot).astype(np.float32)
+
+        split_seeds = [(base_h_pre, base_h_post, False), (flat_pre, full_post, True)]
+        best_cand_pair: tuple[np.ndarray, np.ndarray, bool] | None = None
+        best_cand_esr = best_split_esr
+        for sp_pre, sp_post, is_flat_seed in split_seeds:
+            u_sp = np.convolve(stim[s_cal].astype(np.float64), sp_pre.astype(np.float64))[: len(y_cal_probe)]
+            u_p99 = float(np.percentile(np.abs(u_sp[s0_p:]), 99.5))
+            if u_p99 <= 1e-6:
+                continue
+            for tgt_u in (0.26, 0.75, 2.20, 7.50, 20.0):
+                al = float(np.clip(tgt_u / u_p99, 0.03, 40.0))
+                c_pre = (sp_pre.astype(np.float64) * al).astype(np.float32)
+                c_post = (sp_post.astype(np.float64) / al).astype(np.float32)
+                uc = (u_sp * al).astype(np.float32)
+                wc = fit_amp_180_weights(uc, y_cal_probe, h_post=c_post, sr=sr)
+                ypc = _eval_amp_model_py(stim[s_cal], c_pre, c_post, wc, 1.0, sr)
+                esr_c = float(compute_null_metrics(y_cal_probe[s0_p:], ypc[s0_p:], sr=sr).esr_raw_db)
+                if esr_c < best_cand_esr:
+                    best_cand_esr = esr_c
+                    best_cand_pair = (c_pre, c_post, is_flat_seed and tgt_u >= 6.0)
+        if best_cand_pair is not None and best_cand_esr < best_split_esr - 0.50:
+            base_h_pre, base_h_post, flat_input_clipper_mode = best_cand_pair
 
     gain_ctrl = next((c for c in discovered if c.role == "gain"), None)
     switch_ctrls = [c for c in discovered if c.role == "pre_switch"][:4]
@@ -566,7 +583,7 @@ def _profile_amp_interactive(
         y_std_cal = np.convolve(y_nl_std_cal.astype(np.float64), base_h_post.astype(np.float64))[: len(y_ref_cal)].astype(np.float32)
         s0_cal = min(4096, len(y_ref_cal) // 4)
         std_cal_esr = float(compute_null_metrics(y_ref_cal[s0_cal:], y_std_cal[s0_cal:], sr=sr).esr_raw_db)
-        if std_cal_esr > -15.0:
+        if std_cal_esr > -15.0 and not flat_input_clipper_mode:
             cand_spine = fit_tube_spine_18(u_ref_cal, y_ref_cal, base_h_post, sr=sr)
             hyb_weights_list: list[np.ndarray] = []
             y_hyb_ref_cal: np.ndarray | None = None
@@ -1015,10 +1032,18 @@ def _profile_delay_interactive(
         backend.settle(full=True)
         ym = backend.render_mono(imp[: min(len(imp), dry_pk + d_base_i + len(wet_base_fir) + 256)]).astype(np.float64) / 0.08
         dry_lut.append(round(max(0.0, float(np.max(np.abs(ym[dry_pk : dry_pk + 16])))), 5))
-        echo_seg = ym[dry_pk + d_base_i : dry_pk + d_base_i + len(wet_base_fir)]
-        if len(echo_seg) == len(wet_base_fir) and wb_energy > 1e-9:
-            w_proj = float(np.dot(echo_seg, wet_base_fir)) / wb_energy
-            wet_lut.append(round(float(np.clip(w_proj, 0.0, 4.0)), 5))
+        # Maximize inner product across ±40 samples so tape-echo wow/flutter never phase-cancels `wet_lut`!
+        best_proj = 0.0
+        L_wb = len(wet_base_fir)
+        if wb_energy > 1e-9 and len(ym) >= dry_pk + d_base_i + L_wb:
+            s_lo = max(-40, 24 - d_base_i)
+            s_hi = min(40, len(ym) - (dry_pk + d_base_i + L_wb))
+            for s_off in range(s_lo, s_hi + 1):
+                es = ym[dry_pk + d_base_i + s_off : dry_pk + d_base_i + s_off + L_wb]
+                prj = float(np.dot(es, wet_base_fir)) / wb_energy
+                if abs(prj) > abs(best_proj):
+                    best_proj = prj
+            wet_lut.append(round(float(np.clip(abs(best_proj), 0.0, 4.0)), 5))
         else:
             wet_pk = float(np.max(np.abs(ym[dry_pk + 32 :])))
             fir_pk = max(float(np.max(np.abs(wet_base_fir))), 1e-4)

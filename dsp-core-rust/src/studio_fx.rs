@@ -19,8 +19,8 @@
 //!    dead-zone gate), analog octave-up full-wave rectifier blend, pickup LPF, and asymmetric ADAA.
 
 use crate::simd_ops::{
-    adaa_soft_sat_sample, adaa_tanh_sample, fast_exp, fast_log2_pos, fast_powf_pos, fast_sin_2pi,
-    fast_tan_svf, fast_tanh, read_hermite_4pt, DenormalGuard,
+    adaa_soft_sat_sample, adaa_tanh_sample, dot_f32, fast_exp, fast_log2_pos, fast_powf_pos,
+    fast_sin_2pi, fast_tan_svf, fast_tanh, read_hermite_4pt, DenormalGuard,
 };
 use std::f32::consts::PI;
 
@@ -607,6 +607,7 @@ pub const FDN_PARAMS_LEN: usize = 10;
 pub const FDN_PARAMS_V2_LEN: usize = 12;
 pub const FDN_PARAMS_V3_LEN: usize = 14;
 pub const FDN_PARAMS_V4_LEN: usize = 15;
+pub const FDN_PARAMS_V5_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FdnReverbParams {
@@ -625,6 +626,7 @@ pub struct FdnReverbParams {
     pub wet_lpf_hz: f32,        // [12]: >= 19_000.0 = bypass, else 2-pole wet return high-cut LPF
     pub wet_hpf_hz: f32,        // [13]: <= 25.0 = bypass, else 1-pole wet return low-cut HPF
     pub stereo_width: f32,      // [14]: 0.0 = mono, 1.0 = natural stereo, 2.0 = wide M/S
+    pub dac_lpf_hz: f32, // [15]: <= 0.0 = bypass, else 4th-order Butterworth vintage-DAC brickwall LPF
 }
 
 impl Default for FdnReverbParams {
@@ -645,6 +647,7 @@ impl Default for FdnReverbParams {
             wet_lpf_hz: 20_000.0,
             wet_hpf_hz: 20.0,
             stereo_width: 1.0,
+            dac_lpf_hz: 0.0,
         }
     }
 }
@@ -670,6 +673,7 @@ impl FdnReverbParams {
             wet_lpf_hz: 20_000.0,
             wet_hpf_hz: 20.0,
             stereo_width: 1.0,
+            dac_lpf_hz: 0.0,
         }
     }
 
@@ -693,6 +697,7 @@ impl FdnReverbParams {
             wet_lpf_hz: 20_000.0,
             wet_hpf_hz: 20.0,
             stereo_width: 1.0,
+            dac_lpf_hz: 0.0,
         }
     }
 
@@ -716,6 +721,7 @@ impl FdnReverbParams {
             wet_lpf_hz: p[12],
             wet_hpf_hz: p[13],
             stereo_width: 1.0,
+            dac_lpf_hz: 0.0,
         }
     }
 
@@ -739,7 +745,16 @@ impl FdnReverbParams {
             wet_lpf_hz: p[12],
             wet_hpf_hz: p[13],
             stereo_width: p[14],
+            dac_lpf_hz: if p.len() >= FDN_PARAMS_V5_LEN {
+                p[15]
+            } else {
+                0.0
+            },
         }
+    }
+
+    pub fn from_slice_16(p: &[f32]) -> Self {
+        Self::from_slice_15(p)
     }
 }
 
@@ -768,6 +783,7 @@ pub struct ModulatedFdnReverbEngine {
     wet_hp_y_l: f32,
     wet_hp_x_r: f32,
     wet_hp_y_r: f32,
+    dac_ic: [f32; 8],
 }
 
 impl ModulatedFdnReverbEngine {
@@ -797,6 +813,7 @@ impl ModulatedFdnReverbEngine {
             wet_hp_y_l: 0.0,
             wet_hp_x_r: 0.0,
             wet_hp_y_r: 0.0,
+            dac_ic: [0.0; 8],
         }
     }
 
@@ -823,6 +840,7 @@ impl ModulatedFdnReverbEngine {
         self.wet_hp_y_l = 0.0;
         self.wet_hp_x_r = 0.0;
         self.wet_hp_y_r = 0.0;
+        self.dac_ic = [0.0; 8];
     }
 
     #[inline(always)]
@@ -932,6 +950,42 @@ impl ModulatedFdnReverbEngine {
             self.wet_hp_x_r = wet_r;
             self.wet_hp_y_r = y_hr;
             wet_r = y_hr;
+        }
+        // Optional 4th-order Butterworth Cytomic ZDF SVF vintage-DAC brickwall LPF (24 dB/oct)
+        if p.dac_lpf_hz > 250.0_f32 && p.dac_lpf_hz < sr_safe * 0.46_f32 {
+            const K1: f32 = 1.847_759_1_f32;
+            const K2: f32 = 0.765_366_85_f32;
+            let g = fast_tan_svf(PI * p.dac_lpf_hz.clamp(250.0_f32, sr_safe * 0.46_f32) / sr_safe);
+            let a1_1 = 1.0_f32 / (1.0_f32 + g * (g + K1));
+            let a2_1 = g * a1_1;
+            let a3_1 = g * a2_1;
+            let a1_2 = 1.0_f32 / (1.0_f32 + g * (g + K2));
+            let a2_2 = g * a1_2;
+            let a3_2 = g * a2_2;
+
+            let v3_1l = wet_l - self.dac_ic[1];
+            let v1_1l = a1_1 * self.dac_ic[0] + a2_1 * v3_1l;
+            let v2_1l = self.dac_ic[1] + a2_1 * self.dac_ic[0] + a3_1 * v3_1l;
+            self.dac_ic[0] = 2.0 * v1_1l - self.dac_ic[0];
+            self.dac_ic[1] = 2.0 * v2_1l - self.dac_ic[1];
+            let v3_2l = v2_1l - self.dac_ic[3];
+            let v1_2l = a1_2 * self.dac_ic[2] + a2_2 * v3_2l;
+            let v2_2l = self.dac_ic[3] + a2_2 * self.dac_ic[2] + a3_2 * v3_2l;
+            self.dac_ic[2] = 2.0 * v1_2l - self.dac_ic[2];
+            self.dac_ic[3] = 2.0 * v2_2l - self.dac_ic[3];
+            wet_l = v2_2l;
+
+            let v3_1r = wet_r - self.dac_ic[5];
+            let v1_1r = a1_1 * self.dac_ic[4] + a2_1 * v3_1r;
+            let v2_1r = self.dac_ic[5] + a2_1 * self.dac_ic[4] + a3_1 * v3_1r;
+            self.dac_ic[4] = 2.0 * v1_1r - self.dac_ic[4];
+            self.dac_ic[5] = 2.0 * v2_1r - self.dac_ic[5];
+            let v3_2r = v2_1r - self.dac_ic[7];
+            let v1_2r = a1_2 * self.dac_ic[6] + a2_2 * v3_2r;
+            let v2_2r = self.dac_ic[7] + a2_2 * self.dac_ic[6] + a3_2 * v3_2r;
+            self.dac_ic[6] = 2.0 * v1_2r - self.dac_ic[6];
+            self.dac_ic[7] = 2.0 * v2_2r - self.dac_ic[7];
+            wet_r = v2_2r;
         }
 
         // 6. Optional Mid/Side stereo width (`0.0 = mono`, `1.0 = natural`, `2.0 = wide`)
@@ -1400,6 +1454,7 @@ impl ProgramDynamicsEngine {
 const TAPE_BUF_LEN: usize = 2048;
 pub const TAPE_PARAMS_LEN: usize = 12;
 pub const TAPE_PARAMS_V2_LEN: usize = 13;
+pub const TAPE_HEAD_FIR_LEN: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TapeMachineParams {
@@ -1486,6 +1541,9 @@ struct TapeChanState {
 pub struct TapeMachineEngine {
     pub sr: f32,
     pub params: TapeMachineParams,
+    pub head_fir_enabled: bool,
+    pub head_fir_l: [f32; TAPE_HEAD_FIR_LEN],
+    pub head_fir_r: [f32; TAPE_HEAD_FIR_LEN],
     ch_l: TapeChanState,
     ch_r: TapeChanState,
     buf_l: Vec<f32>,
@@ -1493,13 +1551,23 @@ pub struct TapeMachineEngine {
     wp: usize,
     wow_phase: f32,
     flut_phase: f32,
+    fir_hist_l: [f32; TAPE_HEAD_FIR_LEN * 2],
+    fir_hist_r: [f32; TAPE_HEAD_FIR_LEN * 2],
+    fir_pos: usize,
 }
 
 impl TapeMachineEngine {
     pub fn new(sr: f32) -> Self {
+        let mut head_fir_l = [0.0; TAPE_HEAD_FIR_LEN];
+        let mut head_fir_r = [0.0; TAPE_HEAD_FIR_LEN];
+        head_fir_l[0] = 1.0;
+        head_fir_r[0] = 1.0;
         Self {
             sr,
             params: TapeMachineParams::default(),
+            head_fir_enabled: false,
+            head_fir_l,
+            head_fir_r,
             ch_l: TapeChanState::default(),
             ch_r: TapeChanState::default(),
             buf_l: vec![0.0; TAPE_BUF_LEN],
@@ -1507,6 +1575,9 @@ impl TapeMachineEngine {
             wp: 0,
             wow_phase: 0.0,
             flut_phase: 0.0,
+            fir_hist_l: [0.0; TAPE_HEAD_FIR_LEN * 2],
+            fir_hist_r: [0.0; TAPE_HEAD_FIR_LEN * 2],
+            fir_pos: 0,
         }
     }
 
@@ -1518,6 +1589,9 @@ impl TapeMachineEngine {
         self.wp = 0;
         self.wow_phase = 0.0;
         self.flut_phase = 0.0;
+        self.fir_hist_l = [0.0; TAPE_HEAD_FIR_LEN * 2];
+        self.fir_hist_r = [0.0; TAPE_HEAD_FIR_LEN * 2];
+        self.fir_pos = 0;
     }
 
     #[inline(always)]
@@ -1669,26 +1743,50 @@ impl TapeMachineEngine {
 
         let w_d = p.wow_depth_samples.clamp(0.0, 200.0);
         let f_d = p.flutter_depth_samples.clamp(0.0, 40.0);
-        if w_d <= 1e-4 && f_d <= 1e-4 {
-            return (tl, tr);
-        }
-        let center = w_d + f_d + 2.0_f32;
-        let mod_off = w_d * fast_sin_2pi(self.wow_phase) + f_d * fast_sin_2pi(self.flut_phase);
-        let d_samp = (center + mod_off).clamp(1.0, (TAPE_BUF_LEN - 8) as f32);
+        let (mut out_l, mut out_r) = if w_d <= 1e-4 && f_d <= 1e-4 {
+            (tl, tr)
+        } else {
+            let center = w_d + f_d + 2.0_f32;
+            let mod_off = w_d * fast_sin_2pi(self.wow_phase) + f_d * fast_sin_2pi(self.flut_phase);
+            let d_samp = (center + mod_off).clamp(1.0, (TAPE_BUF_LEN - 8) as f32);
 
-        self.wow_phase += p.wow_rate_hz.max(0.0) / sr_safe;
-        if self.wow_phase >= 1.0 {
-            self.wow_phase -= self.wow_phase.floor();
-        }
-        self.flut_phase += p.flutter_rate_hz.max(0.0) / sr_safe;
-        if self.flut_phase >= 1.0 {
-            self.flut_phase -= self.flut_phase.floor();
+            self.wow_phase += p.wow_rate_hz.max(0.0) / sr_safe;
+            if self.wow_phase >= 1.0 {
+                self.wow_phase -= self.wow_phase.floor();
+            }
+            self.flut_phase += p.flutter_rate_hz.max(0.0) / sr_safe;
+            if self.flut_phase >= 1.0 {
+                self.flut_phase -= self.flut_phase.floor();
+            }
+
+            (
+                read_hermite_4pt(&self.buf_l, self.wp, d_samp),
+                read_hermite_4pt(&self.buf_r, self.wp, d_samp),
+            )
+        };
+
+        if self.head_fir_enabled {
+            self.fir_pos = if self.fir_pos == 0 {
+                TAPE_HEAD_FIR_LEN - 1
+            } else {
+                self.fir_pos - 1
+            };
+            let p0 = self.fir_pos;
+            self.fir_hist_l[p0] = out_l;
+            self.fir_hist_l[p0 + TAPE_HEAD_FIR_LEN] = out_l;
+            self.fir_hist_r[p0] = out_r;
+            self.fir_hist_r[p0 + TAPE_HEAD_FIR_LEN] = out_r;
+            out_l = dot_f32(
+                &self.head_fir_l,
+                &self.fir_hist_l[p0..p0 + TAPE_HEAD_FIR_LEN],
+            );
+            out_r = dot_f32(
+                &self.head_fir_r,
+                &self.fir_hist_r[p0..p0 + TAPE_HEAD_FIR_LEN],
+            );
         }
 
-        (
-            read_hermite_4pt(&self.buf_l, self.wp, d_samp),
-            read_hermite_4pt(&self.buf_r, self.wp, d_samp),
-        )
+        (out_l, out_r)
     }
 }
 

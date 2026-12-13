@@ -488,7 +488,9 @@ def build_studio_fx_manifest(
     if base_params_override is not None:
         arr = np.asarray(base_params_override, dtype=np.float32)
     elif fx_type == "fdn_reverb":
-        if "params_15" in base_capture:
+        if "params_16" in base_capture and float(base_capture["params_16"][15]) > 0.0:
+            arr = np.asarray(base_capture["params_16"], dtype=np.float32)
+        elif "params_15" in base_capture:
             arr = np.asarray(base_capture["params_15"], dtype=np.float32)
         elif "params_14" in base_capture:
             p14 = np.asarray(base_capture["params_14"], dtype=np.float32)
@@ -512,6 +514,9 @@ def build_studio_fx_manifest(
     elif fx_type == "chorus_flanger" and "params_11" in base_capture:
         p11 = np.asarray(base_capture["params_11"], dtype=np.float32)
         arr = np.concatenate([p11, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
+    elif fx_type == "rotary_speaker" and "params_18" in base_capture:
+        p18 = np.asarray(base_capture["params_18"], dtype=np.float32)
+        arr = p18 if abs(float(p18[17]) - 64.0) > 1.0 else p18[:17]
     elif fx_type == "rotary_speaker" and "params_17" in base_capture:
         arr = np.asarray(base_capture["params_17"], dtype=np.float32)
     elif fx_type == "rotary_speaker" and "params_16" in base_capture:
@@ -530,6 +535,8 @@ def build_studio_fx_manifest(
         named["wet_hpf_hz"] = round(float(arr[13]), 1)
     if fx_type == "fdn_reverb" and len(arr) >= 15:
         named["stereo_width"] = round(float(arr[14]), 4)
+    if fx_type == "fdn_reverb" and len(arr) >= 16:
+        named["dac_lpf_hz"] = round(float(arr[15]), 1)
     if fx_type == "program_dynamics" and len(arr) >= 17:
         named["sc_tilt_db"] = round(float(arr[14]), 2)
         named["band_split_hz"] = round(float(arr[15]), 1)
@@ -606,6 +613,14 @@ def build_studio_fx_manifest(
                     "cab_fir_r": [round(float(v), 7) for v in np.asarray(base_capture["cab_fir_r"], dtype=np.float32)],
                 }
                 if ("cab_fir_l" in base_capture and "cab_fir_r" in base_capture)
+                else {}
+            ),
+            **(
+                {
+                    "head_fir_l": [round(float(v), 7) for v in np.asarray(base_capture["head_fir_l"], dtype=np.float32)],
+                    "head_fir_r": [round(float(v), 7) for v in np.asarray(base_capture["head_fir_r"], dtype=np.float32)],
+                }
+                if ("head_fir_l" in base_capture and "head_fir_r" in base_capture)
                 else {}
             ),
         },

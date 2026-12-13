@@ -161,6 +161,9 @@ def export_studio_fx_rust_weights(
         if fx_type == "tape_machine" and "params_13" in cap:
             arr_key = "params_13"
             ctor_hint = "TapeMachineParams::from_slice_13"
+        elif fx_type == "fdn_reverb" and "params_16" in cap and float(cap["params_16"][15]) > 0.0:
+            arr_key = "params_16"
+            ctor_hint = "FdnReverbParams::from_slice_16"
         elif fx_type == "fdn_reverb" and "params_15" in cap:
             arr_key = "params_15"
             ctor_hint = "FdnReverbParams::from_slice_15"
@@ -175,7 +178,7 @@ def export_studio_fx_rust_weights(
             ctor_hint = "ProgramDynamicsParams::from_slice_17"
         elif fx_type == "chorus_flanger" and "params_14" in cap:
             p14 = np.asarray(cap["params_14"], dtype=np.float32)
-            if len(p14) >= 14 and (float(p14[11]) > 15.0 or abs(float(p14[12])) > 1e-4 or abs(float(p14[13])) > 1e-4):
+            if len(p14) >= 14 and (float(p14[11]) > 15.0 or abs(float(p14[12])) > 0.05 or abs(float(p14[13])) > 1e-3):
                 arr_key = "params_14"
                 ctor_hint = "ChorusFlangerParams::from_slice_14"
         vec = np.asarray(cap[arr_key], dtype=np.float32)
@@ -431,6 +434,13 @@ def export_interactive_studio_fx_rust_weights(
         base_arr = np.concatenate([base_arr, np.array([20000.0, 20.0, 1.0], dtype=np.float32)])
     elif engine == "fdn_reverb" and len(base_arr) == 14:
         base_arr = np.concatenate([base_arr, np.array([1.0], dtype=np.float32)])
+    elif engine == "fdn_reverb" and len(base_arr) == 16:
+        if float(base_arr[15]) <= 0.0:
+            base_arr = base_arr[:15]
+        else:
+            ctor_name = "from_slice_16"
+            expected_len = 16
+            field_types["dac_lpf_hz"] = "f32"
     elif engine == "program_dynamics" and len(base_arr) == 14:
         base_arr = np.concatenate([base_arr, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
     elif engine == "tape_machine" and len(base_arr) == 12:
@@ -439,6 +449,13 @@ def export_interactive_studio_fx_rust_weights(
         base_arr = np.concatenate([base_arr, np.array([0.0, 0.0, 0.0], dtype=np.float32)])
     elif engine == "rotary_speaker" and len(base_arr) == 16:
         base_arr = np.concatenate([base_arr, np.array([0.0], dtype=np.float32)])
+    elif engine == "rotary_speaker" and len(base_arr) == 18:
+        if abs(float(base_arr[17]) - 64.0) <= 1.0:
+            base_arr = base_arr[:17]
+        else:
+            ctor_name = "from_slice_18"
+            expected_len = 18
+            field_types["horn_center_samples"] = "f32"
     if len(base_arr) != expected_len:
         raise ValueError(f"Expected {expected_len} base params for {engine}, got {len(base_arr)}")
 
@@ -545,6 +562,30 @@ def export_interactive_studio_fx_rust_weights(
             f"        inner.cab_fir_r = {prefix}_CAB_FIR_R;",
             "        inner.cab_fir_enabled = true;",
         ]
+    tape_fir_l = manifest["base_params"].get("head_fir_l") if engine == "tape_machine" else None
+    tape_fir_r = manifest["base_params"].get("head_fir_r") if engine == "tape_machine" else None
+    has_tape_fir = tape_fir_l is not None and tape_fir_r is not None
+    if has_tape_fir:
+        tfl_arr = np.zeros(256, dtype=np.float32)
+        tfr_arr = np.zeros(256, dtype=np.float32)
+        tl_in = np.asarray(tape_fir_l, dtype=np.float32)
+        tr_in = np.asarray(tape_fir_r, dtype=np.float32)
+        tfl_arr[: min(len(tl_in), 256)] = tl_in[: min(len(tl_in), 256)]
+        tfr_arr[: min(len(tr_in), 256)] = tr_in[: min(len(tr_in), 256)]
+        lines.extend(
+            [
+                "",
+                f"pub const {prefix}_HEAD_FIR_L: [f32; 256] = [{_fmt_f32_row(tfl_arr)}];",
+                f"pub const {prefix}_HEAD_FIR_R: [f32; 256] = [{_fmt_f32_row(tfr_arr)}];",
+            ]
+        )
+        init_extra.extend(
+            [
+                f"        inner.head_fir_l = {prefix}_HEAD_FIR_L;",
+                f"        inner.head_fir_r = {prefix}_HEAD_FIR_R;",
+                "        inner.head_fir_enabled = true;",
+            ]
+        )
 
     lines.extend(
         [

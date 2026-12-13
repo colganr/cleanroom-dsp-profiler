@@ -1128,6 +1128,56 @@ pub unsafe extern "C" fn cleanroom_eval_tape_machine_v2(
     0
 }
 
+/// Evaluates `TapeMachineEngine` v3 (`params_13` + optional 256-tap stereo reproduce-head / oversampling dispersion FIR).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `n` `f32` values; `params_13` to `13` `f32`s.
+/// - If non-null, `head_fir_l` and `head_fir_r` must each point to `256` (`TAPE_HEAD_FIR_LEN`) `f32` values.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_tape_machine_v3(
+    in_l: *const f32,
+    in_r: *const f32,
+    n: usize,
+    sr: f32,
+    params_13: *const f32,
+    head_fir_l: *const f32,
+    head_fir_r: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || params_13.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || n == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, n);
+    let xr = slice::from_raw_parts(in_r, n);
+    let p = slice::from_raw_parts(params_13, studio_fx::TAPE_PARAMS_V2_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, n);
+    let or_ = slice::from_raw_parts_mut(out_r, n);
+
+    let mut eng = studio_fx::TapeMachineEngine::new(sr);
+    eng.params = studio_fx::TapeMachineParams::from_slice_13(p);
+    if !head_fir_l.is_null() && !head_fir_r.is_null() {
+        let fl = slice::from_raw_parts(head_fir_l, studio_fx::TAPE_HEAD_FIR_LEN);
+        let fr = slice::from_raw_parts(head_fir_r, studio_fx::TAPE_HEAD_FIR_LEN);
+        eng.head_fir_l.copy_from_slice(fl);
+        eng.head_fir_r.copy_from_slice(fr);
+        eng.head_fir_enabled = true;
+    }
+    for i in 0..n {
+        let (l, r) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = l;
+        or_[i] = r;
+    }
+    0
+}
+
 /// Evaluates `FuzzRectifierEngine` across `n` mono samples (`params_10`).
 ///
 /// # Safety
@@ -1263,6 +1313,40 @@ pub unsafe extern "C" fn cleanroom_eval_fdn_reverb_v4(
     let or_ = slice::from_raw_parts_mut(out_r, num_samples);
     let mut eng = studio_fx::ModulatedFdnReverbEngine::new(sr);
     eng.params = studio_fx::FdnReverbParams::from_slice_15(p);
+    for i in 0..num_samples {
+        let (yl, yr) = eng.process_sample(xl[i], xr[i]);
+        ol[i] = yl;
+        or_[i] = yr;
+    }
+    0
+}
+
+/// Evaluates `ModulatedFdnReverbEngine` v5 (`16`-float params including `stereo_width` & `dac_lpf_hz`).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must each point to `num_samples` `f32` values; `params_16` to `16` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_fdn_reverb_v5(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_16: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null() || in_r.is_null() || params_16.is_null() || out_l.is_null() || out_r.is_null()
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let p = slice::from_raw_parts(params_16, studio_fx::FDN_PARAMS_V5_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = studio_fx::ModulatedFdnReverbEngine::new(sr);
+    eng.params = studio_fx::FdnReverbParams::from_slice_16(p);
     for i in 0..num_samples {
         let (yl, yr) = eng.process_sample(xl[i], xr[i]);
         ol[i] = yl;
@@ -1476,6 +1560,47 @@ pub unsafe extern "C" fn cleanroom_eval_rotary_speaker_v2(
     let or_ = slice::from_raw_parts_mut(out_r, num_samples);
     let mut eng = rotary_speaker::RotarySpeakerEngine::new(sr);
     eng.params = rotary_speaker::RotarySpeakerParams::from_slice_17(p);
+    if !cab_fir_l.is_null() && !cab_fir_r.is_null() {
+        let fl = slice::from_raw_parts(cab_fir_l, rotary_speaker::ROTARY_CAB_FIR_LEN);
+        let fr = slice::from_raw_parts(cab_fir_r, rotary_speaker::ROTARY_CAB_FIR_LEN);
+        eng.cab_fir_l.copy_from_slice(fl);
+        eng.cab_fir_r.copy_from_slice(fr);
+        eng.cab_fir_enabled = true;
+    }
+    eng.reset();
+    eng.process_block(xl, xr, ol, or_);
+    0
+}
+
+/// Evaluates [`rotary_speaker::RotarySpeakerEngine`] with v3.3 18-float params
+/// (`drum_delay_offset` + `horn_center_samples`) and optional 64-tap stereo cabinet FIR.
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must point to `num_samples` `f32`s; `params_18` to `18` `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_rotary_speaker_v3(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_18: *const f32,
+    cab_fir_l: *const f32,
+    cab_fir_r: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null() || in_r.is_null() || params_18.is_null() || out_l.is_null() || out_r.is_null()
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let p = slice::from_raw_parts(params_18, rotary_speaker::ROTARY_PARAMS_V3_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = rotary_speaker::RotarySpeakerEngine::new(sr);
+    eng.params = rotary_speaker::RotarySpeakerParams::from_slice_18(p);
     if !cab_fir_l.is_null() && !cab_fir_r.is_null() {
         let fl = slice::from_raw_parts(cab_fir_l, rotary_speaker::ROTARY_CAB_FIR_LEN);
         let fr = slice::from_raw_parts(cab_fir_r, rotary_speaker::ROTARY_CAB_FIR_LEN);
@@ -2600,6 +2725,7 @@ mod tests {
             drum_level: 1.0,
             output_gain: 1.0,
             drum_delay_offset: 0.0,
+            horn_center_samples: 64.0,
         };
         flat.reset();
         for &freq in &[120.0_f32, 800.0, 4_000.0] {
@@ -2644,5 +2770,88 @@ mod tests {
             diff_e > sum_e * 0.02,
             "Active dual-rotor rotary speaker must produce strong stereo decorrelation"
         );
+    }
+
+    #[test]
+    fn test_v33_fdn_v5_dac_lpf_tape_v3_head_fir_and_rotary_v3() {
+        use crate::rotary_speaker::{RotarySpeakerEngine, RotarySpeakerParams};
+        use crate::studio_fx::{
+            FdnReverbParams, ModulatedFdnReverbEngine, TapeMachineEngine, TAPE_HEAD_FIR_LEN,
+        };
+
+        let sr = 48_000.0_f32;
+
+        // 1. FDN v5 4th-order Butterworth vintage-DAC brickwall LPF (`dac_lpf_hz = 6000 Hz`)
+        let p16 = [
+            120.0_f32, 0.9, 1.8, 1.2, 2200.0, 0.65, 0.7, 4.0, 0.0, 0.6, 1.0, 100.0, 20_000.0, 20.0,
+            1.0, 6_000.0,
+        ];
+        let mut fdn_open = ModulatedFdnReverbEngine::new(sr);
+        let mut p15 = p16;
+        p15[15] = 0.0;
+        fdn_open.params = FdnReverbParams::from_slice_16(&p15);
+        let mut fdn_dac = ModulatedFdnReverbEngine::new(sr);
+        fdn_dac.params = FdnReverbParams::from_slice_16(&p16);
+
+        let mut e_hi_open = 0.0_f64;
+        let mut e_hi_dac = 0.0_f64;
+        for i in 0..8192 {
+            // 15 kHz tone well above 6 kHz 4th-order Butterworth brickwall
+            let x = 0.25 * (2.0 * std::f32::consts::PI * 15_000.0 * (i as f32) / sr).sin();
+            let (ol, or_) = fdn_open.process_sample(x, x);
+            let (dl, dr) = fdn_dac.process_sample(x, x);
+            assert!(ol.is_finite() && or_.is_finite() && dl.is_finite() && dr.is_finite());
+            if i >= 2048 {
+                e_hi_open += (ol as f64).powi(2);
+                e_hi_dac += (dl as f64).powi(2);
+            }
+        }
+        assert!(
+            e_hi_dac < e_hi_open * 0.01,
+            "4th-order Butterworth dac_lpf_hz=6kHz must attenuate 15kHz by >20 dB (open={e_hi_open}, dac={e_hi_dac})"
+        );
+
+        // 2. TapeMachineEngine v3 256-tap SIMD head_fir exact delayed tap check
+        let mut tape = TapeMachineEngine::new(sr);
+        tape.params.drive = 0.5;
+        tape.params.hysteresis_c = 1.0;
+        tape.params.hf_erasure_db = 0.0;
+        tape.params.head_bump_db = 0.0;
+        tape.params.wow_depth_samples = 0.0;
+        tape.params.flutter_depth_samples = 0.0;
+        tape.params.output_gain = 1.0;
+        tape.head_fir_l = [0.0; TAPE_HEAD_FIR_LEN];
+        tape.head_fir_r = [0.0; TAPE_HEAD_FIR_LEN];
+        tape.head_fir_l[0] = -0.30;
+        tape.head_fir_l[1] = 0.90;
+        tape.head_fir_l[17] = 0.25;
+        tape.head_fir_r = tape.head_fir_l;
+        tape.head_fir_enabled = true;
+        tape.reset();
+
+        let mut ir_out = [0.0_f32; 32];
+        for (i, slot) in ir_out.iter_mut().enumerate() {
+            let x = if i == 0 { 1.0e-3 } else { 0.0 };
+            let (yl, yr) = tape.process_sample(x, x);
+            assert!(yl.is_finite() && (yl - yr).abs() < 1e-7);
+            *slot = yl / 1.0e-3;
+        }
+        assert!((ir_out[0] - (-0.30)).abs() < 1e-3, "tap0={}", ir_out[0]);
+        assert!((ir_out[1] - 0.90).abs() < 1e-3, "tap1={}", ir_out[1]);
+        assert!((ir_out[17] - 0.25).abs() < 1e-3, "tap17={}", ir_out[17]);
+
+        // 3. RotarySpeakerEngine v3 wide Doppler (`horn_center_samples = 180`, `horn_doppler = 135`)
+        let p18_rot = [
+            1.2_f32, 100.0, 800.0, 5.8, 4.9, 135.0, 32.0, 0.35, 0.22, 9000.0, 0.75, 0.0, 0.25, 1.0,
+            1.0, 1.0, 0.0, 180.0,
+        ];
+        let mut rot3 = RotarySpeakerEngine::new(sr);
+        rot3.params = RotarySpeakerParams::from_slice_18(&p18_rot);
+        rot3.reset();
+        for i in 0..4096 {
+            let x = 0.2 * ((i as f32) * 0.09).sin();
+            let (yl, yr) = rot3.process_sample(x, x);
+            assert!(yl.is_finite() && yr.is_finite());
+        }
     }
 }
