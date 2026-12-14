@@ -184,10 +184,35 @@ class RustDspBridge:
                 ]
                 self.lib.cleanroom_eval_stereo_conv_reverb.restype = ctypes.c_int
 
+            self._has_stereo_conv_v2 = hasattr(self.lib, "cleanroom_eval_stereo_conv_reverb_v2")
+            if self._has_stereo_conv_v2:
+                self.lib.cleanroom_eval_stereo_conv_reverb_v2.argtypes = [
+                    _FP, _FP, ctypes.c_size_t, ctypes.c_float,
+                    _FP, ctypes.c_size_t, ctypes.c_size_t,
+                    _FP, ctypes.c_size_t, _FP, _FP, _FP, _FP,
+                ]
+                self.lib.cleanroom_eval_stereo_conv_reverb_v2.restype = ctypes.c_int
+
             self._has_console_eq = hasattr(self.lib, "cleanroom_eval_console_eq")
             if self._has_console_eq:
                 self.lib.cleanroom_eval_console_eq.argtypes = stereo_sig
                 self.lib.cleanroom_eval_console_eq.restype = ctypes.c_int
+
+            self._has_console_eq_v2 = hasattr(self.lib, "cleanroom_eval_console_eq_v2")
+            if self._has_console_eq_v2:
+                self.lib.cleanroom_eval_console_eq_v2.argtypes = [
+                    _FP, _FP, ctypes.c_size_t, ctypes.c_float, _FP, _FP, _FP, _FP, _FP,
+                ]
+                self.lib.cleanroom_eval_console_eq_v2.restype = ctypes.c_int
+
+            self._has_wavenet_amp = hasattr(self.lib, "cleanroom_eval_wavenet_amp")
+            if self._has_wavenet_amp:
+                self.lib.cleanroom_eval_wavenet_amp.argtypes = [
+                    _FP, ctypes.c_size_t, ctypes.c_float, ctypes.c_float,
+                    ctypes.c_size_t, _U32P, ctypes.c_size_t,
+                    _FP, ctypes.c_size_t, _FP,
+                ]
+                self.lib.cleanroom_eval_wavenet_amp.restype = ctypes.c_int
 
             self._has_rotary_speaker = hasattr(self.lib, "cleanroom_eval_rotary_speaker")
             if self._has_rotary_speaker:
@@ -899,6 +924,139 @@ class RustDspBridge:
         if rc != 0:
             raise RuntimeError(f"cleanroom_eval_fuzz_rectifier failed with code {rc}")
         return y
+
+    def eval_wavenet_amp(
+        self,
+        x_in: np.ndarray,
+        flat_weights: np.ndarray,
+        gain: float = 0.5,
+        channels: int = 16,
+        dilations: tuple[int, ...] | list[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512),
+        sr: float = 48_000.0,
+    ) -> np.ndarray:
+        if not getattr(self, "_has_wavenet_amp", False):
+            raise AttributeError("Compiled cleanroom_dsp predates v3.4 (missing cleanroom_eval_wavenet_amp).")
+        x = np.ascontiguousarray(x_in, dtype=np.float32)
+        w = np.ascontiguousarray(flat_weights, dtype=np.float32)
+        d = np.ascontiguousarray(dilations, dtype=np.uint32)
+        y = np.zeros(len(x), dtype=np.float32)
+        rc = self.lib.cleanroom_eval_wavenet_amp(
+            x.ctypes.data_as(_FP),
+            len(x),
+            float(sr),
+            float(gain),
+            int(channels),
+            d.ctypes.data_as(_U32P),
+            len(d),
+            w.ctypes.data_as(_FP),
+            len(w),
+            y.ctypes.data_as(_FP),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_wavenet_amp failed with code {rc}")
+        return y
+
+    def eval_stereo_conv_reverb_v2(
+        self,
+        in_l: np.ndarray,
+        in_r: np.ndarray,
+        basis_4d: np.ndarray,
+        params: np.ndarray,
+        sr: float = 48_000.0,
+        tier2_phase: int = 0,
+        dry_fir_l: np.ndarray | None = None,
+        dry_fir_r: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not getattr(self, "_has_stereo_conv_v2", False):
+            raise AttributeError("Compiled cleanroom_dsp predates v3.4 (missing cleanroom_eval_stereo_conv_reverb_v2).")
+        xl = np.ascontiguousarray(in_l, dtype=np.float32)
+        xr = np.ascontiguousarray(in_r, dtype=np.float32)
+        b = np.ascontiguousarray(basis_4d, dtype=np.float32)
+        if b.ndim != 3 or b.shape[1] != 4:
+            raise ValueError(f"Expected basis_4d shape (num_basis, 4, ir_len), got {b.shape}")
+        num_basis, _, ir_len = b.shape
+        p_in = np.ascontiguousarray(params, dtype=np.float32)
+        if len(p_in) == 10:
+            p11 = np.concatenate([p_in, np.array([0.0], dtype=np.float32)])
+        elif len(p_in) >= 11:
+            p11 = np.ascontiguousarray(p_in[:11], dtype=np.float32)
+        else:
+            raise ValueError(f"Expected 10 or 11 StereoConvParams, got {len(p_in)}")
+        fl_ptr = _FP()
+        fr_ptr = _FP()
+        if dry_fir_l is not None and dry_fir_r is not None:
+            fl = np.ascontiguousarray(dry_fir_l[:64], dtype=np.float32)
+            fr = np.ascontiguousarray(dry_fir_r[:64], dtype=np.float32)
+            if len(fl) < 64:
+                fl = np.pad(fl, (0, 64 - len(fl)))
+            if len(fr) < 64:
+                fr = np.pad(fr, (0, 64 - len(fr)))
+            fl_ptr = fl.ctypes.data_as(_FP)
+            fr_ptr = fr.ctypes.data_as(_FP)
+        n = min(len(xl), len(xr))
+        ol = np.zeros(n, dtype=np.float32)
+        or_ = np.zeros(n, dtype=np.float32)
+        rc = self.lib.cleanroom_eval_stereo_conv_reverb_v2(
+            xl.ctypes.data_as(_FP),
+            xr.ctypes.data_as(_FP),
+            n,
+            float(sr),
+            b.ctypes.data_as(_FP),
+            int(num_basis),
+            int(ir_len),
+            p11.ctypes.data_as(_FP),
+            int(tier2_phase),
+            fl_ptr,
+            fr_ptr,
+            ol.ctypes.data_as(_FP),
+            or_.ctypes.data_as(_FP),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_stereo_conv_reverb_v2 failed with code {rc}")
+        return ol, or_
+
+    def eval_console_eq_v2(
+        self,
+        in_l: np.ndarray,
+        in_r: np.ndarray,
+        params_26: np.ndarray,
+        sr: float = 48_000.0,
+        dry_fir_l: np.ndarray | None = None,
+        dry_fir_r: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not getattr(self, "_has_console_eq_v2", False):
+            raise AttributeError("Compiled cleanroom_dsp predates v3.4 (missing cleanroom_eval_console_eq_v2).")
+        xl = np.ascontiguousarray(in_l, dtype=np.float32)
+        xr = np.ascontiguousarray(in_r, dtype=np.float32)
+        p26 = np.ascontiguousarray(params_26[:26], dtype=np.float32)
+        fl_ptr = _FP()
+        fr_ptr = _FP()
+        if dry_fir_l is not None and dry_fir_r is not None:
+            fl = np.ascontiguousarray(dry_fir_l[:64], dtype=np.float32)
+            fr = np.ascontiguousarray(dry_fir_r[:64], dtype=np.float32)
+            if len(fl) < 64:
+                fl = np.pad(fl, (0, 64 - len(fl)))
+            if len(fr) < 64:
+                fr = np.pad(fr, (0, 64 - len(fr)))
+            fl_ptr = fl.ctypes.data_as(_FP)
+            fr_ptr = fr.ctypes.data_as(_FP)
+        n = min(len(xl), len(xr))
+        ol = np.zeros(n, dtype=np.float32)
+        or_ = np.zeros(n, dtype=np.float32)
+        rc = self.lib.cleanroom_eval_console_eq_v2(
+            xl.ctypes.data_as(_FP),
+            xr.ctypes.data_as(_FP),
+            n,
+            float(sr),
+            p26.ctypes.data_as(_FP),
+            fl_ptr,
+            fr_ptr,
+            ol.ctypes.data_as(_FP),
+            or_.ctypes.data_as(_FP),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cleanroom_eval_console_eq_v2 failed with code {rc}")
+        return ol, or_
 
 
 _CACHED_BRIDGE: RustDspBridge | None = None

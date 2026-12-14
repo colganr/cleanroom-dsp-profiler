@@ -110,6 +110,70 @@ class TargetBackend(ABC):
     def settle(self, full: bool = False) -> None:
         """Flushes internal state and allows async background loaders/smoothers to settle."""
 
+    def set_params_ordered(
+        self,
+        param_updates: dict[int, float],
+        discrete_pids: set[int] | tuple[int, ...] | list[int] | None = None,
+        settle_between: bool = True,
+        normalized: bool = False,
+    ) -> None:
+        """
+        Commits discrete selector / model / microphone parameters BEFORE continuous distance /
+        trim / gain parameters, with an explicit settle barrier between phases.
+
+        Prevents sample-based plugins whose discrete selectors reload internal impulse banks
+        asynchronously from overwriting sibling continuous knobs with per-model defaults.
+        """
+        disc_set = set(int(p) for p in (discrete_pids or ()))
+        setter = self.set_param_norm if normalized else self.set_param
+        disc_items = [(int(pid), float(val)) for pid, val in param_updates.items() if int(pid) in disc_set]
+        cont_items = [(int(pid), float(val)) for pid, val in param_updates.items() if int(pid) not in disc_set]
+
+        if disc_items:
+            for pid, val in disc_items:
+                setter(pid, val)
+            if settle_between:
+                self.settle(full=True)
+        for pid, val in cont_items:
+            setter(pid, val)
+
+    def wait_converged(
+        self,
+        probe_buf: np.ndarray | None = None,
+        max_tries: int = 25,
+        min_norm: float = 1e-5,
+        tol: float = 1e-3,
+        pump_s: float = 0.05,
+    ) -> bool:
+        """
+        Blocks until consecutive probe renders stabilize AND carry non-silent energy (`norm >= min_norm`).
+
+        Explicitly rejects consecutive zero/silent frames emitted while an async plugin is
+        reloading sample/IR banks, eliminating silent race-condition captures.
+        """
+        _ = pump_s
+        if probe_buf is None:
+            probe = np.zeros(512, dtype=np.float32)
+            probe[0] = np.float32(0.25)
+        else:
+            probe = np.ascontiguousarray(probe_buf, dtype=np.float32)
+
+        prev: np.ndarray | None = None
+        for _ in range(max(int(max_tries), 2)):
+            self.settle(full=False)
+            yl, yr = self.render_stereo(probe, probe)
+            cur = np.concatenate([yl.astype(np.float64), yr.astype(np.float64)])
+            cur_norm = float(np.linalg.norm(cur))
+            if cur_norm < float(min_norm):
+                prev = None
+                continue
+            if prev is not None:
+                rel_diff = float(np.linalg.norm(cur - prev)) / (cur_norm + 1e-12)
+                if rel_diff <= float(tol):
+                    return True
+            prev = cur
+        return False
+
     @abstractmethod
     def render_mono(self, x_in: np.ndarray) -> np.ndarray:
         """Processes a mono float32 array and returns the mono float32 output of equal length."""

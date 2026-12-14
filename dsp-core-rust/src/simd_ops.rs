@@ -26,6 +26,32 @@ pub fn fast_tanh(x: f32) -> f32 {
     (num / den).clamp(-1.0, 1.0)
 }
 
+/// Branchless zero-`libm` logistic sigmoid `1 / (1 + exp(-x))` via `0.5 + 0.5 * fast_tanh(0.5 * x)`.
+///
+/// Guarantees exact `0.5` at `x = 0.0`, `< 2e-5` max error, and strict bounds `[0.0, 1.0]`.
+#[inline(always)]
+pub fn fast_sigmoid(x: f32) -> f32 {
+    (0.5_f32 + 0.5_f32 * fast_tanh(0.5_f32 * x)).clamp(0.0, 1.0)
+}
+
+/// Zero-`libm` bipolar nonlinear knob-taper mapping: `sign(u) * |u|^taper_exp * max_val`.
+///
+/// Captures non-linear audio-pot and stepped-inductor console EQ tapers (`u in [-1.0, 1.0]`).
+#[inline(always)]
+pub fn eval_tapered_knob(norm_u: f32, max_val: f32, taper_exp: f32) -> f32 {
+    let u = norm_u.clamp(-1.0, 1.0);
+    let au = u.abs();
+    if au <= 1e-7 {
+        return 0.0;
+    }
+    let shaped = if (taper_exp - 1.0).abs() < 1e-5 {
+        au
+    } else {
+        fast_powf_pos(au, taper_exp.clamp(0.25, 4.0))
+    };
+    u.signum() * shaped * max_val
+}
+
 /// Zero-`libm` IEEE-754 range-reduced `log2(x)` for `x > 0.0` (`< 3e-6` error).
 #[inline(always)]
 pub fn fast_log2_pos(x: f32) -> f32 {

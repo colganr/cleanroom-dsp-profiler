@@ -449,6 +449,61 @@ class MacOSAudioUnitBackend(TargetBackend):
         self._at.AudioUnitGetParameter(self.inst, c_uint32(pid), 0, 0, byref(val))
         return float(val.value)
 
+    def get_param_display_string(self, pid: int, value: float) -> str:
+        """Queries `kAudioUnitProperty_ParameterStringFromValue` safely via explicit pointer."""
+
+        class _AUParamStringFromValue(Structure):
+            _fields_ = [
+                ("inParamID", c_uint32),
+                ("inValue", POINTER(c_float)),
+                ("outName", c_void_p),
+            ]
+
+        fv = c_float(float(value))
+        req = _AUParamStringFromValue(c_uint32(int(pid)), ctypes.pointer(fv), None)
+        sz = c_uint32(ctypes.sizeof(req))
+        if self._at.AudioUnitGetProperty(self.inst, 33, 0, 0, byref(req), byref(sz)) != 0 or not req.outName:
+            return f"{value:.4g}"
+        buf = ctypes.create_string_buffer(256)
+        ok = self._cf.CFStringGetCString(c_void_p(req.outName), buf, 256, 0x08000100)
+        self._cf.CFRelease(c_void_p(req.outName))
+        return buf.value.decode("utf-8", errors="replace") if ok else f"{value:.4g}"
+
+    def wait_converged(
+        self,
+        probe_buf: np.ndarray | None = None,
+        max_tries: int = 25,
+        min_norm: float = 1e-5,
+        tol: float = 1e-3,
+        pump_s: float = 0.05,
+    ) -> bool:
+        """
+        Pumps `CFRunLoopRunInMode` between non-silent probes until consecutive renders converge.
+        Prevents false convergence on zeroed output frames during async sample-bank reloads.
+        """
+        if probe_buf is None:
+            probe = np.zeros(512, dtype=np.float32)
+            probe[0] = np.float32(0.25)
+        else:
+            probe = np.ascontiguousarray(probe_buf, dtype=np.float32)
+
+        prev: np.ndarray | None = None
+        for _ in range(max(int(max_tries), 2)):
+            self._cf.CFRunLoopRunInMode(self._kCFRunLoopDefaultMode, float(pump_s), False)
+            self.settle(full=False)
+            yl, yr = self.render_stereo(probe, probe)
+            cur = np.concatenate([yl.astype(np.float64), yr.astype(np.float64)])
+            cur_norm = float(np.linalg.norm(cur))
+            if cur_norm < float(min_norm):
+                prev = None
+                continue
+            if prev is not None:
+                rel_diff = float(np.linalg.norm(cur - prev)) / (cur_norm + 1e-12)
+                if rel_diff <= float(tol):
+                    return True
+            prev = cur
+        return False
+
     def send_midi_event(self, status: int, data1: int, data2: int, offset_frame: int = 0) -> None:
         if not self.supports_midi:
             raise RuntimeError(f"AudioUnit type {self.comp_type!r} does not accept MIDI events.")

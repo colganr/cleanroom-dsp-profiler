@@ -15,10 +15,20 @@
 //! - Flat parameter layout (`CONSOLE_EQ_PARAMS_LEN = 26`):
 //!   `[b0_kind, b0_freq, b0_q, b0_gain, ..., b5_kind, b5_freq, b5_q, b5_gain, output_gain_db, sat_rail]`
 
-use crate::simd_ops::{adaa_soft_sat_sample, fast_cos_2pi, fast_exp, fast_sin_2pi, DenormalGuard};
+use crate::simd_ops::{
+    adaa_soft_sat_sample, dot_f32, eval_tapered_knob, fast_cos_2pi, fast_exp, fast_sin_2pi,
+    DenormalGuard,
+};
 
 pub const CONSOLE_EQ_MAX_BANDS: usize = 6;
 pub const CONSOLE_EQ_PARAMS_LEN: usize = CONSOLE_EQ_MAX_BANDS * 4 + 2; // 26
+pub const CONSOLE_EQ_DRY_FIR_LEN: usize = 64;
+
+/// Re-exported zero-`libm` nonlinear knob taper helper: `sign(u) * |u|^taper_exp * max_db`.
+#[inline(always)]
+pub fn eval_console_eq_taper_db(norm_u: f32, max_db: f32, taper_exp: f32) -> f32 {
+    eval_tapered_knob(norm_u, max_db, taper_exp)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqBandParams {
@@ -206,6 +216,9 @@ impl BiquadCoeffs {
 pub struct ConsoleEqEngine {
     pub sr: f32,
     pub params: ConsoleEqParams,
+    pub dry_fir_enabled: bool,
+    pub dry_fir_l: [f32; CONSOLE_EQ_DRY_FIR_LEN],
+    pub dry_fir_r: [f32; CONSOLE_EQ_DRY_FIR_LEN],
     cached_params: ConsoleEqParams,
     cached_sr: f32,
     coeffs: [BiquadCoeffs; CONSOLE_EQ_MAX_BANDS],
@@ -214,15 +227,23 @@ pub struct ConsoleEqEngine {
     z2_l: [f32; CONSOLE_EQ_MAX_BANDS],
     z1_r: [f32; CONSOLE_EQ_MAX_BANDS],
     z2_r: [f32; CONSOLE_EQ_MAX_BANDS],
+    dry_hist_l: [f32; CONSOLE_EQ_DRY_FIR_LEN * 2],
+    dry_hist_r: [f32; CONSOLE_EQ_DRY_FIR_LEN * 2],
+    dry_hist_wp: usize,
     adaa_l: f32,
     adaa_r: f32,
 }
 
 impl ConsoleEqEngine {
     pub fn new(sr: f32) -> Self {
+        let mut fir_id = [0.0_f32; CONSOLE_EQ_DRY_FIR_LEN];
+        fir_id[0] = 1.0;
         let mut eng = Self {
             sr,
             params: ConsoleEqParams::default(),
+            dry_fir_enabled: false,
+            dry_fir_l: fir_id,
+            dry_fir_r: fir_id,
             cached_params: ConsoleEqParams::default(),
             cached_sr: 0.0,
             coeffs: [BiquadCoeffs::identity(); CONSOLE_EQ_MAX_BANDS],
@@ -231,6 +252,9 @@ impl ConsoleEqEngine {
             z2_l: [0.0; CONSOLE_EQ_MAX_BANDS],
             z1_r: [0.0; CONSOLE_EQ_MAX_BANDS],
             z2_r: [0.0; CONSOLE_EQ_MAX_BANDS],
+            dry_hist_l: [0.0; CONSOLE_EQ_DRY_FIR_LEN * 2],
+            dry_hist_r: [0.0; CONSOLE_EQ_DRY_FIR_LEN * 2],
+            dry_hist_wp: 0,
             adaa_l: 0.0,
             adaa_r: 0.0,
         };
@@ -243,6 +267,9 @@ impl ConsoleEqEngine {
         self.z2_l = [0.0; CONSOLE_EQ_MAX_BANDS];
         self.z1_r = [0.0; CONSOLE_EQ_MAX_BANDS];
         self.z2_r = [0.0; CONSOLE_EQ_MAX_BANDS];
+        self.dry_hist_l = [0.0; CONSOLE_EQ_DRY_FIR_LEN * 2];
+        self.dry_hist_r = [0.0; CONSOLE_EQ_DRY_FIR_LEN * 2];
+        self.dry_hist_wp = 0;
         self.adaa_l = 0.0;
         self.adaa_r = 0.0;
     }
@@ -264,8 +291,26 @@ impl ConsoleEqEngine {
     #[inline(always)]
     pub fn process_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
         self.sync_coeffs();
-        let mut xl = in_l;
-        let mut xr = in_r;
+        let (mut xl, mut xr) = if self.dry_fir_enabled {
+            self.dry_hist_wp =
+                (self.dry_hist_wp + CONSOLE_EQ_DRY_FIR_LEN - 1) & (CONSOLE_EQ_DRY_FIR_LEN - 1);
+            self.dry_hist_l[self.dry_hist_wp] = in_l;
+            self.dry_hist_l[self.dry_hist_wp + CONSOLE_EQ_DRY_FIR_LEN] = in_l;
+            self.dry_hist_r[self.dry_hist_wp] = in_r;
+            self.dry_hist_r[self.dry_hist_wp + CONSOLE_EQ_DRY_FIR_LEN] = in_r;
+            (
+                dot_f32(
+                    &self.dry_hist_l[self.dry_hist_wp..self.dry_hist_wp + CONSOLE_EQ_DRY_FIR_LEN],
+                    &self.dry_fir_l,
+                ),
+                dot_f32(
+                    &self.dry_hist_r[self.dry_hist_wp..self.dry_hist_wp + CONSOLE_EQ_DRY_FIR_LEN],
+                    &self.dry_fir_r,
+                ),
+            )
+        } else {
+            (in_l, in_r)
+        };
 
         for b in 0..CONSOLE_EQ_MAX_BANDS {
             let c = self.coeffs[b];

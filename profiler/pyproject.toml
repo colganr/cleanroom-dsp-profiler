@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cleanroom-dsp-profiler"
-version = "3.3.0"
-description = "Clean-room universal auto-detecting black-box audio DSP profiler, CLAP 1.2 / VST3 / AU host, multi-stage SignalChain manifest (v2.0) & VST3/CLAP plugin workshop (Windows/macOS/Linux)."
+version = "3.4.0"
+description = "Clean-room universal auto-detecting black-box audio DSP profiler (180-ch KONE + optional FiLM-Gain Dilated WaveNet, 3-Tier Gardner 2x2 convolution, nonlinear-taper Console EQ, CLAP 1.2 / VST3 / AU host, SignalChain v2.0 & VST3/CLAP plugin workshop)."
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
@@ -18,6 +18,9 @@ dev = [
 ]
 vst3 = [
     "pedalboard>=0.9",
+]
+neural = [
+    "torch>=2.1",
 ]
 
 [project.scripts]
