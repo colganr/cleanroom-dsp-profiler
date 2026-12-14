@@ -2923,6 +2923,49 @@ def profile_fdn_reverb(
 # =============================================================================
 
 
+def synthesize_pulsed_broadband_dynamics_stimulus(
+    sr: int = 48_000,
+    duration_s: float = 2.0,
+    seed: int = 3402,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Synthesizes a deterministic pulsed pink-weighted broadband stereo stimulus (`v3.4`)
+    exercising fast transient attack, dual-stage release recovery, and HF/LF sidechain weighting
+    simultaneously for multi-mode compressor & split-band dynamics calibration.
+    """
+    n = max(int(round(duration_s * sr)), 4096)
+    rng = np.random.default_rng(int(seed))
+    w_l = rng.standard_normal(n).astype(np.float64)
+    w_r = rng.standard_normal(n).astype(np.float64)
+    # Mild 1/f^0.5 pink spectral shaping so lows, mids, and HF air all carry realistic energy
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
+    shape = 1.0 / np.power(np.maximum(freqs, 40.0) / 1000.0, 0.35)
+    shape[0] = 0.0
+    pink_l = np.fft.irfft(np.fft.rfft(w_l) * shape, n=n)
+    pink_r = np.fft.irfft(np.fft.rfft(w_r) * shape, n=n)
+    pink_l /= max(float(np.std(pink_l)), 1e-9)
+    pink_r /= max(float(np.std(pink_r)), 1e-9)
+
+    env = np.full(n, 0.025, dtype=np.float64)
+    # 5 stepped pulses: quiet -> short 40 ms snap -> recovery -> 300 ms medium -> 500 ms heavy soak
+    pulses = [
+        (0.08, 0.12, 0.28),
+        (0.28, 0.32, 0.45),
+        (0.55, 0.85, 0.22),
+        (1.05, 1.55, 0.42),
+        (1.75, 1.82, 0.35),
+    ]
+    for t0, t1, amp in pulses:
+        i0 = min(n, int(t0 * sr))
+        i1 = min(n, int(t1 * sr))
+        if i1 > i0:
+            env[i0:i1] = amp
+    return (
+        np.clip(pink_l * env, -0.95, 0.95).astype(np.float32),
+        np.clip(pink_r * env, -0.95, 0.95).astype(np.float32),
+    )
+
+
 def _synthesize_dynamics_cal_stereo(
     sr: int = 48_000, carrier_hz: float = 1000.0
 ) -> tuple[np.ndarray, np.ndarray]:

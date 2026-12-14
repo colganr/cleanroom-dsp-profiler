@@ -106,8 +106,10 @@ def eval_console_eq_py(
     in_r: np.ndarray,
     params_26: np.ndarray,
     sr: float = float(SR_DEFAULT),
+    dry_fir_l: np.ndarray | None = None,
+    dry_fir_r: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pure-Python/NumPy reference evaluator matching `ConsoleEqEngine` in `console_eq.rs`."""
+    """Pure-Python/NumPy reference evaluator matching `ConsoleEqEngine` in `console_eq.rs` (`v3.4`)."""
     xl = np.asarray(in_l, dtype=np.float64)
     xr = np.asarray(in_r, dtype=np.float64)
     n = min(len(xl), len(xr))
@@ -124,8 +126,12 @@ def eval_console_eq_py(
     rail = float(p[25])
     use_sat = 1e-4 < rail < 20.0
 
-    yl = xl[:n].copy()
-    yr = xr[:n].copy()
+    if dry_fir_l is not None and dry_fir_r is not None:
+        yl = np.convolve(xl[:n], np.asarray(dry_fir_l[:64], dtype=np.float64), mode="full")[:n]
+        yr = np.convolve(xr[:n], np.asarray(dry_fir_r[:64], dtype=np.float64), mode="full")[:n]
+    else:
+        yl = xl[:n].copy()
+        yr = xr[:n].copy()
     for b0, b1, b2, a1, a2 in coeffs:
         z1_l = z2_l = z1_r = z2_r = 0.0
         for i in range(n):
@@ -157,12 +163,86 @@ def eval_console_eq(
     in_r: np.ndarray,
     params_26: np.ndarray,
     sr: float = float(SR_DEFAULT),
+    dry_fir_l: np.ndarray | None = None,
+    dry_fir_r: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluates `ConsoleEqEngine` via Rust C ABI when compiled, else pure-Python fallback."""
     bridge = get_rust_bridge(allow_missing=True)
-    if bridge is not None and getattr(bridge, "_has_console_eq", False):
-        return bridge.eval_console_eq(in_l, in_r, params_26, sr=sr)
-    return eval_console_eq_py(in_l, in_r, params_26, sr=sr)
+    if bridge is not None:
+        if (dry_fir_l is not None or dry_fir_r is not None) and getattr(bridge, "_has_console_eq_v2", False):
+            return bridge.eval_console_eq_v2(
+                in_l, in_r, params_26, sr=sr, dry_fir_l=dry_fir_l, dry_fir_r=dry_fir_r
+            )
+        if dry_fir_l is None and dry_fir_r is None and getattr(bridge, "_has_console_eq", False):
+            return bridge.eval_console_eq(in_l, in_r, params_26, sr=sr)
+    return eval_console_eq_py(
+        in_l, in_r, params_26, sr=sr, dry_fir_l=dry_fir_l, dry_fir_r=dry_fir_r
+    )
+
+
+def eval_tapered_knob_db(norm_u: np.ndarray | float, max_db: float, taper_exp: float) -> np.ndarray:
+    """Bipolar nonlinear knob-taper law `sign(u) * |u|^taper_exp * max_db` matching `simd_ops.rs`."""
+    u = np.clip(np.asarray(norm_u, dtype=np.float64), -1.0, 1.0)
+    au = np.abs(u)
+    shaped = np.where(au > 1e-7, np.power(np.maximum(au, 1e-12), float(taper_exp)), 0.0)
+    return np.sign(u) * shaped * float(max_db)
+
+
+def fit_knob_taper_exponent(
+    knob_positions_bipolar: np.ndarray | list[float],
+    measured_db: np.ndarray | list[float],
+) -> dict[str, float]:
+    """
+    Fits nonlinear EQ / audio-pot taper law `g(u) = sign(u) * |u|^gexp * max_db`
+    directly in pure NumPy (coarse grid + golden-section polish, zero SciPy dependency).
+    Returns `{max_db, taper_exp, rms_err_db}`.
+    """
+    u = np.clip(np.asarray(knob_positions_bipolar, dtype=np.float64).ravel(), -1.0, 1.0)
+    y = np.asarray(measured_db, dtype=np.float64).ravel()
+    if len(u) == 0 or len(u) != len(y):
+        return {"max_db": 0.0, "taper_exp": 1.0, "rms_err_db": 0.0}
+
+    def _solve_max_db(gexp: float) -> tuple[float, float]:
+        basis = np.sign(u) * np.power(np.maximum(np.abs(u), 1e-12), gexp)
+        basis = np.where(np.abs(u) > 1e-7, basis, 0.0)
+        denom = float(np.dot(basis, basis))
+        if denom < 1e-12:
+            return 0.0, float(np.sqrt(np.mean(y * y)))
+        m_db = float(np.dot(basis, y) / denom)
+        err = y - m_db * basis
+        return m_db, float(np.sqrt(np.mean(err * err)))
+
+    # 1. Coarse search over [0.35, 3.20]
+    grid = np.linspace(0.35, 3.20, 115)
+    best_exp = 1.0
+    best_max, best_err = _solve_max_db(1.0)
+    for g in grid:
+        m_db, e = _solve_max_db(float(g))
+        if e < best_err:
+            best_err = e
+            best_exp = float(g)
+            best_max = m_db
+
+    # 2. Golden-section local polish to <1e-4 precision
+    lo = max(0.25, best_exp - 0.06)
+    hi = min(4.0, best_exp + 0.06)
+    phi = (math.sqrt(5.0) - 1.0) * 0.5
+    for _ in range(32):
+        c1 = hi - phi * (hi - lo)
+        c2 = lo + phi * (hi - lo)
+        _, e1 = _solve_max_db(c1)
+        _, e2 = _solve_max_db(c2)
+        if e1 < e2:
+            hi = c2
+        else:
+            lo = c1
+    best_exp = 0.5 * (lo + hi)
+    best_max, best_err = _solve_max_db(best_exp)
+    return {
+        "max_db": round(float(best_max), 4),
+        "taper_exp": round(float(best_exp), 4),
+        "rms_err_db": round(float(best_err), 5),
+    }
 
 
 def fit_console_eq_from_ir(

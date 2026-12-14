@@ -135,8 +135,10 @@ def eval_stereo_conv_reverb_py(
     basis_4d: np.ndarray,
     params_10: np.ndarray,
     sr: float = float(SR_DEFAULT),
+    dry_fir_l: np.ndarray | None = None,
+    dry_fir_r: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pure-NumPy reference evaluator matching `StereoConvReverbEngine` (`stereo_conv_reverb.rs`)."""
+    """Pure-NumPy reference evaluator matching `StereoConvReverbEngine` (`stereo_conv_reverb.rs`, `v3.4`)."""
     xl = np.asarray(in_l, dtype=np.float64)
     xr = np.asarray(in_r, dtype=np.float64)
     n = min(len(xl), len(xr))
@@ -150,6 +152,7 @@ def eval_stereo_conv_reverb_py(
     wet_lpf = float(p[4])
     wet_hpf = float(p[5])
     weights = p[6:10]
+    const_power = bool(len(p) >= 11 and float(p[10]) >= 0.5)
 
     b = np.asarray(basis_4d, dtype=np.float64)
     nb, _, ir_len = b.shape
@@ -178,7 +181,8 @@ def eval_stereo_conv_reverb_py(
     wr = np.fft.irfft(SL * np.fft.rfft(h_lr, nfft) + SR * np.fft.rfft(h_rr, nfft), nfft)[:n]
 
     if abs(width - 1.0) > 1e-5:
-        mid = 0.5 * (wl + wr)
+        mid_scale = math.sqrt(2.0 / (1.0 + width * width)) if const_power else 1.0
+        mid = 0.5 * (wl + wr) * mid_scale
         side = 0.5 * (wl - wr) * width
         wl = mid + side
         wr = mid - side
@@ -211,8 +215,14 @@ def eval_stereo_conv_reverb_py(
             x1_r, y1_r = xr_i, yr_i
             wr[i] = yr_i
 
-    out_l = (dry_g * xl + wet_g * wl).astype(np.float32)
-    out_r = (dry_g * xr + wet_g * wr).astype(np.float32)
+    if dry_fir_l is not None and dry_fir_r is not None:
+        dl = np.convolve(xl, np.asarray(dry_fir_l[:64], dtype=np.float64), mode="full")[:n]
+        dr = np.convolve(xr, np.asarray(dry_fir_r[:64], dtype=np.float64), mode="full")[:n]
+    else:
+        dl, dr = xl, xr
+
+    out_l = (dry_g * dl + wet_g * wl).astype(np.float32)
+    out_r = (dry_g * dr + wet_g * wr).astype(np.float32)
     return out_l, out_r
 
 
@@ -222,12 +232,150 @@ def eval_stereo_conv_reverb(
     basis_4d: np.ndarray,
     params_10: np.ndarray,
     sr: float = float(SR_DEFAULT),
+    tier2_phase: int = 0,
+    dry_fir_l: np.ndarray | None = None,
+    dry_fir_r: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluates `StereoConvReverbEngine` via Rust C ABI when compiled, else pure-NumPy fallback."""
     bridge = get_rust_bridge(allow_missing=True)
-    if bridge is not None and getattr(bridge, "_has_stereo_conv", False):
-        return bridge.eval_stereo_conv_reverb(in_l, in_r, basis_4d, params_10, sr=sr)
-    return eval_stereo_conv_reverb_py(in_l, in_r, basis_4d, params_10, sr=sr)
+    p = np.asarray(params_10, dtype=np.float32)
+    need_v2 = len(p) >= 11 or tier2_phase != 0 or dry_fir_l is not None or dry_fir_r is not None
+    if bridge is not None:
+        if need_v2 and getattr(bridge, "_has_stereo_conv_v2", False):
+            return bridge.eval_stereo_conv_reverb_v2(
+                in_l,
+                in_r,
+                basis_4d,
+                p,
+                sr=sr,
+                tier2_phase=tier2_phase,
+                dry_fir_l=dry_fir_l,
+                dry_fir_r=dry_fir_r,
+            )
+        if not need_v2 and getattr(bridge, "_has_stereo_conv", False):
+            return bridge.eval_stereo_conv_reverb(in_l, in_r, basis_4d, p, sr=sr)
+    return eval_stereo_conv_reverb_py(
+        in_l,
+        in_r,
+        basis_4d,
+        p,
+        sr=sr,
+        dry_fir_l=dry_fir_l,
+        dry_fir_r=dry_fir_r,
+    )
+
+
+def fit_dry_conditioning_fir(
+    x_dry: np.ndarray,
+    y_dry: np.ndarray,
+    taps: int = 64,
+    ridge: float = 1e-4,
+) -> np.ndarray:
+    """
+    Solves a causal `taps`-tap dry-path conditioning FIR (`dry_ir_64`) via closed-form
+    ridge-regularized Toeplitz regression (pure NumPy, zero external dependencies).
+    Captures console bus / converter / anti-aliasing dry coloration at exact 0-sample latency.
+    """
+    x = np.asarray(x_dry, dtype=np.float64).ravel()
+    y = np.asarray(y_dry, dtype=np.float64).ravel()
+    n = min(len(x), len(y))
+    k = max(1, min(int(taps), 64))
+    if n <= k:
+        fir = np.zeros(k, dtype=np.float32)
+        fir[0] = 1.0
+        return fir
+    # Build causal convolution matrix A[i, j] = x[i - j] for i in [k-1..n)
+    rows = n - k + 1
+    idx = np.arange(k - 1, n)[:, None] - np.arange(k)[None, :]
+    a_mat = x[idx]
+    b_vec = y[k - 1 : n]
+    ata = a_mat.T @ a_mat
+    diag_scale = max(float(np.mean(np.diag(ata))), 1e-12)
+    ata[np.diag_indices(k)] += float(ridge) * diag_scale
+    atb = a_mat.T @ b_vec
+    h = np.linalg.solve(ata, atb)
+    return h.astype(np.float32)
+
+
+def detect_const_power_ms_width(
+    backend: TargetBackend,
+    width_pid: int,
+    sr: int = SR_DEFAULT,
+    onset: int = 0,
+) -> bool:
+    """
+    Probes `width = 0.0` (mono) vs `width = 1.0` (natural stereo) using an **in-phase stereo
+    tone (`L = R`)** to distinguish constant-power M/S (`mid_scale = sqrt(2 / (1 + w^2))`,
+    `+3.01 dB` wet Mid boost at `width = 0.0`) from linear M/S (`mid_scale = 1.0`, `0.0 dB`
+    Mid change regardless of dry/wet mix!).
+    """
+    n = int(sr * 0.25) + onset
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    tone = (0.25 * np.sin(2.0 * math.pi * 1000.0 * t)).astype(np.float32)
+    sl = slice(onset + int(sr * 0.08), onset + int(sr * 0.22))
+
+    backend.set_param_norm(width_pid, 1.0)
+    backend.settle(full=True)
+    y1_l, y1_r = backend.render_stereo(tone, tone)
+    m1 = 0.5 * (y1_l[sl].astype(np.float64) + y1_r[sl].astype(np.float64))
+    rms1 = math.sqrt(float(np.mean(m1 * m1)) + 1e-18)
+
+    backend.set_param_norm(width_pid, 0.0)
+    backend.settle(full=True)
+    y0_l, y0_r = backend.render_stereo(tone, tone)
+    m0 = 0.5 * (y0_l[sl].astype(np.float64) + y0_r[sl].astype(np.float64))
+    rms0 = math.sqrt(float(np.mean(m0 * m0)) + 1e-18)
+
+    if rms1 < 1e-7:
+        return False
+    # Linear M/S leaves Mid unchanged (rel_boost ~ 0.00); constant-power boosts wet Mid by +41.4% (+3 dB).
+    rel_boost = (rms0 - rms1) / rms1
+    return bool(rel_boost > 0.06)
+
+
+def fit_mix_lut(
+    backend: TargetBackend,
+    mix_pid: int,
+    knots: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0),
+    sr: int = SR_DEFAULT,
+    onset: int = 0,
+) -> dict[str, list[float]]:
+    """
+    Measures exact `(dry_gain, wet_gain)` mix law LUT across `knots` via orthogonal projection
+    onto the pure-dry (`mix=0`) and pure-wet (`mix=1`) basis responses.
+    """
+    di = generate_procedural_guitar_di(duration_s=0.6, sr=sr, peak=0.22, seed=3401)
+    pad = np.zeros(max(int(onset), 0), dtype=np.float32)
+    x_pad = np.concatenate([di, pad])
+    sl = slice(onset, onset + len(di))
+
+    backend.set_param_norm(mix_pid, 0.0)
+    backend.settle(full=True)
+    d_l, d_r = backend.render_stereo(x_pad, x_pad)
+    y_dry = np.concatenate([d_l[sl], d_r[sl]]).astype(np.float64)
+
+    backend.set_param_norm(mix_pid, 1.0)
+    backend.settle(full=True)
+    w_l, w_r = backend.render_stereo(x_pad, x_pad)
+    y_wet = np.concatenate([w_l[sl], w_r[sl]]).astype(np.float64)
+
+    basis = np.column_stack([y_dry, y_wet])
+    dry_gains: list[float] = []
+    wet_gains: list[float] = []
+    for k in knots:
+        backend.set_param_norm(mix_pid, float(k))
+        backend.settle(full=False)
+        yl, yr = backend.render_stereo(x_pad, x_pad)
+        y = np.concatenate([yl[sl], yr[sl]]).astype(np.float64)
+        coef, *_ = np.linalg.lstsq(basis, y, rcond=None)
+        dry_gains.append(round(float(coef[0]), 5))
+        wet_gains.append(round(float(coef[1]), 5))
+
+    return {
+        "knots": [round(float(k), 4) for k in knots],
+        "dry_lut": dry_gains,
+        "wet_lut": wet_gains,
+    }
 
 
 def auto_estimate_ir_duration_s(

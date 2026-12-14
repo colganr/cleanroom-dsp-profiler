@@ -44,6 +44,7 @@ pub mod spring_reverb;
 pub mod stereo_conv_reverb;
 pub mod studio_fx;
 pub mod synth_core;
+pub mod wavenet_amp;
 
 use amp_core::{
     eval_amp_core_sample, eval_amp_features_sample, AmpCoreConfig, AmpCoreState, TubeSpineParams,
@@ -1667,6 +1668,141 @@ pub unsafe extern "C" fn cleanroom_eval_tube_spine_power(
     0
 }
 
+/// Evaluates [`wavenet_amp::CleanroomWaveNetAmp`] (`v3.4` FiLM-Gain Dilated WaveNet)
+/// over a mono raw-DI buffer `x_in` at continuous FiLM gain `gain in [0.0, 1.0]`.
+///
+/// # Safety
+/// - `x_in` and `y_out` must point to `num_samples` `f32` values.
+/// - `dilations` must point to `num_layers` `u32` values.
+/// - `flat_weights` must point to `num_weights` `f32` values matching `wavenet_flat_weight_count`.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_wavenet_amp(
+    x_in: *const f32,
+    num_samples: usize,
+    sr: f32,
+    gain: f32,
+    channels: usize,
+    dilations: *const u32,
+    num_layers: usize,
+    flat_weights: *const f32,
+    num_weights: usize,
+    y_out: *mut f32,
+) -> i32 {
+    if x_in.is_null() || dilations.is_null() || flat_weights.is_null() || y_out.is_null() {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let x = slice::from_raw_parts(x_in, num_samples);
+    let dil_u32 = slice::from_raw_parts(dilations, num_layers);
+    let dils: Vec<usize> = dil_u32.iter().map(|&d| d as usize).collect();
+    let w = slice::from_raw_parts(flat_weights, num_weights);
+    let out = slice::from_raw_parts_mut(y_out, num_samples);
+    let Ok(model) = wavenet_amp::WaveNetAmpModel::from_flat_weights(channels, &dils, w) else {
+        return -2;
+    };
+    let mut eng = wavenet_amp::CleanroomWaveNetAmp::new(sr, model);
+    eng.process_block(x, gain, out);
+    0
+}
+
+/// Evaluates [`stereo_conv_reverb::StereoConvReverbEngine`] (`v3.4` 3-Tier Gardner + staggered
+/// Tier-2 phase + optional constant-power M/S `params_11` + optional 64-tap stereo dry FIR).
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must point to `num_samples` `f32`s.
+/// - `basis_flat` must point to `num_basis * 4 * ir_len` `f32`s.
+/// - `params_11` must point to `11` `f32`s.
+/// - `dry_fir_l` and `dry_fir_r` may be null (disabled) or point to `64` `f32`s each.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_stereo_conv_reverb_v2(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    basis_flat: *const f32,
+    num_basis: usize,
+    ir_len: usize,
+    params_11: *const f32,
+    tier2_phase: usize,
+    dry_fir_l: *const f32,
+    dry_fir_r: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null()
+        || in_r.is_null()
+        || basis_flat.is_null()
+        || params_11.is_null()
+        || out_l.is_null()
+        || out_r.is_null()
+        || num_basis == 0
+        || ir_len == 0
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let b = slice::from_raw_parts(basis_flat, num_basis * 4 * ir_len);
+    let p = slice::from_raw_parts(params_11, stereo_conv_reverb::STEREO_CONV_PARAMS_V2_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng =
+        stereo_conv_reverb::StereoConvReverbEngine::from_flat_basis(sr, b, num_basis, ir_len);
+    eng.params = stereo_conv_reverb::StereoConvParams::from_slice_11(p);
+    if !dry_fir_l.is_null() && !dry_fir_r.is_null() {
+        let fl = slice::from_raw_parts(dry_fir_l, stereo_conv_reverb::STEREO_CONV_DRY_FIR_LEN);
+        let fr = slice::from_raw_parts(dry_fir_r, stereo_conv_reverb::STEREO_CONV_DRY_FIR_LEN);
+        eng.dry_fir_l.copy_from_slice(fl);
+        eng.dry_fir_r.copy_from_slice(fr);
+        eng.dry_fir_enabled = true;
+    }
+    eng.set_tier2_phase(tier2_phase);
+    eng.process_block(xl, xr, ol, or_);
+    0
+}
+
+/// Evaluates [`console_eq::ConsoleEqEngine`] (`v3.4`) with optional 64-tap stereo dry/input FIR.
+///
+/// # Safety
+/// - `in_l`, `in_r`, `out_l`, `out_r` must point to `num_samples` `f32`s; `params_26` to `26` `f32`s.
+/// - `dry_fir_l` and `dry_fir_r` may be null (disabled) or point to `64` `f32`s each.
+#[no_mangle]
+pub unsafe extern "C" fn cleanroom_eval_console_eq_v2(
+    in_l: *const f32,
+    in_r: *const f32,
+    num_samples: usize,
+    sr: f32,
+    params_26: *const f32,
+    dry_fir_l: *const f32,
+    dry_fir_r: *const f32,
+    out_l: *mut f32,
+    out_r: *mut f32,
+) -> i32 {
+    if in_l.is_null() || in_r.is_null() || params_26.is_null() || out_l.is_null() || out_r.is_null()
+    {
+        return -1;
+    }
+    let _guard = DenormalGuard::new();
+    let xl = slice::from_raw_parts(in_l, num_samples);
+    let xr = slice::from_raw_parts(in_r, num_samples);
+    let p = slice::from_raw_parts(params_26, console_eq::CONSOLE_EQ_PARAMS_LEN);
+    let ol = slice::from_raw_parts_mut(out_l, num_samples);
+    let or_ = slice::from_raw_parts_mut(out_r, num_samples);
+    let mut eng = console_eq::ConsoleEqEngine::new(sr);
+    eng.params = console_eq::ConsoleEqParams::from_slice_26(p);
+    if !dry_fir_l.is_null() && !dry_fir_r.is_null() {
+        let fl = slice::from_raw_parts(dry_fir_l, console_eq::CONSOLE_EQ_DRY_FIR_LEN);
+        let fr = slice::from_raw_parts(dry_fir_r, console_eq::CONSOLE_EQ_DRY_FIR_LEN);
+        eng.dry_fir_l.copy_from_slice(fl);
+        eng.dry_fir_r.copy_from_slice(fr);
+        eng.dry_fir_enabled = true;
+    }
+    eng.reset();
+    eng.process_block(xl, xr, ol, or_);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2853,5 +2989,175 @@ mod tests {
             let (yl, yr) = rot3.process_sample(x, x);
             assert!(yl.is_finite() && yr.is_finite());
         }
+    }
+
+    #[test]
+    fn test_v34_gardner_3tier_staggered_phase_const_power_ms_and_dry_fir() {
+        use crate::stereo_conv_reverb::{
+            StereoConvParams, StereoConvReverbEngine, STEREO_CONV_DRY_FIR_LEN,
+        };
+
+        let sr = 48_000.0_f32;
+        // Build a 10,000-sample true-stereo 2x2 IR spanning Tier 0 [0..256), Tier 1 [256..2048),
+        // and Tier 2 [2048..10000) (4 Tier-2 partitions at B=2048 / N=4096).
+        let ir_len = 10_000usize;
+        let mut h_ll = vec![0.0_f32; ir_len];
+        let mut h_lr = vec![0.0_f32; ir_len];
+        let mut h_rl = vec![0.0_f32; ir_len];
+        let mut h_rr = vec![0.0_f32; ir_len];
+        // Place deterministic taps across ALL three Gardner tiers + exact tier boundaries
+        for &(idx, v) in &[
+            (0usize, 0.50_f32),
+            (137, -0.22),
+            (255, 0.19),
+            (256, 0.31),
+            (1024, -0.17),
+            (2047, 0.14),
+            (2048, 0.42),
+            (4095, -0.25),
+            (4096, 0.33),
+            (7321, -0.18),
+            (9999, 0.11),
+        ] {
+            h_ll[idx] = v;
+            h_rr[idx] = v * 0.85;
+            h_lr[idx] = v * 0.25;
+            h_rl[idx] = -v * 0.30;
+        }
+
+        // Test signal covering 12,000 samples (> ir_len)
+        let n = 12_000usize;
+        let in_l: Vec<f32> = (0..n)
+            .map(|i| 0.35 * ((i as f32) * 0.037).sin() + 0.15 * ((i as f32) * 0.113).cos())
+            .collect();
+        let in_r: Vec<f32> = (0..n)
+            .map(|i| 0.28 * ((i as f32) * 0.051).cos() - 0.18 * ((i as f32) * 0.089).sin())
+            .collect();
+
+        // Direct reference convolution on sparse taps
+        let mut ref_l = vec![0.0_f32; n];
+        let mut ref_r = vec![0.0_f32; n];
+        for i in 0..n {
+            let mut sl = 0.0_f32;
+            let mut sr_acc = 0.0_f32;
+            for &idx in &[
+                0usize, 137, 255, 256, 1024, 2047, 2048, 4095, 4096, 7321, 9999,
+            ] {
+                if i >= idx {
+                    let xl = in_l[i - idx];
+                    let xr = in_r[i - idx];
+                    sl += h_ll[idx] * xl + h_rl[idx] * xr;
+                    sr_acc += h_lr[idx] * xl + h_rr[idx] * xr;
+                }
+            }
+            ref_l[i] = sl;
+            ref_r[i] = sr_acc;
+        }
+
+        // Verify ALL 4 staggered Tier-2 phases (0, 512, 1024, 1536) match direct convolution bit-tight!
+        for &phase in &[0usize, 512, 1024, 1536] {
+            let mut eng = StereoConvReverbEngine::new(sr, &[(&h_ll, &h_lr, &h_rl, &h_rr)]);
+            assert_eq!(eng.partition_counts(), (7, 4));
+            eng.set_tier2_phase(phase);
+            let mut ol = vec![0.0_f32; n];
+            let mut or_ = vec![0.0_f32; n];
+            eng.process_block(&in_l, &in_r, &mut ol, &mut or_);
+            let max_err = ol
+                .iter()
+                .zip(ref_l.iter())
+                .chain(or_.iter().zip(ref_r.iter()))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 2e-5,
+                "3-Tier Gardner phase={phase} mismatch vs direct conv: max_err={max_err}"
+            );
+        }
+
+        // Verify Constant-Power M/S width=0.0 preserves energy (+3.01 dB vs linear M/S 0.5*(L+R))
+        let mut h_dir = vec![0.0_f32; 256];
+        h_dir[0] = 1.0;
+        let z = vec![0.0_f32; 256];
+        let mut eng_cp = StereoConvReverbEngine::new(sr, &[(&h_dir, &z, &z, &h_dir)]);
+        eng_cp.params = StereoConvParams::from_slice_11(&[
+            0.0, 0.0, 1.0, 0.0, 20_000.0, 20.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        let (yl, yr) = eng_cp.process_sample(1.0, 0.0);
+        let expected_mono = std::f32::consts::FRAC_1_SQRT_2; // 0.5 * sqrt(2) = 0.70710678
+        assert!(
+            (yl - expected_mono).abs() < 1e-5 && (yr - expected_mono).abs() < 1e-5,
+            "Constant-power M/S mono must scale by 1/sqrt(2), got ({yl}, {yr})"
+        );
+
+        // Verify 64-tap dry conditioning FIR exact delay tap
+        let mut eng_dry = StereoConvReverbEngine::new(sr, &[(&z, &z, &z, &z)]);
+        eng_dry.params.dry_gain = 1.0;
+        eng_dry.params.wet_gain = 0.0;
+        eng_dry.dry_fir_l = [0.0; STEREO_CONV_DRY_FIR_LEN];
+        eng_dry.dry_fir_r = [0.0; STEREO_CONV_DRY_FIR_LEN];
+        eng_dry.dry_fir_l[0] = 0.75;
+        eng_dry.dry_fir_l[9] = -0.25;
+        eng_dry.dry_fir_r = eng_dry.dry_fir_l;
+        eng_dry.dry_fir_enabled = true;
+        eng_dry.reset();
+        let mut dry_ir = [0.0_f32; 16];
+        for (i, slot) in dry_ir.iter_mut().enumerate() {
+            let (l, r) = eng_dry.process_sample(
+                if i == 0 { 1.0 } else { 0.0 },
+                if i == 0 { 1.0 } else { 0.0 },
+            );
+            assert!((l - r).abs() < 1e-7);
+            *slot = l;
+        }
+        assert!((dry_ir[0] - 0.75).abs() < 1e-6 && (dry_ir[9] + 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_v34_wavenet_amp_crwn2_roundtrip_and_zero_nan() {
+        use crate::simd_ops::{eval_tapered_knob, fast_sigmoid};
+        use crate::wavenet_amp::{wavenet_flat_weight_count, CleanroomWaveNetAmp, WaveNetAmpModel};
+
+        // 1. fast_sigmoid & eval_tapered_knob accuracy
+        assert!((fast_sigmoid(0.0) - 0.5).abs() < 1e-6);
+        assert!((fast_sigmoid(2.0) - (1.0 / (1.0 + (-2.0_f32).exp()))).abs() < 2e-5);
+        assert!((eval_tapered_knob(0.5, 12.0, 2.0) - 3.0).abs() < 1e-4);
+        assert!((eval_tapered_knob(-0.5, 12.0, 2.0) + 3.0).abs() < 1e-4);
+
+        // 2. WaveNetAmpModel flat + CRWN2 binary roundtrip & deterministic finite audio
+        let dils = [1usize, 2, 4, 8, 16, 32];
+        let c = 8usize;
+        let nw = wavenet_flat_weight_count(c, dils.len());
+        let mut flat = vec![0.0_f32; nw];
+        flat[0] = 0.25; // u_scale
+        flat[1] = 0.50; // y_scale
+        for (i, slot) in flat.iter_mut().enumerate().skip(2) {
+            // Small bounded deterministic weights
+            *slot = 0.06 * (((i as f32) * 1.37).sin());
+        }
+        let model = WaveNetAmpModel::from_flat_weights(c, &dils, &flat).expect("valid weights");
+        assert_eq!(
+            model.receptive_field_samples(),
+            1 + 2 * (1 + 2 + 4 + 8 + 16 + 32)
+        );
+
+        let blob = model.to_crwn2_bytes();
+        let model2 = WaveNetAmpModel::from_crwn2_bytes(&blob).expect("crwn2 roundtrip");
+        assert_eq!(model2.channels, c);
+        assert_eq!(model2.dilations, dils);
+
+        let mut eng1 = CleanroomWaveNetAmp::new(48_000.0, model);
+        let mut eng2 = CleanroomWaveNetAmp::new(48_000.0, model2);
+        let x: Vec<f32> = (0..2048).map(|i| 0.2 * ((i as f32) * 0.05).sin()).collect();
+        let mut y1 = vec![0.0_f32; 2048];
+        let mut y2 = vec![0.0_f32; 2048];
+        eng1.process_block(&x, 0.75, &mut y1);
+        eng2.process_block(&x, 0.75, &mut y2);
+        assert!(y1.iter().all(|v| v.is_finite()));
+        let max_diff = y1
+            .iter()
+            .zip(y2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-7, "CRWN2 roundtrip diff={max_diff}");
     }
 }
