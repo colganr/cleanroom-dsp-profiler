@@ -311,9 +311,9 @@ mod tests {
         let n = 4096usize;
         // 1 kHz clean sine -> passband gain must be within 0.01 dB of 0 dB
         let mut y = vec![0.0_f64; n];
-        for i in 0..n {
+        for (i, slot) in y.iter_mut().enumerate() {
             let x = (2.0 * PI * 1000.0 * (i as f64) / sr).sin();
-            y[i] = os.process_sample_2x(x, |s| s);
+            *slot = os.process_sample_2x(x, |s| s);
         }
         let rms_out = (y[512..].iter().map(|v| v * v).sum::<f64>() / (n - 512) as f64).sqrt();
         let err_db = 20.0 * (rms_out / std::f64::consts::FRAC_1_SQRT_2).log10();

@@ -416,7 +416,13 @@ impl CleanroomWaveNetAmp {
     /// (`y_out = y_physical + residual_scale * wavenet(x_in, gain)`), preserving 100% of
     /// interactive front-panel physical controls while closing high-gain phase/sag residuals.
     #[inline]
-    pub fn process_sample_residual(&mut self, x_in: f32, y_physical: f32, gain: f32, residual_mix: f32) -> f32 {
+    pub fn process_sample_residual(
+        &mut self,
+        x_in: f32,
+        y_physical: f32,
+        gain: f32,
+        residual_mix: f32,
+    ) -> f32 {
         y_physical + residual_mix * self.process_sample(x_in, gain)
     }
 
