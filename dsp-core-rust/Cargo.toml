@@ -1,9 +1,9 @@
 [package]
 name = "cleanroom-dsp"
-version = "3.4.0"
+version = "3.5.0"
 edition = "2021"
 license = "MIT"
-description = "Clean-room, zero-allocation Pure-Rust DSP core & cross-platform CLAP 1.2 headless host (macOS/Windows/Linux) for amps (180-ch KONE + optional FiLM-Gain Dilated WaveNet), pedals, cabs, 3-Tier Gardner true-stereo 2x2 convolution, console EQ, dual-rotor Leslie rotary speakers, studio FX, multi-stage signal chains, and polyphonic synthesizers."
+description = "Clean-room, zero-allocation Pure-Rust DSP core & cross-platform CLAP 1.2 headless host (macOS/Windows/Linux) for amps (180-ch KONE + FiLM-Gain/Residual Dilated WaveNet + 17th-order 2x Polyphase Halfband OS), pedals, cabs, 3-Tier Gardner true-stereo 2x2 convolution, console EQ, dual-rotor Leslie rotary speakers, empirical opto-bulb tremolo, studio FX, multi-stage signal chains, and polyphonic synthesizers."
 repository = "https://github.com/colganr/cleanroom-dsp-profiler"
 
 [lib]

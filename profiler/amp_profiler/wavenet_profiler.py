@@ -566,6 +566,9 @@ def _train_wavenet_torch(
 
     model.load_state_dict(best_state)
     model.cpu()
+    if device.type == "mps":
+        del x_t, y_t, g_t, opt, sched
+        torch.mps.empty_cache()
     layer_dicts: list[dict[str, np.ndarray]] = []
     for li in range(n_layers):
         cw = model.convs[li].weight.detach().numpy()  # (2C, C, 3)
@@ -758,3 +761,66 @@ def profile_wavenet_amp(
     trained["held_out_gain"] = eval_g
     trained["held_out_metrics"] = metrics
     return trained
+
+
+def train_residual_wavenet_amp(
+    x_list: Sequence[np.ndarray],
+    y_physical_list: Sequence[np.ndarray],
+    y_target_list: Sequence[np.ndarray],
+    gains: Sequence[float],
+    *,
+    channels: int = 12,
+    dilations: Sequence[int] = WN_STANDARD_DILATIONS,
+    epochs: int = 160,
+    lr: float = 6e-3,
+    sr: float = float(SR_DEFAULT),
+    backend: str = "auto",
+) -> dict[str, Any]:
+    """
+    Physical-First + Compact Residual FiLM-Gain WaveNet trainer (`v3.5`).
+
+    Trains a compact `CleanroomWaveNetAmp` strictly on the unmodeled residual
+    `r_i = y_target_i - y_physical_i` conditioned on raw DI + continuous drive/gain `g_i`.
+    Preserves 100% of interactive physical front-panel controls while closing multi-stage
+    blocking/sag errors on heavily overdriven circuits.
+    """
+    res_targets = [
+        (np.asarray(yt, dtype=np.float32) - np.asarray(yp, dtype=np.float32)).astype(np.float32)
+        for yt, yp in zip(y_target_list, y_physical_list)
+    ]
+    trained = train_wavenet_amp(
+        x_list,
+        res_targets,
+        gains,
+        channels=channels,
+        dilations=dilations,
+        epochs=epochs,
+        lr=lr,
+        sr=sr,
+        backend=backend,
+    )
+    trained["residual_mode"] = True
+    return trained
+
+
+def eval_residual_wavenet_amp(
+    x_in: np.ndarray,
+    y_physical: np.ndarray,
+    flat_weights: np.ndarray,
+    *,
+    gain: float = 0.5,
+    residual_mix: float = 1.0,
+    channels: int = 12,
+    dilations: Sequence[int] = WN_STANDARD_DILATIONS,
+    sr: float = float(SR_DEFAULT),
+) -> np.ndarray:
+    """Evaluates `y_physical + residual_mix * wavenet(x_in, gain)` matching `wavenet_amp.rs`."""
+    res = eval_wavenet_amp(
+        x_in,
+        flat_weights,
+        gain=gain,
+        channels=channels,
+        dilations=dilations,
+        sr=sr,
+    )
+    return (np.asarray(y_physical, dtype=np.float32) + np.float32(residual_mix) * res).astype(np.float32)

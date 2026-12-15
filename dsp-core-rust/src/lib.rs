@@ -36,6 +36,7 @@ pub mod delay_bbd;
 pub mod envelope_filter;
 pub mod harmonic_trem;
 pub mod nam_capture;
+pub mod oversampler;
 pub mod pedal_core;
 pub mod reservoir;
 pub mod rotary_speaker;

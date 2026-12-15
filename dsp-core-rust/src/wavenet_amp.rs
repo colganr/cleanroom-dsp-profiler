@@ -410,4 +410,28 @@ impl CleanroomWaveNetAmp {
             y_out[i] = self.process_sample(x_in[i], gain);
         }
     }
+
+    /// Physical-First + Residual FiLM-Gain WaveNet Mode (`v3.5`):
+    /// adds the learned blocking/sag residual on top of a parametric physical tube model
+    /// (`y_out = y_physical + residual_scale * wavenet(x_in, gain)`), preserving 100% of
+    /// interactive front-panel physical controls while closing high-gain phase/sag residuals.
+    #[inline]
+    pub fn process_sample_residual(&mut self, x_in: f32, y_physical: f32, gain: f32, residual_mix: f32) -> f32 {
+        y_physical + residual_mix * self.process_sample(x_in, gain)
+    }
+
+    pub fn process_block_residual(
+        &mut self,
+        x_in: &[f32],
+        y_physical: &[f32],
+        gain: f32,
+        residual_mix: f32,
+        y_out: &mut [f32],
+    ) {
+        let _guard = DenormalGuard::new();
+        let n = x_in.len().min(y_physical.len()).min(y_out.len());
+        for i in 0..n {
+            y_out[i] = self.process_sample_residual(x_in[i], y_physical[i], gain, residual_mix);
+        }
+    }
 }

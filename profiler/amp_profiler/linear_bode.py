@@ -15,8 +15,11 @@ Implements:
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, Any, Sequence
 import numpy as np
-from .backends.base import TargetBackend
+
+if TYPE_CHECKING:
+    from .backends.base import TargetBackend
 
 SR_DEFAULT = 48_000
 NUM_FREQS = 64
@@ -271,3 +274,195 @@ def capture_knob_bode_21(
         ir = capture_bipolar_ir(backend, ir_len=1024, onset=onset, imp_amp=imp_amp)
         table[i] = ir_to_bode64(ir, sr=backend.sr)
     return table
+
+
+# ==============================================================================
+# v3.5 Hum-Immune Schroeder Multi-Sine Complex Bode, Midband Gain Calibration,
+# Coarse-Delay Phase Unwrapping, Interactive 2D Pot Grids & Kink Sampling
+# ==============================================================================
+
+
+def build_hum_immune_multisine(
+    n_fft: int = 8192,
+    sr: int = SR_DEFAULT,
+    mains_hz: float = 60.0,
+    f_min: float = 28.0,
+    f_max: float = 19_500.0,
+    n_tones: int = 62,
+    guard_hz: float = 7.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Constructs a low-crest-factor Schroeder-phase orthogonal multi-sine whose FFT bins
+    explicitly exclude mains hum harmonics (`mains_hz * 1..5`, plus `50 Hz * 1..4`).
+
+    Prevents `-85..-110 dBFS` simulated analog mains hum in vintage tube plugins from
+    corrupting low-frequency (`80–300 Hz`) phase measurements during complex Bode ID.
+    """
+    raw_freqs = np.geomspace(f_min, min(f_max, sr * 0.45), n_tones)
+    bins = sorted(set(int(round(f * n_fft / sr)) for f in raw_freqs))
+    hum_freqs = [mains_hz * k for k in range(1, 6)] + [50.0 * k for k in range(1, 5)]
+    clean_bins = [
+        k
+        for k in bins
+        if 4 <= k < n_fft // 2 - 2
+        and not any(abs(k * sr / n_fft - h) < guard_hz for h in hum_freqs)
+    ]
+    bins_arr = np.array(clean_bins, dtype=np.int32)
+    freqs_arr = (bins_arr * (sr / n_fft)).astype(np.float64)
+    k_cnt = len(bins_arr)
+    phases = np.array([-math.pi * i * (i + 1) / max(k_cnt, 1) for i in range(k_cnt)], dtype=np.float64)
+    t = np.arange(n_fft, dtype=np.float64) / sr
+    sig = np.zeros(n_fft, dtype=np.float64)
+    for k, ph in zip(bins_arr, phases):
+        sig += np.cos(2.0 * math.pi * (k * sr / n_fft) * t + ph)
+    sig /= float(np.max(np.abs(sig)) + 1e-12)
+    return bins_arr, freqs_arr, sig.astype(np.float32)
+
+
+def measure_hum_immune_bode(
+    backend: TargetBackend,
+    ms_sig: np.ndarray,
+    bins_arr: np.ndarray,
+    onset: int = 0,
+    amp: float = 0.005,
+    pad_pre: int = 2048,
+    pad_post: int = 512,
+) -> np.ndarray:
+    """
+    Measures complex transfer function `H(f)` at `bins_arr` by averaging 2 steady-state
+    periods of a 3-period hum-immune Schroeder multi-sine (zero spectral leakage).
+    """
+    n = len(ms_sig)
+    x = np.tile(ms_sig, 3) * np.float32(amp)
+    buf = np.zeros(pad_pre + len(x) + onset + pad_post, dtype=np.float32)
+    buf[pad_pre : pad_pre + len(x)] = x
+    y = backend.render_mono(buf)
+    start = pad_pre + onset
+    yl = y[start : start + len(x)]
+    X = np.fft.rfft(ms_sig.astype(np.float64) * float(amp))
+    Y1 = np.fft.rfft(yl[n : 2 * n].astype(np.float64))
+    Y2 = np.fft.rfft(yl[2 * n : 3 * n].astype(np.float64))
+    Y = 0.5 * (Y1 + Y2)
+    return (Y[bins_arr] / (X[bins_arr] + 1e-18)).astype(np.complex128)
+
+
+def measure_midband_linear_gain(
+    backend: TargetBackend,
+    freq_hz: float = 600.0,
+    amp: float = 0.002,
+    onset: int = 0,
+    n_samples: int = 4096,
+    pad_pre: int = 2048,
+) -> tuple[float, float]:
+    """
+    Coherent quadrature lock-in probe at `freq_hz` (`600 Hz` default, off mains harmonics)
+    for bias-free linear speaker-cab / room / spring IR gain calibration and pot taper mapping.
+    Returns `(mag_l, mag_r)`.
+    """
+    sr = float(backend.sr)
+    t = np.arange(n_samples, dtype=np.float64) / sr
+    c = np.cos(2.0 * math.pi * freq_hz * t)
+    s = np.sin(2.0 * math.pi * freq_hz * t)
+    x = (amp * c).astype(np.float32)
+    buf = np.zeros(pad_pre + n_samples + onset + 512, dtype=np.float32)
+    buf[pad_pre : pad_pre + n_samples] = x
+    yl, yr = backend.render_stereo(buf, buf)
+    st = pad_pre + onset
+    yl = yl[st : st + n_samples].astype(np.float64)
+    yr = yr[st : st + n_samples].astype(np.float64)
+    sl = slice(n_samples // 4, 3 * n_samples // 4)
+    ml = math.hypot(2.0 * float(np.mean(yl[sl] * c[sl])), 2.0 * float(np.mean(yl[sl] * s[sl]))) / amp
+    mr = math.hypot(2.0 * float(np.mean(yr[sl] * c[sl])), 2.0 * float(np.mean(yr[sl] * s[sl]))) / amp
+    return ml, mr
+
+
+def build_kink_aware_knots(
+    default_val: float | None = None,
+    n_uniform: int = 21,
+) -> np.ndarray:
+    """
+    Returns sorted `[0.0 .. 1.0]` pot sampling knots guaranteed to include `0.5` (center-tap
+    taper kink) and `default_val` alongside `n_uniform` uniform points.
+    """
+    pts = set(round(float(v), 6) for v in np.linspace(0.0, 1.0, n_uniform))
+    pts.add(0.5)
+    if default_val is not None and 0.0 <= float(default_val) <= 1.0:
+        pts.add(round(float(default_val), 6))
+    return np.array(sorted(pts), dtype=np.float32)
+
+
+def sample_interactive_2d_gain_grid(
+    backend: TargetBackend,
+    pid_a: int,
+    pid_b: int,
+    knots: Sequence[float] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+    freq_hz: float = 600.0,
+    amp: float = 0.001,
+    onset: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Measures a 2D coupled linear gain matrix across interactive passive dual-volume circuits
+    (e.g., 5E3 tweed Inst x Mic cross-loading or jumpered dual-channel amps).
+    """
+    k_arr = np.array(list(knots), dtype=np.float32)
+    grid = np.zeros((len(k_arr), len(k_arr)), dtype=np.float32)
+    for ia, va in enumerate(k_arr):
+        backend.set_param_norm(pid_a, float(va))
+        for ib, vb in enumerate(k_arr):
+            backend.set_param_norm(pid_b, float(vb))
+            backend.settle(full=False)
+            ml, _ = measure_midband_linear_gain(backend, freq_hz=freq_hz, amp=amp, onset=onset)
+            grid[ia, ib] = ml
+    return k_arr, grid
+
+
+def extract_empirical_opto_bulb_lut(
+    env_1khz: np.ndarray,
+    env_sr: float = 1000.0,
+    lut_len: int = 64,
+) -> dict[str, Any]:
+    """
+    Extracts empirical optical tremolo LFO rate (`Hz`), modulation depth, and a normalized
+    `lut_len`-point bulb transfer table (`0.0 = peak gain`, `1.0 = deepest trough`) from a
+    demodulated carrier envelope.
+    """
+    e = np.asarray(env_1khz, dtype=np.float64)
+    if len(e) > 250:
+        e = e[200:]  # trim initial transient
+    e0 = e - np.mean(e)
+    spec = np.abs(np.fft.rfft(e0 * np.hanning(len(e0))))
+    freqs = np.fft.rfftfreq(len(e0), 1.0 / env_sr)
+    mask = (freqs >= 0.4) & (freqs <= 25.0)
+    rate_hz = float(freqs[mask][int(np.argmax(spec[mask]))])
+    e_max = float(np.percentile(e, 99.5))
+    e_min = float(np.percentile(e, 0.5))
+    depth = float(np.clip((e_max - e_min) / (e_max + 1e-12), 0.0, 0.995))
+
+    # Fold cycles at `rate_hz` onto `lut_len` phase bins aligned with peak gain at phase 0
+    period = env_sr / max(rate_hz, 0.25)
+    t_idx = np.arange(len(e), dtype=np.float64)
+    # Find dominant fundamental phase to align crest at bin 0
+    z = np.mean(e0 * np.exp(-2j * math.pi * rate_hz * t_idx / env_sr))
+    ph0 = float(np.angle(z))
+    phases = ((2.0 * math.pi * rate_hz * t_idx / env_sr) + ph0) % (2.0 * math.pi)
+    bins = np.floor(phases / (2.0 * math.pi) * lut_len).astype(np.int32) % lut_len
+    acc = np.zeros(lut_len, dtype=np.float64)
+    cnt = np.zeros(lut_len, dtype=np.float64)
+    for b, val in zip(bins, e):
+        acc[b] += val
+        cnt[b] += 1.0
+    valid = cnt > 0
+    prof = np.interp(
+        np.arange(lut_len),
+        np.where(valid)[0],
+        acc[valid] / cnt[valid],
+        period=lut_len,
+    )
+    # Normalize to bulb attenuation `0.0 = peak gain, 1.0 = deepest trough`
+    p_hi, p_lo = float(np.max(prof)), float(np.min(prof))
+    bulb_lut = np.clip((p_hi - prof) / (p_hi - p_lo + 1e-12), 0.0, 1.0)
+    return {
+        "rate_hz": rate_hz,
+        "depth": depth,
+        "bulb_lut": bulb_lut.astype(np.float32),
+    }
