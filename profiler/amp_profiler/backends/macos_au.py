@@ -595,6 +595,22 @@ class MacOSAudioUnitBackend(TargetBackend):
         yl, _ = self.render_stereo(x_in, x_in)
         return yl
 
+    @property
+    def latency_samples(self) -> int:
+        """Exact host-reported algorithmic latency in samples (`kAudioUnitProperty_Latency`)."""
+        lat_s = c_double(0.0)
+        sz = c_uint32(ctypes.sizeof(lat_s))
+        st = self._at.AudioUnitGetProperty(self.inst, 12, 0, 0, byref(lat_s), byref(sz))
+        return int(round(lat_s.value * float(self.sr))) if st == 0 else 0
+
+    @property
+    def tail_time_s(self) -> float:
+        """Exact host-reported decay tail time in seconds (`kAudioUnitProperty_TailTime`)."""
+        tail_s = c_double(0.0)
+        sz = c_uint32(ctypes.sizeof(tail_s))
+        st = self._at.AudioUnitGetProperty(self.inst, 21, 0, 0, byref(tail_s), byref(sz))
+        return float(tail_s.value) if st == 0 else 0.0
+
     def render_midi_stereo(
         self,
         events: list[MidiEvent],
